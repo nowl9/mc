@@ -71,7 +71,9 @@ python -m council run      --bundle BUNDLE --project-dir PM_MAKER_CHECKOUT --gat
 ```
 
 `seal` refuses to overwrite an existing seal record: re-sealing would re-baseline the guard and hide
-any change made since the original seal (`--force` overrides). `run --dry-run` uses the stub reviewers. `--alpha colab|agy` forces Alpha's transport.
+any change made since the original seal (`--force` overrides). If the filesystem refuses `chmod`
+(some FUSE or network mounts), `seal --no-lock` records the same metadata without locking: changes are
+still detected, but nothing stops a write. `run --dry-run` uses the stub reviewers. `--alpha colab|agy` forces Alpha's transport.
 `--beta-model`, `--gamma-model` (default `claude-opus-5-5`) and `--gamma-effort` (default `high`) pick
 models. `--seal-profile portable` ignores inode/ctime/owner after a metadata-preserving copy (for
 example to Drive); `strict` is the default. `python -m council schema --check` exits 1 if
