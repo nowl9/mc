@@ -1,999 +1,1358 @@
-"""Council runner and CLI.
+"""pm-maker council runner and CLI (COUNCIL_SPEC sections 2-4).
 
-Pipeline (fail-closed at every step)::
+Pipeline, per run:
 
-    Stage 0  zero-token pre-flight  (seal guard, secret blocker, sha256 manifest, baseline pytest) -> BLOCKED
-    Stage 1  deterministic referee  (recompute the five gates in the read-only sandbox)            -> REJECT
-    Stage 2  blind parallel reviews (Alpha | Beta, flock-serialized per provider)
-             parse + validate (pydantic AND JSON Schema) + re-execute every reproduction
-    Stage 3  conditional escalation (Gamma via the Anthropic SDK) per --gate policy
-    Seal re-check, decision, READ report (READ.md + READ.json), ledger line
+1. **Stage 0** (no model is called): closed-oven hold-out guard, secret and
+   privilege scan of every staged file and of the exact prompts, SHA-256
+   manifest plus ``git rev-parse HEAD``, payload policy, baseline pytest. Any
+   violation writes a BLOCKED READ and hard-aborts with ``sys.exit(1)``.
+2. **Blind parallel reviews**: Reviewer_Alpha (``google.colab.ai``, else
+   ``agy -p``) and Reviewer_Beta (``codex exec ... -``) run concurrently, each
+   with only its own prompt, each provider serialized by its own ``flock``.
+   Every reply is validated against ``council/schema.json`` and the semantic
+   rules; an invalid reply gets one repair attempt.
+3. **Clean-room sandbox**: every non-empty ``reproduction_sql_or_py`` runs in
+   an isolated read-only DuckDB subprocess (2GB, 1 thread, 15 s), so claims
+   become VERIFIED or FALSIFIED before anyone adjudicates them.
+4. **Zero-API fast path** (routine gate, both PASS, all six checks agree, no
+   automatic-FAIL check false, every true check backed by a claim whose
+   file_line resolves, registry citations and all five literature mandates
+   addressed, no FAIL / NEEDS_ESCALATION flag, no falsified claim, no repair
+   that changed a verdict, flag or check, the sandbox budget kept) or
+   **escalation** to the
+   Anthropic judge (claude-sonnet-4-6 for routine, claude-opus-4-6 forced for
+   prestate-freeze and live-deploy) with anonymized reviews, sandbox proofs and
+   the Stage 0 manifest. Deterministic guardrails can overrule a judge PASS.
+5. **READ** report (``READ.md`` + ``READ.json``), ``MANIFEST.sha256`` of the
+   run directory, and one line in the append-only ``ledger.jsonl``.
 
-Gate policies
--------------
-routine          no escalation. APPROVE iff Alpha and Beta are both (effectively) PASS.
-prestate-freeze  escalate on any non-PASS, invalid review, failed reproduction, Alpha/Beta
-                 disagreement or material discrepancy with the referee (a unanimous FAIL is
-                 rejected without escalating). APPROVE without escalation iff both PASS cleanly;
-                 after escalation APPROVE iff Gamma PASS and at least one of Alpha/Beta PASS.
-live-deploy      escalation is mandatory; APPROVE iff Alpha, Beta and Gamma all PASS; any FAIL rejects.
-
-Exit codes: APPROVE 0, REJECT 1, BLOCKED 2, INCONCLUSIVE 3, usage error 64.
+Exit codes: 0 PASS; 1 Stage 0 violation (nothing was sent), or the escalation
+payload failed its outbound scan (withheld from the judge; the reviewer prompts
+had been sent); 2 FAIL; 3 unresolved (judge unavailable, refused, invalid, or
+overruled by a guardrail, or a council error after Stage 0, which still writes
+a READ); 64 usage error; 75 another council run holds the lock.
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
+import os
+import re
 import secrets
-import shutil
 import sys
-import textwrap
 import time
+import traceback
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, Callable, TextIO
 
-from . import __version__, citations, schemas
-from .duckdb_sandbox import DuckDBSandbox, SandboxConfig, SandboxPolicyError, SandboxResult
-from .metrics import RefereeReport, compare_with_referee, compute_referee, gate_headline, parse_named_sql
-from .prompts import PacketFile, ReviewPacket, build_escalation_prompt, build_review_prompt
-from .providers import (DEFAULT_GAMMA_MODEL, AnthropicBackend, Backend, CallResult, CodexBackend, FlockLock,
-                        LockBusy, invoke, make_alpha_backend, run_parallel)
-from .stage0_gates import (FAIL, MANIFEST_NAME, PASS, GateResult, is_under, parse_manifest,
-                           run_stage0, sealed_paths_from, sha256_file, verify_seal)
+from . import __version__
+from .bundle import Bundle, BundleError, Payload, load_bundle
+from .citations import CITATION_KEYS, REGISTRY, bibliography
+from .duckdb_sandbox import DuckDBSandbox, SnippetResult
+from .prompts import (PROMPT_VERSION, ReviewPrompt, RunContext, anonymize, build_escalation_prompt,
+                      build_repair_prompt, build_review_prompt, rubric_sha256)
+from .providers import (LIVE_BACKENDS, PROMPT_SIDECAR, SYNTH_MODELS, AnthropicSynthesizer, Backend, CallResult,
+                        CodexBackend, FlockLock, LockBusy, ReplayBackend, invoke, is_live, make_alpha_backend,
+                        provider_lock_dir, run_parallel, strip_control, synth_model_for)
+from .schemas import (AUTO_FAIL_CHECKS, GATES, MANDATE_DOMAINS, MAX_CLAIMS, METRIC_EVIDENCE_DOMAINS,
+                      METRIC_FIELDS, REVIEWERS, SCHEMA_VERSION, UNKNOWN_BASIS, Review, Synthesis, loose_review_facts,
+                      reviewer_schema, synthesis_schema, validate_review, validate_synthesis)
+from .stage0_gates import (WARN, HoldoutGuard, Stage0Report, Stage0Result, create_seal, enforce, redact_secrets,
+                           redact_tree, run_stage0, scan_outbound)
 
-ALPHA, BETA, GAMMA = schemas.REVIEWER_IDS
-EXIT_CODES = {"APPROVE": 0, "REJECT": 1, "BLOCKED": 2, "INCONCLUSIVE": 3}
-TEXT_SUFFIXES = {".md", ".txt", ".json", ".sql", ".py", ".yaml", ".yml", ".toml", ".csv", ".cfg", ".ini", ".rst"}
-PACKET_FILE_LIMIT = 60_000
-PACKET_TOTAL_LIMIT = 250_000
-GATE_TOLERANCE_REL = 1e-6
-
-
-# =========================================================================== bundle
-
-
-@dataclass
-class BundleSpec:
-    root: Path
-    name: str
-    database: Path
-    data_dirs: tuple[Path, ...]
-    manifest: Path
-    seal_file: Path
-    project_dir: Path | None
-    metrics_sql: Path | None
-    window: dict | None
-
-    @classmethod
-    def load(cls, bundle_dir: Path | str, *, project_dir: Path | str | None = None) -> "BundleSpec":
-        root = Path(bundle_dir).resolve()
-        if not root.is_dir():
-            raise FileNotFoundError(f"bundle directory not found: {root}")
-        spec_file = root / "bundle.json"
-        raw = schemas.strict_json_loads(spec_file.read_text(encoding="utf-8")) if spec_file.exists() else {}
-
-        def inside(rel: str, what: str) -> Path:
-            p = (root / rel).resolve()
-            if not is_under(p, [root]):
-                raise ValueError(f"bundle.json: {what} must stay inside the bundle: {rel!r}")
-            return p
-
-        proj = project_dir if project_dir is not None else raw.get("project_dir")
-        msql = raw.get("metrics_sql", "metrics.sql")
-        return cls(
-            root=root,
-            name=str(raw.get("name", root.name)),
-            database=inside(raw.get("database", "data/research.duckdb"), "database"),
-            data_dirs=tuple(inside(d, "data_dirs") for d in raw.get("data_dirs", ["data"])),
-            manifest=inside(raw.get("manifest", MANIFEST_NAME), "manifest"),
-            seal_file=inside(raw.get("holdout_seal", "holdout.seal.json"), "holdout_seal"),
-            project_dir=(root / proj).resolve() if proj else None,
-            metrics_sql=inside(msql, "metrics_sql") if msql and (root / msql).exists() else None,
-            window=raw.get("evaluation_window"),
-        )
+EXIT_PASS, EXIT_STAGE0, EXIT_FAIL, EXIT_UNRESOLVED, EXIT_USAGE, EXIT_BUSY = 0, 1, 2, 3, 64, 75
+EXIT_MEANING = {EXIT_PASS: "PASS", EXIT_STAGE0: "Stage 0 violation (hard abort, nothing sent)", EXIT_FAIL: "FAIL",
+                EXIT_UNRESOLVED: "unresolved NEEDS_ESCALATION", EXIT_USAGE: "usage error",
+                EXIT_BUSY: "another council run holds the lock"}
+# where a path's exit code means something more specific than EXIT_MEANING says
+PATH_MEANING = {"outbound-abort": "outbound scan violation: the escalation payload was withheld from the judge (the "
+                                  "reviewer prompts had been sent)",
+                "error": "unresolved: council error after Stage 0 (fail closed)"}
+SYNTH_ID = "Synthesizer"
+CRITICAL_GATES = ("prestate-freeze", "live-deploy")
 
 
-def build_packet(spec: BundleSpec, bundle_sha256: str, sandbox: DuckDBSandbox, sealed: list[Path],
-                 referee: RefereeReport | None, metrics_sql: dict[str, str]) -> ReviewPacket:
-    """Evidence packet: manifest-verified files only, sealed hold-out never included."""
-    entries = parse_manifest(spec.manifest.read_text(encoding="utf-8"))
-    files: list[PacketFile] = []
-    budget = PACKET_TOTAL_LIMIT
-    for e in sorted(entries, key=lambda x: x.path):
-        full = spec.root / e.path
-        if is_under(full, sealed):
-            continue
-        size = full.stat().st_size
-        if full == spec.seal_file:
-            files.append(PacketFile(e.path, e.digest, size, None, note="hold-out seal record (metadata only)"))
-            continue
-        if full.suffix.lower() not in TEXT_SUFFIXES:
-            note = "DuckDB database: schema below; query it via reproductions" if full == spec.database else "binary"
-            files.append(PacketFile(e.path, e.digest, size, None, note=note))
-            continue
-        raw = full.read_bytes()
-        if b"\x00" in raw[:8192]:
-            files.append(PacketFile(e.path, e.digest, size, None, note="binary"))
-            continue
-        text = raw.decode("utf-8", errors="replace")
-        limit = min(PACKET_FILE_LIMIT, max(0, budget))
-        truncated = len(text) > limit
-        text = text[:limit]
-        budget -= len(text)
-        files.append(PacketFile(e.path, e.digest, size, text if text else None, truncated,
-                                "packet budget exhausted" if not text else ""))
-    window = ""
-    if referee is not None:
-        hs = referee.half_split
-        window = (f"{referee.window_start}..{referee.window_end} ({referee.window_days} days); halves "
-                  f"{hs['first_half']['start']}..{hs['first_half']['end']} and "
-                  f"{hs['second_half']['start']}..{hs['second_half']['end']}")
-    return ReviewPacket(bundle_sha256=bundle_sha256, bundle_name=spec.name, files=tuple(files),
-                        database_schema=sandbox.describe(sample_rows=3), metrics_sql=metrics_sql, window=window)
+def exit_meaning(rec: dict) -> str:
+    return PATH_MEANING.get(rec.get("path", ""), EXIT_MEANING.get(rec.get("exit_code"), "?"))  # type: ignore[arg-type]
 
 
-# =========================================================================== assessment
+class UsageError(ValueError):
+    pass
 
 
-@dataclass
-class ReproRecord:
-    reviewer_id: str
-    item: str
-    language: str
-    claimed_status: str | None
-    expected: float | None
-    reported: float | None
-    value: float | None
-    ok: bool
-    agrees: bool | None
-    error: str | None
-    elapsed_s: float
-
-    def to_dict(self) -> dict:
-        return asdict(self)
-
-
-@dataclass
-class Assessment:
-    reviewer_id: str
-    backend: str
-    model: str | None
-    call_ok: bool
-    valid: bool
-    errors: list[str]
-    verdict: str | None
-    effective: str  # PASS | FAIL | INCONCLUSIVE | INVALID
-    notes: list[str] = field(default_factory=list)
-    status_counts: dict = field(default_factory=dict)
-    effective_status_counts: dict = field(default_factory=dict)
-    downgraded: list[str] = field(default_factory=list)
-    gate_results: dict = field(default_factory=dict)
-    gate_reproduced: dict = field(default_factory=dict)
-    discrepancies: list[str] = field(default_factory=list)
-    material_discrepancies: int = 0
-    red_flags: list[dict] = field(default_factory=list)
-    required_actions: list[str] = field(default_factory=list)
-    rationale: str = ""
-    citations: list[str] = field(default_factory=list)
-    repro: list[ReproRecord] = field(default_factory=list)
-    review: dict | None = None
-    elapsed_s: float = 0.0
-    meta: dict = field(default_factory=dict)
-
-    @property
-    def repro_failures(self) -> int:
-        return sum(1 for r in self.repro if not r.ok or r.agrees is False)
-
-    def to_dict(self) -> dict:
-        d = asdict(self)
-        d["repro_failures"] = self.repro_failures
-        return d
-
-
-def _invalid(call: CallResult, errors: list[str]) -> Assessment:
-    return Assessment(call.reviewer_id, call.backend, call.model, call.ok, False, errors, None, "INVALID",
-                      elapsed_s=call.elapsed_s, meta=call.meta)
-
-
-class Reproducer:
-    """Re-executes reproductions in the sandbox, caching identical snippets."""
-
-    def __init__(self, sandbox: DuckDBSandbox):
-        self.sandbox = sandbox
-        self._cache: dict[tuple[str, str], SandboxResult] = {}
-
-    def run(self, language: str, code: str) -> SandboxResult:
-        key = (language, code)
-        if key not in self._cache:
-            self._cache[key] = self.sandbox.run({"language": language, "code": code, "expected": None,
-                                                 "tolerance": None})
-        return self._cache[key]
-
-
-def _agrees(value: float | None, target: float | None, tolerance: float | None) -> bool | None:
-    if target is None:
-        return None
-    if value is None:
-        return False
-    tol = tolerance if tolerance is not None else GATE_TOLERANCE_REL * max(1.0, abs(target))
-    return abs(value - target) <= tol + 1e-12 * max(1.0, abs(target))
-
-
-def assess(call: CallResult, *, gate: str, bundle_sha256: str, reproducer: Reproducer,
-           referee: RefereeReport | None) -> Assessment:
-    if not call.ok:
-        return _invalid(call, [f"provider: {call.error}"])
-    try:
-        data = schemas.extract_json_object(call.text)
-    except schemas.ReviewParseError as exc:
-        return _invalid(call, [f"parse: {exc}"])
-    outcome = schemas.validate_review(data, expected_reviewer=call.reviewer_id, expected_gate=gate,
-                                      expected_bundle=bundle_sha256)
-    if not outcome.ok or outcome.review is None:
-        a = _invalid(call, outcome.errors[:15] + ([f"... {len(outcome.errors) - 15} more"] if len(outcome.errors) > 15 else []))
-        a.review = outcome.data
-        return a
-    review = outcome.review
-    a = Assessment(call.reviewer_id, call.backend, call.model, True, True, [], review.verdict, review.verdict,
-                   status_counts=review.status_counts(), rationale=review.verdict_rationale,
-                   red_flags=[f.model_dump() for f in review.red_flags], required_actions=list(review.required_actions),
-                   review=outcome.data, elapsed_s=call.elapsed_s, meta=call.meta)
-    cites = {b.citation_key for c in review.epistemic_claims for b in c.academic_basis}
-    cites |= {f.citation_key for f in review.red_flags}
-    a.citations = sorted(cites)
-
-    # -- re-execute claim reproductions
-    eff_counts = dict(a.status_counts)
-    for c in review.epistemic_claims:
-        r = c.reproduction_sql_or_py
-        if not r.executable:
-            continue
-        res = reproducer.run(r.language, r.code)
-        agrees = _agrees(res.value, r.expected, r.tolerance) if res.ok else (None if r.expected is None else False)
-        a.repro.append(ReproRecord(call.reviewer_id, f"claim {c.claim_id}", r.language, c.status, r.expected, None,
-                                   res.value, res.ok, agrees, res.error, res.elapsed_s))
-        failed = (not res.ok) or agrees is False
-        if failed and c.status in ("VERIFIED", "SUPPORTED"):
-            new = "UNKNOWN" if c.status == "VERIFIED" else "HYPOTHESIS"
-            eff_counts[c.status] -= 1
-            eff_counts[new] += 1
-            why = res.error or f"returned {res.value!r}, expected {r.expected!r} +/- {r.tolerance!r}"
-            a.downgraded.append(f"{c.claim_id} {c.status}->{new}: {why}")
-    a.effective_status_counts = eff_counts
-
-    # -- re-execute gate reproductions and compare with the reported headline numbers
-    imc = review.independent_metrics_check
-    a.gate_results = imc.gate_results()
-    for g in schemas.GATE_NAMES:
-        r = getattr(imc, g).reproduction_sql_or_py
-        headline = gate_headline(imc, g)
-        if not r.executable:
-            a.gate_reproduced[g] = None
-            continue
-        res = reproducer.run(r.language, r.code)
-        agrees = _agrees(res.value, headline, r.tolerance) if res.ok else False
-        if agrees and r.expected is not None:
-            agrees = bool(_agrees(res.value, r.expected, r.tolerance))
-        a.gate_reproduced[g] = bool(res.ok and agrees)
-        a.repro.append(ReproRecord(call.reviewer_id, f"gate {g}", r.language, None, r.expected, headline, res.value,
-                                   res.ok, agrees, res.error, res.elapsed_s))
-
-    # -- compare with the deterministic referee
-    if referee is not None:
-        disc = compare_with_referee(imc, referee)
-        a.discrepancies = [str(d) for d in disc]
-        a.material_discrepancies = sum(1 for d in disc if d.material)
-
-    # -- effective verdict: a PASS counts only if everything it rests on survived re-execution
-    if review.verdict == "PASS":
-        unreproduced = [g for g, ok in a.gate_results.items() if ok and a.gate_reproduced.get(g) is not True]
-        verified_downgraded = [d.split(" ")[0] for d in a.downgraded if "VERIFIED->" in d]
-        if verified_downgraded:
-            a.effective = "INCONCLUSIVE"
-            a.notes.append(f"PASS not counted: VERIFIED claim(s) {', '.join(verified_downgraded)} failed re-execution")
-        elif eff_counts["VERIFIED"] < 1:
-            a.effective = "INCONCLUSIVE"
-            a.notes.append("PASS not counted: no VERIFIED claim survived re-execution")
-        elif unreproduced:
-            a.effective = "INCONCLUSIVE"
-            a.notes.append(f"PASS not counted: passing gate(s) {', '.join(unreproduced)} not reproduced")
-        elif a.material_discrepancies:
-            a.effective = "INCONCLUSIVE"
-            a.notes.append(f"PASS not counted: {a.material_discrepancies} material discrepancy(ies) with the referee")
-    return a
-
-
-# =========================================================================== policy
-
-
-def escalation_plan(gate: str, a: Assessment, b: Assessment) -> tuple[list[str], str | None]:
-    """Return (reasons, skip_reason). Escalate iff reasons is non-empty and skip_reason is None."""
-    if gate == "routine":
-        return [], "routine gate: no escalation"
-    reasons: list[str] = []
-    if gate == "live-deploy":
-        reasons.append("live-deploy: independent third review is mandatory")
-    for x in (a, b):
-        if x.effective == "INVALID":
-            reasons.append(f"{x.reviewer_id}: invalid review ({x.errors[0] if x.errors else 'no detail'})")
-        elif x.effective != "PASS":
-            reasons.append(f"{x.reviewer_id}: effective verdict {x.effective}")
-        if x.repro_failures:
-            reasons.append(f"{x.reviewer_id}: {x.repro_failures} reproduction(s) failed or disagreed on re-execution")
-        if x.material_discrepancies:
-            reasons.append(f"{x.reviewer_id}: {x.material_discrepancies} material discrepancy(ies) with the referee")
-    if a.effective != b.effective:
-        reasons.append(f"disagreement: {a.reviewer_id} {a.effective} vs {b.reviewer_id} {b.effective}")
-    if gate == "prestate-freeze" and a.effective == b.effective == "FAIL":
-        return reasons, "unanimous FAIL: rejection does not need a third review"
-    if gate == "live-deploy" and "FAIL" in (a.effective, b.effective):
-        return reasons, "a blind review FAILed: live-deploy requires unanimity, so the outcome is already REJECT"
-    return reasons, None
-
-
-def decide(gate: str, a: Assessment, b: Assessment, g: Assessment | None, *, escalated: bool) -> tuple[str, list[str]]:
-    A, B = a.effective, b.effective
-    G = g.effective if g is not None else "MISSING"
-    if gate == "routine":
-        if A == B == "PASS":
-            return "APPROVE", ["both blind reviews PASS after re-execution of every reproduction"]
-        if "FAIL" in (A, B) and "PASS" not in (A, B):
-            return "REJECT", [f"blind reviews: {A} / {B} with no PASS"]
-        return "INCONCLUSIVE", [f"blind reviews: {A} / {B}; routine gate does not escalate"]
-    if gate == "prestate-freeze":
-        if not escalated:
-            if A == B == "PASS":
-                return "APPROVE", ["both blind reviews PASS cleanly: reproductions re-executed, consistent with the referee"]
-            if A == B == "FAIL":
-                return "REJECT", ["both blind reviews FAIL"]
-            return "INCONCLUSIVE", ["escalation was required but did not run"]
-        if G == "PASS" and "PASS" in (A, B):
-            return "APPROVE", [f"escalated: Gamma PASS with {ALPHA if A == 'PASS' else BETA} PASS (2 of 3)"]
-        if G == "FAIL":
-            return "REJECT", ["escalated: Gamma FAIL"]
-        if G in ("INVALID", "MISSING"):
-            return "INCONCLUSIVE", [f"escalation did not produce a usable review ({G})"]
-        return "INCONCLUSIVE", [f"escalated: Gamma {G}; Alpha {A} / Beta {B} do not form a PASS majority"]
-    # live-deploy
-    if "FAIL" in (A, B, G):
-        return "REJECT", [f"live-deploy unanimity broken by FAIL (Alpha {A}, Beta {B}, Gamma {G})"]
-    if A == B == G == "PASS":
-        return "APPROVE", ["live-deploy: Alpha, Beta and Gamma all PASS after re-execution"]
-    return "INCONCLUSIVE", [f"live-deploy requires three PASS verdicts (Alpha {A}, Beta {B}, Gamma {G})"]
-
-
-# =========================================================================== config / result
+# =========================================================================== configuration
 
 
 @dataclass
 class CouncilConfig:
-    bundle_dir: Path
-    gate: str = "prestate-freeze"
+    bundle: Path
+    gate: str = "routine"
     project_dir: Path | None = None
-    run_root: Path = Path("council_runs")
-    dry_run: bool = False
-    scenario: str = "consensus"
-    backends: dict[str, Backend] | None = None
-    alpha: str = "auto"
+    out_dir: Path | None = None          # run root; default <bundle dir>/council-runs
+    alpha: str = "auto"                  # auto | colab | agy | replay:PATH
+    beta: str = "codex"                  # codex | replay:PATH
+    synth: str = "anthropic"             # anthropic | replay:PATH | none
     alpha_model: str | None = None
     beta_model: str | None = None
-    gamma_model: str = DEFAULT_GAMMA_MODEL
-    gamma_effort: str = "high"
-    provider_timeout_s: float = 1800.0
+    synth_model: str | None = None       # routine gate only; prestate-freeze / live-deploy force Opus
+    preflight_only: bool = False         # --dry-run: Stage 0 + prompts + backend check, no model call
+    skip_pytest: bool = False
+    extra_holdout: list[str] = field(default_factory=list)
+    seal_tolerance_ns: int = 0
+    review_timeout_s: float = 1800.0
+    synth_timeout_s: float = 1800.0
     lock_timeout_s: float | None = 3600.0
-    sandbox_timeout_s: float = 120.0
-    n_resamples: int = schemas.BOOTSTRAP_MIN_RESAMPLES
-    ci_level: float = schemas.BOOTSTRAP_MIN_CI_LEVEL
-    seal_profile: str = "strict"
-    use_coreutils: bool = True
-    expected_bundle_sha256: str | None = None
-    review_anyway: bool = False
-    pytest_timeout_s: float = 900.0
-    quiet: bool = False
+    sandbox_overrides: dict = field(default_factory=dict)
+    sandbox_workers: int = 2
+    sandbox_budget_s: float = 120.0      # wall time for all snippets of a run; snippets past it are not run
+    max_snippets: int = 2 * MAX_CLAIMS
+    lock_dir: Path | None = None         # provider locks; default: one directory per machine user
+    beta_auth: str | None = None         # codex: auto | chatgpt | api-key (default: $COUNCIL_CODEX_AUTH or auto)
+    agy_executable: str = "agy"
+    codex_executable: str = "codex"
+    label: str = ""                      # shown in the READ header, e.g. "DEMO (stub reviewers)"
+    run_id: str | None = None
+    allow_test_backends: bool = False    # stubs or replays at prestate-freeze / live-deploy: tests and the demo only
+
+    def validate(self) -> None:
+        if self.gate not in GATES:
+            raise UsageError(f"--gate must be one of {', '.join(GATES)}")
+        if self.synth_model and self.gate != "routine":
+            raise UsageError(f"--synth-model is not allowed at --gate {self.gate}: COUNCIL_SPEC forces "
+                             f"{synth_model_for(self.gate)}")
+        if self.skip_pytest and self.gate == "live-deploy":
+            raise UsageError("--skip-pytest is not allowed at --gate live-deploy")
+        for name, value, kinds in (("alpha", self.alpha, ("auto", "colab", "agy")), ("beta", self.beta, ("codex",)),
+                                   ("synth", self.synth, ("anthropic", "none"))):
+            if value not in kinds and not value.startswith("replay:"):
+                raise UsageError(f"--{name} must be one of {', '.join(kinds)} or replay:PATH (got {value!r})")
+            if value.startswith("replay:") and self.gate in CRITICAL_GATES and not self.allow_test_backends:
+                raise UsageError(f"--{name} replay:PATH is not allowed at --gate {self.gate}: COUNCIL_SPEC requires "
+                                 f"the live reviewers and {synth_model_for(self.gate)} there")
+        if self.beta_auth is not None and self.beta_auth not in CodexBackend.AUTH_MODES:
+            raise UsageError(f"--beta-auth must be one of {', '.join(CodexBackend.AUTH_MODES)}")
+        if not (0 < self.sandbox_budget_s <= 3600):
+            raise UsageError("--sandbox-budget must be between 0 and 3600 seconds")
+        if not (0 <= self.max_snippets <= 2 * MAX_CLAIMS):
+            raise UsageError(f"max_snippets must be between 0 and {2 * MAX_CLAIMS}")
+
+
+def _replay(spec: str, name: str) -> ReplayBackend:
+    return ReplayBackend(Path(spec.split(":", 1)[1]).expanduser(), name=name)
+
+
+def live_backend_problems(gate: str, backends: dict[str, Backend | None]) -> list[str]:
+    """Why ``backends`` are not the live council COUNCIL_SPEC requires at ``gate`` (empty: they are). A missing
+    judge is allowed: the run then ends unresolved (exit 3), never PASS."""
+    problems = []
+    for rid in REVIEWERS:
+        b = backends.get(rid)
+        if not is_live(rid, b):
+            problems.append(f"{rid} must be {' or '.join(c.__name__ for c in LIVE_BACKENDS[rid])}, not "
+                            f"{b.describe() if b is not None else 'none'}")
+    synth = backends.get(SYNTH_ID)
+    if synth is not None:
+        if not is_live(SYNTH_ID, synth):
+            problems.append(f"the judge must be AnthropicSynthesizer, not {synth.describe()}")
+        elif synth.model != synth_model_for(gate):
+            problems.append(f"the judge must run {synth_model_for(gate)} at --gate {gate}, not {synth.model}")
+    return problems
+
+
+def replay_mismatches(calls: list[CallResult], who: str) -> list[str]:
+    """Replayed replies that cannot be tied to the prompt this run sent (a reply recorded for other code)."""
+    out = []
+    for c in calls:
+        meta = c.meta or {}
+        if meta.get("transport") == "replay" and meta.get("prompt_matches") is not True:
+            why = ("an unknown prompt (no recorded prompt sha256)" if meta.get("prompt_matches") is None
+                   else "a different prompt than this run sent")
+            out.append(f"{who}'s reply was replayed from {meta.get('path')}, recorded for {why}")
+    return out
+
+
+def served_model_problems(calls: list[CallResult], synth: Backend | None) -> list[str]:
+    """The judge must be the model this gate asked for: a served model that differs is not an adjudication."""
+    if not isinstance(synth, AnthropicSynthesizer):
+        return []
+    out = []
+    for c in calls:
+        served = (c.meta or {}).get("served_model")
+        if c.ok and served and not str(served).startswith(str(synth.model)):
+            out.append(f"the judge call asked for {synth.model} but was served {served}")
+    return out
+
+
+def default_backends(cfg: CouncilConfig) -> dict[str, Backend | None]:
+    alpha = (_replay(cfg.alpha, "replay-alpha") if cfg.alpha.startswith("replay:")
+             else make_alpha_backend(cfg.alpha, model=cfg.alpha_model, agy_executable=cfg.agy_executable))
+    beta = (_replay(cfg.beta, "replay-beta") if cfg.beta.startswith("replay:")
+            else CodexBackend(cfg.codex_executable, model=cfg.beta_model, auth=cfg.beta_auth))
+    if cfg.synth == "none":
+        synth: Backend | None = None
+    elif cfg.synth.startswith("replay:"):
+        synth = _replay(cfg.synth, "replay-synth")
+    else:
+        synth = AnthropicSynthesizer(cfg.synth_model if (cfg.synth_model and cfg.gate == "routine")
+                                     else synth_model_for(cfg.gate))
+    return {"Reviewer_Alpha": alpha, "Reviewer_Beta": beta, SYNTH_ID: synth}
+
+
+# =========================================================================== small helpers
+
+
+class Console:
+    def __init__(self, out: TextIO | None = None, quiet: bool = False):
+        self.out = out or sys.stdout
+        self.quiet = quiet
+
+    def __call__(self, line: str = "") -> None:
+        if not self.quiet:                # model and bundle text may be echoed: never let it drive the terminal,
+            print(strip_control(redact_secrets(line)), file=self.out, flush=True)   # and never echo a secret
+
+    def section(self, title: str) -> None:
+        self(f"\n== {title} " + "=" * max(3, 74 - len(title)))
+
+
+def _utc(now: dt.datetime | None = None) -> str:
+    return (now or dt.datetime.now(dt.timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def new_run_id() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(3)
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _write(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8", errors="backslashreplace")   # a lone surrogate cannot crash a write
+    os.replace(tmp, path)
+    return path
+
+
+def _write_raw(path: Path, call: CallResult) -> None:
+    """A provider's raw reply, plus the sha256 of the prompt it answered (what a later replay is checked against)."""
+    _write(path, call.text if call.ok else f"[provider error] {call.error}\n")
+    _write(path.with_name(path.name + PROMPT_SIDECAR), f"{call.prompt_sha256}  prompt answered by {path.name}\n")
+
+
+def _short(text: str, n: int = 160) -> str:
+    text = " ".join((text or "").split())
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+# =========================================================================== claims adjudication
+
+
+_FILE_LINE = re.compile(r"^\s*(?P<path>[^:\s][^:]*?)\s*:\s*L?(?P<a>\d+)(?:\s*[-–]\s*L?(?P<b>\d+))?\s*$")
+
+
+def resolve_file_line(ref: str, payload: Payload) -> str:
+    """resolved | out_of_range | unresolved (not a staged file) | unparsed | n/a (empty)."""
+    if not ref or not ref.strip():
+        return "n/a"
+    m = _FILE_LINE.match(ref)
+    if not m:
+        return "unparsed"
+    path = m["path"].strip().removeprefix("./")
+    f = payload.file(path)
+    if f is None:
+        return "unresolved"
+    n = len(f.text.splitlines())
+    a, b = int(m["a"]), int(m["b"] or m["a"])
+    return "resolved" if 1 <= a <= b <= n else "out_of_range"
+
+
+@dataclass
+class ClaimRecord:
+    reviewer: str
+    index: int
+    level_claimed: str
+    level_effective: str          # VERIFIED | SUPPORTED | HYPOTHESIS | UNKNOWN | FALSIFIED
+    flag: str
+    domain: str
+    file_line: str
+    file_line_status: str
+    finding: str
+    academic_basis: list[dict]
+    snippet: str
+    sandbox: dict | None          # SnippetResult.to_dict(), None when no snippet was supplied
+    note: str = ""
+
+    @property
+    def sandbox_status(self) -> str:
+        return (self.sandbox or {}).get("status", "none")
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    def for_judge(self) -> dict:
+        sb = self.sandbox or {}
+        return {
+            "reviewer": self.reviewer, "claim": self.index, "level_claimed": self.level_claimed,
+            "level_after_sandbox": self.level_effective, "flag": self.flag, "domain": self.domain,
+            "file_line": self.file_line, "file_line_status": self.file_line_status, "finding": self.finding,
+            "reproduction_sql_or_py": self.snippet,
+            "sandbox": None if not self.sandbox else {
+                k: sb.get(k) for k in ("status", "language", "detail", "value", "columns", "rows", "stdout",
+                                       "stderr", "elapsed_s", "settings", "code_sha256")},
+            "note": self.note,
+        }
+
+
+def adjudicate_claim(reviewer: str, index: int, claim: Any, result: SnippetResult | None,
+                     payload: Payload) -> ClaimRecord:
+    """Deterministic: a confirming snippet makes the claim VERIFIED, a falsifying one FALSIFIED; a VERIFIED claim
+    without a decisive snippet drops to SUPPORTED."""
+    level = claim.level
+    note = ""
+    status = result.status if result is not None else "skipped"
+    if status == "confirmed":
+        effective = "VERIFIED"
+        if level != "VERIFIED":
+            note = f"claimed {level}; the sandbox confirmed it"
+    elif status == "falsified":
+        effective = "FALSIFIED"
+        note = "the reproduction snippet falsified the claim on the sample data"
+    else:
+        effective = "SUPPORTED" if level == "VERIFIED" else level
+        if level == "VERIFIED":
+            note = ("claimed VERIFIED without a reproduction snippet: downgraded to SUPPORTED" if status == "skipped"
+                    else f"claimed VERIFIED but the snippet ended '{status}': downgraded to SUPPORTED")
+    return ClaimRecord(
+        reviewer=reviewer, index=index, level_claimed=level, level_effective=effective, flag=claim.flag,
+        domain=claim.domain, file_line=claim.file_line, file_line_status=resolve_file_line(claim.file_line, payload),
+        finding=claim.finding, academic_basis=[b.model_dump() for b in claim.academic_basis],
+        snippet=claim.reproduction_sql_or_py,
+        sandbox=None if result is None or status == "skipped" else result.to_dict(), note=note)
+
+
+# =========================================================================== reviewer outcomes
+
+
+@dataclass
+class ReviewerOutcome:
+    reviewer: str
+    status: str                   # valid | invalid | error
+    review: Review | None = None
+    data: dict | None = None
+    errors: list[str] = field(default_factory=list)
+    calls: list[CallResult] = field(default_factory=list)
+    repaired: bool = False
+    repair_changes: list[str] = field(default_factory=list)   # what the repair changed against the rejected reply
+
+    def to_dict(self) -> dict:
+        return {"reviewer": self.reviewer, "status": self.status, "repaired": self.repaired,
+                "repair_changes": self.repair_changes,
+                "errors": self.errors[:40], "review": self.data if self.status == "valid" else None,
+                "calls": [c.to_dict() for c in self.calls]}
+
+
+def repair_changes(rejected_text: str, repaired: Review) -> list[str]:
+    """What a repair changed that matters for the verdict, against the rejected reply read leniently.
+
+    A repair exists to fix the form of a reply (a citation key, a missing field), not its findings. A changed
+    verdict, a FAIL / NEEDS_ESCALATION flag that disappeared, or a metric check that went from false to true is
+    reported here, and keeps the run off the fast path."""
+    first = loose_review_facts(rejected_text)
+    out: list[str] = []
+    other = [v for v in first["verdicts"] if v != repaired.verdict]
+    if other:
+        out.append(f"the repair changed the verdict ({'/'.join(first['verdicts'])} -> {repaired.verdict})")
+    counts = repaired.flag_counts()
+    for f in ("FAIL", "NEEDS_ESCALATION"):
+        if first["flags"][f] > counts[f]:
+            out.append(f"the repair dropped {first['flags'][f] - counts[f]} {f} flag(s)")
+    now = repaired.independent_metrics_check.as_dict()
+    flipped = [k for k in first["false_checks"] if now.get(k)]
+    if flipped:
+        out.append("the repair turned " + ", ".join(flipped) + " from false to true")
+    return out
+
+
+def stage0_fast_path_warnings(report: Stage0Report) -> list[str]:
+    """Stage 0 WARNs that leave a two-reviewer PASS without its usual backing: no closed-oven guard, no git HEAD,
+    a hold-out window other than 30 days. A dirty working tree alone is not one of them: the per-file hashes
+    pin the reviewed code, and routine reviews of uncommitted work are the common case."""
+    out = []
+    for c in report.checks:
+        if c.status != WARN:
+            continue
+        if c.name == "artifact_integrity" and (c.data or {}).get("git_head"):
+            continue
+        out.append(f"Stage 0 {c.name} WARN: {c.detail}")
+    return out
+
+
+def fast_path_blockers(gate: str, outcomes: dict[str, ReviewerOutcome], claims: list[ClaimRecord],
+                       required: tuple[str, ...], stage0_warnings: list[str] | tuple[str, ...] = ()) -> list[str]:
+    """Why the zero-API fast path does not apply (empty list = it applies)."""
+    reasons: list[str] = []
+    if gate != "routine":
+        reasons.append(f"gate {gate}: always escalates to {synth_model_for(gate)}")
+    reasons += list(stage0_warnings)
+    valid = {rid: o.review for rid, o in outcomes.items() if o.review is not None}
+    for rid in REVIEWERS:
+        o = outcomes.get(rid)
+        reasons += replay_mismatches(o.calls, rid) if o is not None else []
+        if o is None or o.review is None:
+            reasons.append(f"{rid} produced no valid review ({o.status if o else 'missing'})")
+        elif o.review.verdict != "PASS":
+            reasons.append(f"{rid} verdict {o.review.verdict}")
+    if len(valid) == len(REVIEWERS):
+        a, b = (valid[rid].independent_metrics_check.as_dict() for rid in REVIEWERS)
+        diff = [k for k in required if a[k] != b[k]]
+        if diff:
+            reasons.append("required metric checks disagree: " + ", ".join(diff))
+        rest = [k for k in METRIC_FIELDS if k not in required and a[k] != b[k]]
+        if rest:  # the fast path needs agreement on all six, not only on the bundle's required set
+            reasons.append("metric checks outside the required set disagree: " + ", ".join(rest))
+    for rid in REVIEWERS:
+        o = outcomes.get(rid)
+        if o is not None and o.repair_changes:
+            reasons += [f"{rid}: {change}" for change in o.repair_changes]
+    flagged = [c for c in claims if c.flag in ("FAIL", "NEEDS_ESCALATION")]
+    if flagged:
+        counts = {f: sum(1 for c in flagged if c.flag == f) for f in ("FAIL", "NEEDS_ESCALATION")}
+        reasons.append("flagged claims: " + ", ".join(f"{n} {f}" for f, n in counts.items() if n))
+    falsified = [c for c in claims if c.level_effective == "FALSIFIED"]
+    if falsified:
+        reasons.append(f"{len(falsified)} claim(s) falsified by the sandbox")
+    unrun = [c for c in claims if c.sandbox_status == "not_run"]
+    if unrun:
+        reasons.append(f"{len(unrun)} snippet(s) not run: the sandbox budget for this run was spent")
+    unproven = [c for c in claims if c.level_claimed == "VERIFIED" and c.sandbox_status in UNPROVEN_STATUSES]
+    if unproven:  # the reviewer asserted a proof the sandbox could not run: the judge weighs what is left
+        reasons.append(f"{len(unproven)} claim(s) asserted VERIFIED but the sandbox proved nothing ("
+                       + ", ".join(f"{c.reviewer}#{c.index} {c.sandbox_status}" for c in unproven[:8]) + ")")
+    reasons += evidence_gaps(outcomes, claims)
+    return reasons
+
+
+_UNRESOLVED_LINES = ("unresolved", "out_of_range", "unparsed")
+UNPROVEN_STATUSES = ("error", "timeout", "blocked", "skipped")   # a snippet ran into these: no proof either way
+
+
+def evidence_gaps(outcomes: dict[str, ReviewerOutcome], claims: list[ClaimRecord]) -> list[str]:
+    """What a PASS review leaves unbacked (the fast path needs none of these; the judge weighs them otherwise):
+
+    - a claim whose file_line does not resolve to a staged file and line;
+    - a check reported true without a flag-NONE claim, in a domain that covers it, whose file_line resolves
+      (the prompt asks for exactly that claim for every true check);
+    - an automatic-FAIL check reported false (the bundle may leave it unrequired; the rubric does not);
+    - no citation from the registry at all (UNKNOWN only);
+    - with both reviews PASS: a literature mandate (COUNCIL_SPEC section 5) that no claim addresses."""
+    out: list[str] = []
+    passing = [rid for rid in REVIEWERS
+               if outcomes.get(rid) is not None and outcomes[rid].review is not None
+               and outcomes[rid].review.verdict == "PASS"]
+    for rid in passing:
+        review = outcomes[rid].review
+        assert review is not None
+        mine = [c for c in claims if c.reviewer == rid]
+        bad = [c for c in mine if c.file_line_status in _UNRESOLVED_LINES]
+        if bad:
+            out.append(f"{rid}: {len(bad)} claim(s) cite a file_line that does not resolve in the staged payload ("
+                       + ", ".join(f"#{c.index} {c.file_line_status}" for c in bad[:8]) + ")")
+        checks = review.independent_metrics_check.as_dict()
+        unbacked = [k for k in METRIC_FIELDS if checks[k] and not any(
+            c.flag == "NONE" and c.domain in METRIC_EVIDENCE_DOMAINS[k] and c.file_line_status == "resolved"
+            for c in mine)]
+        if unbacked:
+            out.append(f"{rid} reports true, without a flag-NONE claim whose file_line resolves in a domain that "
+                       "covers the check: " + ", ".join(unbacked))
+        auto = [k for k in AUTO_FAIL_CHECKS if not checks[k]]
+        if auto:
+            out.append(f"{rid} passes although it reports {', '.join(auto)} false (an automatic FAIL in the "
+                       "rubric, required by the bundle or not)")
+        if not {b["citation"] for c in mine for b in c.academic_basis} - {UNKNOWN_BASIS}:
+            out.append(f"{rid}: the PASS cites no work from the citation registry (UNKNOWN only)")
+    if len(passing) == len(REVIEWERS):
+        covered = {c.domain for c in claims if c.reviewer in passing}
+        missing = [d for d in MANDATE_DOMAINS if d not in covered]
+        if missing:
+            out.append("no claim addresses literature mandate(s) "
+                       + ", ".join(f"{MANDATE_DOMAINS.index(d) + 1} ({d})" for d in missing))
+    return out
+
+
+def judge_guardrails(synthesis: Synthesis, outcomes: dict[str, ReviewerOutcome], claims: list[ClaimRecord]) -> list[str]:
+    """Deterministic checks that can overrule a judge PASS (fail closed)."""
+    problems: list[str] = []
+    if synthesis.verdict == "PASS":
+        missing = [rid for rid in REVIEWERS if outcomes.get(rid) is None or outcomes[rid].review is None]
+        if missing:
+            problems.append("judge PASS without a valid review from " + ", ".join(missing))
+        upheld = [c for c in claims if c.flag == "FAIL" and c.level_effective == "VERIFIED"]
+        if upheld:
+            problems.append(f"judge PASS contradicts {len(upheld)} sandbox-VERIFIED FAIL finding(s): "
+                            + "; ".join(f"{c.reviewer}#{c.index}" for c in upheld))
+    return problems
+
+
+# =========================================================================== deterministic buckets
+
+
+def deterministic_buckets(outcomes: dict[str, ReviewerOutcome], claims: list[ClaimRecord],
+                          required: tuple[str, ...]) -> dict[str, list[dict]]:
+    """Three buckets built without a model (fast path, unresolved runs). Labels: the claims' effective levels."""
+    agree: list[dict] = []
+    disagree: list[dict] = []
+    unique: list[dict] = []
+    valid = {rid: o.review for rid, o in outcomes.items() if o.review is not None}
+    if len(valid) == len(REVIEWERS):
+        ma, mb = (valid[rid].independent_metrics_check.as_dict() for rid in REVIEWERS)
+        both_true = [k for k in METRIC_FIELDS if ma[k] and mb[k]]
+        if both_true:
+            agree.append({"label": "SUPPORTED", "domain": "metrics_definition",
+                          "statement": "Both reviewers independently judged true: " + ", ".join(both_true) + ".",
+                          "evidence": "independent_metrics_check of each review", "academic_basis": []})
+        for k in METRIC_FIELDS:
+            if ma[k] != mb[k]:
+                disagree.append({"label": "UNKNOWN", "domain": "metrics_definition", "topic": k,
+                                 "reviewer_alpha_position": str(ma[k]).lower(),
+                                 "reviewer_beta_position": str(mb[k]).lower(),
+                                 "why_they_differ": "independent judgements differ",
+                                 "resolution": ("required for this bundle: unresolved without the judge" if k in
+                                                required else "not required for this bundle"),
+                                 "academic_basis": []})
+        va, vb = (valid[rid].verdict for rid in REVIEWERS)
+        if va == vb:
+            agree.append({"label": "SUPPORTED", "domain": "other", "statement": f"Both reviewers' verdict: {va}.",
+                          "evidence": "the two blind reviews", "academic_basis": []})
+        else:
+            disagree.append({"label": "UNKNOWN", "domain": "other", "topic": "verdict",
+                             "reviewer_alpha_position": va, "reviewer_beta_position": vb,
+                             "why_they_differ": "see the flagged claims below",
+                             "resolution": "unresolved without the judge", "academic_basis": []})
+    rank = {"VERIFIED": 3, "SUPPORTED": 2, "HYPOTHESIS": 1, "UNKNOWN": 0}
+    by_domain: dict[str, dict[str, list[ClaimRecord]]] = {}
+    for c in claims:
+        by_domain.setdefault(c.domain, {}).setdefault(c.reviewer, []).append(c)
+    for domain, per in by_domain.items():
+        cs = [c for rid in REVIEWERS for c in per.get(rid, [])]
+        clean = all(c.flag == "NONE" and c.level_effective != "FALSIFIED" for c in cs)
+        if len(per) == len(REVIEWERS) and clean:
+            basis: dict[str, dict] = {}
+            for c in cs:
+                for b in c.academic_basis:
+                    basis.setdefault(b["citation"], b)
+            agree.append({
+                "label": min((c.level_effective for c in cs), key=lambda lv: rank[lv]), "domain": domain,
+                "statement": "Both reviewers examined this domain and flagged no defect. " + " | ".join(
+                    f"{c.reviewer}: {_short(c.finding, 240)}" for c in cs),
+                "evidence": "; ".join(c.file_line for c in cs if c.file_line) or "(no file_line)",
+                "academic_basis": list(basis.values())})
+            continue
+        for c in cs:
+            unique.append({
+                "label": c.level_effective if c.level_effective != "FALSIFIED" else "UNKNOWN", "domain": c.domain,
+                "reviewer": c.reviewer, "finding": c.finding,
+                "assessment": (f"flag {c.flag}; {c.level_claimed} -> {c.level_effective}; sandbox {c.sandbox_status}"
+                               + (f"; {c.note}" if c.note else "")),
+                "academic_basis": c.academic_basis})
+    return {"where_reviewers_agree": agree, "where_reviewers_disagree": disagree, "unique_discoveries": unique}
+
+
+# =========================================================================== result
 
 
 @dataclass
 class CouncilResult:
-    decision: str
     exit_code: int
-    run_id: str
-    run_dir: Path
-    read_md: Path
-    read_json: Path
+    verdict: str                 # PASS | FAIL | NEEDS_ESCALATION | BLOCKED | PREFLIGHT
+    path: str                    # fast-path | escalated | unresolved | stage0-abort | outbound-abort | preflight
+    run_dir: Path | None
     record: dict
 
-
-class Console:
-    def __init__(self, out: TextIO, quiet: bool = False):
-        self.out = out
-        self.quiet = quiet
-
-    def __call__(self, line: str = "") -> None:
-        if not self.quiet:
-            print(line, file=self.out, flush=True)
-
-    def section(self, title: str) -> None:
-        self()
-        self(f"== {title} ==")
+    @property
+    def read_md(self) -> Path | None:
+        return self.run_dir / "READ.md" if self.run_dir else None
 
 
-def _fmt(x: Any, nd: int = 2) -> str:
-    if x is None:
-        return "n/a"
-    if isinstance(x, float):
-        return f"{x:,.{nd}f}"
-    return str(x)
+# =========================================================================== the pipeline
 
 
-def _utcnow() -> dt.datetime:
-    return dt.datetime.now(dt.timezone.utc)
-
-
-def _default_backends(cfg: CouncilConfig) -> dict[str, Backend]:
-    return {
-        ALPHA: make_alpha_backend(cfg.alpha, model=cfg.alpha_model),
-        BETA: CodexBackend(model=cfg.beta_model),
-        GAMMA: AnthropicBackend(cfg.gamma_model, effort=cfg.gamma_effort, timeout_s=cfg.provider_timeout_s),
-    }
-
-
-# =========================================================================== orchestration
-
-
-def run_council(cfg: CouncilConfig, out: TextIO | None = None) -> CouncilResult:
-    if cfg.gate not in schemas.COUNCIL_GATES:
-        raise ValueError(f"--gate must be one of {', '.join(schemas.COUNCIL_GATES)}")
-    say = Console(out or sys.stdout, cfg.quiet)
-    t_start = time.monotonic()
-    spec = BundleSpec.load(cfg.bundle_dir, project_dir=cfg.project_dir)
-    run_root = Path(cfg.run_root).resolve()
-    run_root.mkdir(parents=True, exist_ok=True)
-    pre_digest = sha256_file(spec.manifest) if spec.manifest.is_file() else "0" * 64
-    created = _utcnow()
-    run_id = f"{created.strftime('%Y%m%dT%H%M%SZ')}-{pre_digest[:8]}-{secrets.token_hex(2)}"
+def run_council(cfg: CouncilConfig, *, backends: dict[str, Backend | None] | None = None,
+                out: TextIO | None = None, quiet: bool = False) -> CouncilResult:
+    """Run one council review. Stage 0 violations raise ``SystemExit(1)`` (COUNCIL_SPEC section 2)."""
+    say = Console(out, quiet)
+    cfg.validate()
+    try:
+        bundle = load_bundle(cfg.bundle, project_dir=cfg.project_dir, extra_holdout=cfg.extra_holdout)
+    except BundleError as exc:
+        raise UsageError(str(exc)) from exc
+    run_root = Path(cfg.out_dir).expanduser().absolute() if cfg.out_dir else bundle.config_path.parent / "council-runs"
+    why = HoldoutGuard(bundle.holdout, bundle.project_dir).inside_oven(run_root)   # stat-only probe
+    if why:
+        raise UsageError(f"refusing to write council runs into the sealed hold-out: {run_root} {why}")
+    run_id = cfg.run_id or new_run_id()
     run_dir = run_root / run_id
-    run_dir.mkdir(parents=True)
-    mode = "dry-run: stub providers, zero tokens" if cfg.dry_run else "live providers"
-    rec: dict[str, Any] = {
-        "council_version": __version__, "schema_version": schemas.SCHEMA_VERSION, "run_id": run_id,
-        "created_at": created.isoformat(timespec="seconds"), "gate": cfg.gate, "dry_run": cfg.dry_run,
-        "scenario": cfg.scenario if cfg.dry_run else None,
-        "bundle": {"name": spec.name, "root": str(spec.root), "sha256": None},
-        "stage0": None, "referee": None, "reviews": {}, "providers": {}, "prompts": {},
-        "escalation": {"required": False, "reasons": [], "performed": False, "skipped": None},
-        "post_review_seal": None, "decision": None, "exit_code": None, "rationale": [],
-        "tokens": {"stage0": 0, "referee": 0, "providers_called": 0},
-    }
-    say(f"pm-maker council {__version__} | gate={cfg.gate} | {mode}")
-    say(f"bundle : {spec.name}  ({spec.root})")
-    say(f"run    : {run_id}")
-
     lock = FlockLock(run_root / "council.lock", blocking=False)
     try:
         lock.acquire()
     except LockBusy:
-        say("council.lock is held by another council run: refusing to run concurrently")
-        return _finish(rec, "BLOCKED", ["another council run holds council.lock (flock)"], run_dir, run_root,
-                       say, t_start, lock=None)
+        say(f"another council run holds {run_root / 'council.lock'} (exit {EXIT_BUSY})")
+        return CouncilResult(EXIT_BUSY, "BUSY", "busy", None, {})
     try:
-        return _pipeline(cfg, spec, rec, run_dir, run_root, say, t_start, lock)
+        return _pipeline(cfg, bundle, run_root, run_dir, run_id, backends, say)
     finally:
         lock.release()
 
 
-def _pipeline(cfg: CouncilConfig, spec: BundleSpec, rec: dict, run_dir: Path, run_root: Path, say: Console,
-              t_start: float, lock: FlockLock) -> CouncilResult:
-    # ---------------------------------------------------------------- Stage 0
-    say.section("Stage 0 | zero-token pre-flight")
-    report = run_stage0(bundle_dir=spec.root, seal_file=spec.seal_file, manifest=spec.manifest,
-                        project_dir=spec.project_dir, seal_profile=cfg.seal_profile,
-                        use_coreutils=cfg.use_coreutils and shutil.which("sha256sum") is not None,
-                        pytest_timeout_s=cfg.pytest_timeout_s)
-    man = report.by_name("sha256_manifest")
-    digest = man.data.get("bundle_sha256")
-    rec["bundle"]["sha256"] = digest
-    if cfg.expected_bundle_sha256 and man.status == PASS:
-        pinned = cfg.expected_bundle_sha256.lower()
-        report.results.append(GateResult(
-            "bundle_pin", PASS if digest == pinned else FAIL,
-            "bundle digest matches the pinned prestate" if digest == pinned
-            else f"bundle digest {digest[:16]}... != pinned {pinned[:16]}..."))
-    for r in report.results:
-        extra = ""
-        if r.name == "sha256_manifest" and r.data.get("coreutils_check") is not None:
-            extra = f" [coreutils sha256sum --check: {'agrees' if r.data['coreutils_check'] else 'DISAGREES'}]"
-        say(f"  {r.status:<5} {r.name:<16} {r.summary}{extra}")
-        for d in r.details[:8]:
-            say(f"        - {d}")
-    say(f"  tokens spent: {report.tokens_spent}")
-    rec["stage0"] = report.to_dict()
-    if not report.passed:
-        failed = [r.name for r in report.results if r.blocking]
-        return _finish(rec, "BLOCKED", [f"Stage 0 failed: {', '.join(failed)}; no provider was called"], run_dir,
-                       run_root, say, t_start, lock)
-
-    # ---------------------------------------------------------------- Stage 1
-    say.section("Stage 1 | deterministic referee (zero tokens)")
-    sealed = sealed_paths_from(spec.seal_file, spec.root)
+def _pipeline(cfg: CouncilConfig, bundle: Bundle, run_root: Path, run_dir: Path, run_id: str,
+              injected: dict[str, Backend | None] | None, say: Console) -> CouncilResult:
+    """The pipeline, guarded: a crash after Stage 0 (a prompt may have gone out) still writes READ, READ.json,
+    MANIFEST and a ledger line, and ends unresolved (exit 3). Usage errors and sys.exit propagate."""
+    state: dict[str, Any] = {"sent": []}
     try:
-        sandbox = DuckDBSandbox(SandboxConfig(database=spec.database, data_dirs=spec.data_dirs,
-                                              denied_paths=tuple(sealed), timeout_s=cfg.sandbox_timeout_s))
-        settings = sandbox.settings()
-    except (SandboxPolicyError, FileNotFoundError) as exc:
-        return _finish(rec, "BLOCKED", [f"sandbox refused to start: {exc}"], run_dir, run_root, say, t_start, lock)
-    say(f"  sandbox: access_mode={settings['access_mode']} memory_limit={settings['memory_limit']} "
-        f"threads={settings['threads']} external_access={settings['enable_external_access']} "
-        f"config_locked={settings['lock_configuration']}")
-    metrics_sql = parse_named_sql(spec.metrics_sql.read_text(encoding="utf-8")) if spec.metrics_sql else {}
-    try:
-        referee = compute_referee(sandbox, bundle_sha256=digest, window=spec.window, metrics_sql=metrics_sql,
-                                  n_resamples=cfg.n_resamples, ci_level=cfg.ci_level)
-    except Exception as exc:  # data contract violated: the gates cannot be established
-        rec["referee"] = {"error": f"{type(exc).__name__}: {exc}"}
-        return _finish(rec, "REJECT", [f"referee could not recompute the gates: {exc}"], run_dir, run_root, say,
-                       t_start, lock)
-    rec["referee"] = referee.to_dict()
-    rec["sandbox_settings"] = settings
-    _print_referee(say, referee)
-    if not referee.all_gates_pass and not cfg.review_anyway:
-        failed = [g for g, ok in referee.gates.items() if not ok]
-        return _finish(rec, "REJECT", [f"referee: pre-registered gate(s) failed: {', '.join(failed)}; "
-                                       "rejected before any model call (zero tokens)"], run_dir, run_root, say,
-                       t_start, lock)
+        return _pipeline_body(cfg, bundle, run_root, run_dir, run_id, injected, say, state)
+    except UsageError:
+        raise
+    except Exception as exc:
+        if not state.get("after_stage0"):
+            raise
+        return _crashed(state, exc, run_root, run_dir, say)
 
-    # ---------------------------------------------------------------- Stage 2
-    say.section("Stage 2 | blind parallel reviews")
-    packet = build_packet(spec, digest, sandbox, sealed, referee, metrics_sql)
-    prompts = {rid: build_review_prompt(packet, rid, cfg.gate) for rid in (ALPHA, BETA)}
-    (run_dir / "prompts").mkdir()
-    for rid, p in prompts.items():
-        (run_dir / "prompts" / f"{rid}.txt").write_text(p.combined(), encoding="utf-8")
-        rec["prompts"][rid] = p.sha256()
-    if cfg.backends is not None:
-        backends = cfg.backends
-    elif cfg.dry_run:
-        from .demo import stub_backends
 
-        backends = stub_backends(sandbox, scenario=cfg.scenario)
-    else:
-        backends = _default_backends(cfg)
-    for rid in (ALPHA, BETA, GAMMA):
-        ok, why = backends[rid].available()
-        say(f"  {rid:<15} -> {backends[rid].describe():<34} {'ready' if ok else 'UNAVAILABLE: ' + why}")
-    say(f"  blind: each reviewer gets only its own prompt (sha256 Alpha {rec['prompts'][ALPHA][:12]}..., "
-        f"Beta {rec['prompts'][BETA][:12]}...); parallel threads, flock per provider")
-    lock_dir = run_root / "locks"
-    try:
-        calls = run_parallel({rid: (backends[rid], prompts[rid]) for rid in (ALPHA, BETA)},
-                             schema=schemas.provider_schema,
-                             timeout_s=cfg.provider_timeout_s, lock_dir=lock_dir, lock_timeout_s=cfg.lock_timeout_s)
-    except PermissionError as exc:
-        return _finish(rec, "BLOCKED", [f"secret blocker refused to send a prompt: {exc}"], run_dir, run_root, say,
-                       t_start, lock)
-    rec["tokens"]["providers_called"] += sum(1 for c in calls.values() if c.ok)
-    reproducer = Reproducer(sandbox)
-    assessments: dict[str, Assessment] = {}
-    (run_dir / "raw").mkdir()
-    for rid in (ALPHA, BETA):
-        c = calls[rid]
-        (run_dir / "raw" / f"{rid}.txt").write_text(c.text or f"<no output: {c.error}>", encoding="utf-8")
-        rec["providers"][rid] = c.to_dict()
-        assessments[rid] = assess(c, gate=cfg.gate, bundle_sha256=digest, reproducer=reproducer, referee=referee)
-        _print_assessment(say, assessments[rid], c)
-    a, b = assessments[ALPHA], assessments[BETA]
-
-    # ---------------------------------------------------------------- Stage 3
-    say.section(f"Stage 3 | escalation policy ({cfg.gate})")
-    reasons, skip = escalation_plan(cfg.gate, a, b)
-    rec["escalation"].update(required=bool(reasons) and skip is None, reasons=reasons, skipped=skip)
-    g: Assessment | None = None
-    if reasons and skip is None:
-        for r in reasons:
-            say(f"  reason: {r}")
-        gprompt = build_escalation_prompt(
-            packet, cfg.gate,
-            reviews={rid: (x.review if x.valid else {"invalid": True, "errors": x.errors}) for rid, x in assessments.items()},
-            reproduction_log=[r.to_dict() for x in assessments.values() for r in x.repro],
-            referee=referee.to_dict(), reasons=reasons)
-        (run_dir / "prompts" / f"{GAMMA}.txt").write_text(gprompt.combined(), encoding="utf-8")
-        rec["prompts"][GAMMA] = gprompt.sha256()
+def _crashed(state: dict, exc: BaseException, run_root: Path, run_dir: Path, say: Console) -> CouncilResult:
+    rec = state["rec"]
+    kind = type(exc).__name__
+    say(f"  COUNCIL ERROR after Stage 0: {kind}: {_short(strip_control(str(exc)), 300)}")
+    rec["error"] = {"type": kind, "message": strip_control(str(exc))[:4000],
+                    "traceback": strip_control("".join(traceback.format_exception(exc)))[-20000:]}
+    sent = state["sent"]
+    buckets = None
+    if state.get("outcomes") is not None and state.get("claims") is not None:
         try:
-            gc = invoke(backends[GAMMA], gprompt, reviewer_id=GAMMA, schema=schemas.provider_schema(GAMMA),
-                        timeout_s=cfg.provider_timeout_s,
-                        lock_dir=lock_dir, lock_timeout_s=cfg.lock_timeout_s)
-        except PermissionError as exc:
-            return _finish(rec, "BLOCKED", [f"secret blocker refused to send the escalation prompt: {exc}"], run_dir,
-                           run_root, say, t_start, lock)
-        rec["tokens"]["providers_called"] += int(gc.ok)
-        (run_dir / "raw" / f"{GAMMA}.txt").write_text(gc.text or f"<no output: {gc.error}>", encoding="utf-8")
-        rec["providers"][GAMMA] = gc.to_dict()
-        g = assess(gc, gate=cfg.gate, bundle_sha256=digest, reproducer=reproducer, referee=referee)
-        assessments[GAMMA] = g
-        rec["escalation"]["performed"] = True
-        _print_assessment(say, g, gc)
-    else:
-        say(f"  no escalation: {skip or 'both blind reviews PASS cleanly (reproduced, consistent with the referee)'}")
-    rec["reviews"] = {rid: x.to_dict() for rid, x in assessments.items()}
-
-    # ---------------------------------------------------------------- seal re-check + decision
-    say.section("Decision")
-    post = verify_seal(spec.seal_file, spec.root, profile=cfg.seal_profile)
-    rec["post_review_seal"] = asdict(post)
-    say(f"  post-review seal re-check: {post.status} ({post.summary})")
-    if post.blocking:
-        return _finish(rec, "BLOCKED", ["the sealed hold-out changed during the review: " + "; ".join(post.details[:3])],
-                       run_dir, run_root, say, t_start, lock)
-    decision, why = decide(cfg.gate, a, b, g, escalated=rec["escalation"]["performed"])
-    return _finish(rec, decision, why, run_dir, run_root, say, t_start, lock)
+            buckets = deterministic_buckets(state["outcomes"], state["claims"], state["required"])
+        except Exception:  # noqa: BLE001 - the report must still be written
+            buckets = None
+    rec.update(verdict="NEEDS_ESCALATION", path="error", exit_code=EXIT_UNRESOLVED, buckets=buckets,
+               decision=[f"council error after Stage 0 ({kind}: {_short(str(exc), 400)}); no verdict was reached "
+                         "(fail closed)",
+                         "sent before the error: " + (", ".join(sent) if sent else "nothing")])
+    rec.setdefault("synthesis", None)
+    try:
+        return _finish(rec, run_root, run_dir, say, state["t_start"])
+    except Exception as again:  # noqa: BLE001 - last resort: a plain, ASCII-only record
+        rec["error"]["finish_error"] = f"{type(again).__name__}: {again}"[:2000]
+        run_dir.mkdir(parents=True, exist_ok=True)
+        body = json.dumps(rec, indent=1, ensure_ascii=True, default=str)
+        _write(run_dir / "READ.json", body)
+        _write(run_dir / "READ.md", f"# READ: council error\n\n**Verdict: NEEDS_ESCALATION** (exit {EXIT_UNRESOLVED}: "
+               f"{PATH_MEANING['error']}); path: `error`\n\n- {kind} after Stage 0; the full report could not be "
+               "rendered (see READ.json)\n")
+        with open(run_root / "ledger.jsonl", "a", encoding="utf-8", errors="backslashreplace") as fh:
+            fh.write(json.dumps({"run_id": rec.get("run_id"), "finished_utc": _utc(), "gate": rec.get("gate"),
+                                 "verdict": "NEEDS_ESCALATION", "path": "error", "exit_code": EXIT_UNRESOLVED,
+                                 "error": kind}, ensure_ascii=True) + "\n")
+        return CouncilResult(EXIT_UNRESOLVED, "NEEDS_ESCALATION", "error", run_dir, rec)
 
 
-def _print_referee(say: Console, ref: RefereeReport) -> None:
-    say(f"  window {ref.window_start}..{ref.window_end} ({ref.window_days} days)")
-    st = lambda ok: "PASS" if ok else "FAIL"  # noqa: E731
-    s, q, bt, mg, hs = ref.settle_cw, ref.queue_position, ref.clustered_bootstrap, ref.move_g, ref.half_split
-    say(f"  {st(s['passed']):<5} settle_cw            total {_fmt(s['value'])}, "
-        f"{'settlement-marked' if s['settlement_marked'] else 'NOT settlement-marked'}")
-    qtxt = f"Q={q['q_assumed']}" + (" (verified Q=0)" if q["q_assumed"] == 0 and q["q0_verified"] else
-                                    " (conservative haircut)" if q["q_assumed"] == schemas.Q_CONSERVATIVE else "")
-    say(f"  {st(q['passed']):<5} queue_position       {qtxt}")
-    say(f"  {st(bt['passed']):<5} clustered_bootstrap  CI_low {_fmt(bt['ci_low'])} (governing: {bt['governing_scheme']}; "
-        f"{bt['n_resamples']:,} resamples; {bt['ci_level']:.0%} percentile CI)")
-    for name, sc in bt["schemes"].items():
-        say(f"          {name:<38} [{_fmt(sc['ci_low'])}, {_fmt(sc['ci_high'])}]  clusters={sc['clusters']}")
-    say(f"  {st(mg['passed']):<5} move_g               z = {_fmt(mg['z'], 3)} (threshold <= {schemas.MOVE_G_Z_MAX}; "
-        f"n={mg['n']})")
-    f1, f2 = hs["first_half"], hs["second_half"]
-    say(f"  {st(hs['passed']):<5} half_split           {f1['start']}..{f1['end']}: {_fmt(f1['settle_cw'])} "
-        f"({f1['data_days']}/15 days) | {f2['start']}..{f2['end']}: {_fmt(f2['settle_cw'])} ({f2['data_days']}/15 days)")
-    for n in ref.notes:
-        say(f"        note: {n}")
-    say(f"  referee: {'ALL GATES PASS' if ref.all_gates_pass else 'GATE FAILURE'} in {ref.elapsed_s:.2f}s, tokens spent: 0")
+def _context(bundle: Bundle, gate: str, required: tuple[str, ...], manifest: dict) -> RunContext:
+    git = manifest.get("git") or {}
+    summary = manifest.get("holdout_summary") or {}
+    head = git.get("head")
+    return RunContext(title=bundle.title, gate=gate, required=required, git_head=head,
+                      git_dirty=(bool(git.get("dirty_tracked_files")) if head else None),
+                      holdout_files=int(summary.get("files") or 0), holdout_bytes=int(summary.get("bytes") or 0),
+                      holdout_window=bundle.holdout_window, manifest_sha256sum=manifest.get("sha256sum", ""))
 
 
-def _print_assessment(say: Console, a: Assessment, call: CallResult) -> None:
-    say(f"  {a.reviewer_id} [{call.backend}] {call.elapsed_s:.2f}s"
-        + (f" (waited {call.lock_wait_s:.2f}s for provider lock)" if call.lock_wait_s > 0.05 else ""))
-    if call.meta.get("fallback_used"):
-        say(f"    served by {call.meta.get('served_model')} via server-side fallback "
-            f"(requested {call.meta.get('requested_model')})")
-    if not a.valid:
-        say(f"    INVALID review ({len(a.errors)} problem(s)):")
-        for e in a.errors[:6]:
-            say(f"      - {e}")
-        return
-    sc, ec = a.status_counts, a.effective_status_counts
-    say(f"    verdict {a.verdict} -> effective {a.effective} | claims VERIFIED {sc['VERIFIED']} SUPPORTED "
-        f"{sc['SUPPORTED']} HYPOTHESIS {sc['HYPOTHESIS']} UNKNOWN {sc['UNKNOWN']}"
-        + ("" if sc == ec else f" (after re-execution: V{ec['VERIFIED']} S{ec['SUPPORTED']} H{ec['HYPOTHESIS']} "
-                               f"U{ec['UNKNOWN']})"))
-    ok = sum(1 for r in a.repro if r.ok and r.agrees is not False)
-    say(f"    reproductions re-executed in sandbox: {ok}/{len(a.repro)} agree; gates reported passing: "
-        f"{sum(a.gate_results.values())}/5; referee discrepancies: {len(a.discrepancies)} "
-        f"({a.material_discrepancies} material)")
-    for r in a.repro:
-        if not r.ok or r.agrees is False:
-            target = r.expected if r.expected is not None else r.reported
-            say(f"      x {r.item} ({r.language}): got {_fmt(r.value, 6)}, claimed {_fmt(target, 6)}"
-                + (f" | {r.error}" if r.error else ""))
-    for d in a.downgraded:
-        say(f"      downgraded {d}")
-    for d in a.discrepancies[:5]:
-        say(f"      {d}")
-    for f in a.red_flags[:4]:
-        say(f"      red flag {f['severity']} {f['rubric_item']} ({f['citation_key']}): {textwrap.shorten(f['description'], 150, placeholder=' ...')}")
-    for n in a.notes:
-        say(f"      {n}")
+def _pipeline_body(cfg: CouncilConfig, bundle: Bundle, run_root: Path, run_dir: Path, run_id: str,
+                   injected: dict[str, Backend | None] | None, say: Console, state: dict) -> CouncilResult:
+    gate = cfg.gate
+    required = bundle.required_for(gate)
+    t_start = time.monotonic()
+    backends = default_backends(cfg) if injected is None else dict(injected)
+    for rid in REVIEWERS:
+        if rid not in backends:
+            raise UsageError(f"no backend for {rid}")
+    if gate in CRITICAL_GATES and not cfg.allow_test_backends:   # refused before anything runs
+        problems = live_backend_problems(gate, backends)
+        if problems:
+            raise UsageError(f"--gate {gate} runs only the live council (COUNCIL_SPEC section 1): "
+                             + "; ".join(problems))
+    rec: dict[str, Any] = {
+        "council": {"version": __version__, "schema": SCHEMA_VERSION, "prompts": PROMPT_VERSION,
+                    "rubric_sha256": rubric_sha256()},
+        "run_id": run_id, "started_utc": _utc(), "label": cfg.label, "gate": gate,
+        "bundle": {"title": bundle.title, "config": str(bundle.config_path), "project_dir": str(bundle.project_dir),
+                   "required_metrics": list(required),
+                   "required_metrics_requested": list(bundle.required_metrics),
+                   "holdout_window": list(bundle.holdout_window) if bundle.holdout_window else None},
+        "backends": {rid: (b.describe() if b is not None else None) for rid, b in
+                     ((rid, backends.get(rid)) for rid in (*REVIEWERS, SYNTH_ID))},
+        "live": all(is_live(rid, backends.get(rid)) for rid in REVIEWERS)
+        and (backends.get(SYNTH_ID) is None or is_live(SYNTH_ID, backends.get(SYNTH_ID))),
+    }
+    state.update(rec=rec, t_start=t_start, required=required)
+    say(f"pm-maker council {__version__} | run {run_id} | gate {gate} | bundle {bundle.title}"
+        + (f" | {cfg.label}" if cfg.label else ""))
+    if tuple(bundle.required_metrics) != required:
+        say(f"  gate {gate} requires all six metric checks (bundle asked for {len(bundle.required_metrics)})")
+
+    # ---------------------------------------------------------------- Stage 0
+    say.section("Stage 0: deterministic pre-flight (no model is called)")
+    prompts: dict[str, ReviewPrompt] = {}
+    holder: dict[str, RunContext] = {}
+
+    def render(payload: Payload, manifest: dict) -> dict[str, str]:
+        ctx = _context(bundle, gate, required, manifest)
+        holder["ctx"] = ctx
+        for rid in REVIEWERS:
+            prompts[rid] = build_review_prompt(rid, payload, ctx)
+        return {f"prompt:{rid}": p.combined() for rid, p in prompts.items()}
+
+    s0 = run_stage0(bundle, gate=gate, render_prompts=render, run_pytest=not cfg.skip_pytest,
+                    seal_tolerance_ns=cfg.seal_tolerance_ns)
+    for line in s0.report.lines():
+        say(line)
+    rec["stage0"] = s0.report.to_dict()
+    rec["manifest"] = {k: v for k, v in s0.manifest.items() if k != "holdout"}
+    rec["holdout_seal_record"] = s0.manifest.get("holdout")
+    if not s0.passed:
+        rec.update(verdict="BLOCKED", path="stage0-abort", exit_code=EXIT_STAGE0,
+                   decision=["Stage 0 violation: no prompt was sent to any provider"]
+                   + [f"{c.name}: {c.detail}" for c in s0.report.violations])
+        _finish(rec, run_root, run_dir, say, t_start)
+        enforce(s0, say)  # sys.exit(1)
+    state["after_stage0"] = True
+    payload = s0.payload
+    assert payload is not None
+    ctx = holder["ctx"]
+    for rid, p in prompts.items():
+        _write(run_dir / "prompts" / f"{rid}.txt", p.combined())
+    rec["prompts"] = {rid: {"sha256": p.sha256(), "chars": len(p.combined())} for rid, p in prompts.items()}
+    outbound = _outbound_check(s0)
+
+    # ---------------------------------------------------------------- preflight (--dry-run)
+    if cfg.preflight_only:
+        return _preflight(cfg, rec, prompts, backends, run_root, run_dir, say, t_start)
+
+    # ---------------------------------------------------------------- blind parallel reviews
+    say.section("Blind parallel reviews (Reviewer_Alpha || Reviewer_Beta)")
+    locks = cfg.lock_dir or provider_lock_dir()    # machine-wide: every run on this host queues on the same files
+    state["sent"].append("the reviewer prompts")
+    calls = run_parallel({rid: (backends[rid], prompts[rid]) for rid in REVIEWERS}, schema=reviewer_schema(),
+                         timeout_s=cfg.review_timeout_s, lock_dir=locks, lock_timeout_s=cfg.lock_timeout_s,
+                         outbound_check=outbound)
+    outcomes: dict[str, ReviewerOutcome] = {}
+    state["outcomes"] = outcomes
+    repairs: dict[str, ReviewPrompt] = {}
+    for rid in REVIEWERS:
+        call = calls[rid]
+        _write_raw(run_dir / "raw" / f"{rid}.txt", call)
+        o = ReviewerOutcome(rid, "error", calls=[call])
+        if not call.ok:
+            o.errors = [call.error or "provider call failed"]
+        else:
+            v = validate_review(call.text, required)
+            if v.ok:
+                o.status, o.review, o.data = "valid", v.model, v.data
+            else:
+                o.status, o.errors = "invalid", v.errors
+                rp = build_repair_prompt(prompts[rid], call.text, v.errors)
+                if outbound(rp.combined(), f"repair prompt for {rid}"):
+                    o.errors.append("repair prompt refused by the outbound scan (the reply echoed a secret or a "
+                                    "sealed path); no repair attempted")
+                else:
+                    repairs[rid] = rp
+                    _write(run_dir / "prompts" / f"{rid}.repair.txt", rp.combined())
+        outcomes[rid] = o
+    if repairs:
+        say(f"  repairing invalid output from {', '.join(repairs)} (one attempt each)")
+        state["sent"].append("repair prompts to " + ", ".join(repairs))
+        rcalls = run_parallel({rid: (backends[rid], rp) for rid, rp in repairs.items()}, schema=reviewer_schema(),
+                              timeout_s=cfg.review_timeout_s, lock_dir=locks, lock_timeout_s=cfg.lock_timeout_s,
+                              outbound_check=outbound)
+        for rid, call in rcalls.items():
+            o = outcomes[rid]
+            o.calls.append(call)
+            _write_raw(run_dir / "raw" / f"{rid}.repair.txt", call)
+            if not call.ok:
+                o.errors.append(f"repair call failed: {call.error}")
+                continue
+            v = validate_review(call.text, required)
+            if v.ok:
+                o.status, o.review, o.data, o.repaired = "valid", v.model, v.data, True
+                o.repair_changes = repair_changes(o.calls[0].text, v.model)
+            else:
+                o.errors += ["after repair: " + e for e in v.errors]
+    for rid in REVIEWERS:
+        o = outcomes[rid]
+        c0 = o.calls[0]
+        if o.review is not None:
+            fc = o.review.flag_counts()
+            say(f"  {rid}: {o.review.verdict:<16} {len(o.review.epistemic_claims)} claims "
+                f"(FAIL {fc['FAIL']}, NEEDS_ESCALATION {fc['NEEDS_ESCALATION']})"
+                f"{' after repair' if o.repaired else ''} | {c0.elapsed_s:.1f}s, lock wait {c0.lock_wait_s:.1f}s")
+            for change in o.repair_changes:
+                say(f"    ! {change}")
+        else:
+            say(f"  {rid}: {o.status.upper()} | {_short('; '.join(o.errors), 200)}")
+    rec["reviews"] = {rid: o.to_dict() for rid, o in outcomes.items()}
+
+    # ---------------------------------------------------------------- clean-room sandbox
+    say.section("Clean-room DuckDB sandbox (read-only, 2GB, 1 thread, 15 s per snippet)")
+    sandbox = DuckDBSandbox.for_run(payload, s0.guard, **cfg.sandbox_overrides)
+    jobs = [(rid, i, cl) for rid in REVIEWERS if outcomes[rid].review is not None
+            for i, cl in enumerate(outcomes[rid].review.epistemic_claims)]
+    with_code = [(rid, i, cl) for rid, i, cl in jobs if cl.reproduction_sql_or_py.strip()]
+    results = dict(zip([(rid, i) for rid, i, _ in with_code],
+                       sandbox.run_many([cl.reproduction_sql_or_py for _, _, cl in with_code],
+                                        max_workers=cfg.sandbox_workers, budget_s=cfg.sandbox_budget_s,
+                                        max_snippets=cfg.max_snippets), strict=True))
+    claims = [adjudicate_claim(rid, i, cl, results.get((rid, i)), payload) for rid, i, cl in jobs]
+    state["claims"] = claims
+    for c in claims:
+        if c.sandbox is not None:
+            say(f"  {c.reviewer}#{c.index:<2} {c.sandbox_status:<9} {c.level_claimed:>10} -> {c.level_effective:<10}"
+                f" {_short((c.sandbox or {}).get('detail', ''), 90)}")
+    n_unrun = sum(1 for c in claims if c.sandbox_status == "not_run")
+    n_exec = sum(1 for c in claims if c.sandbox is not None) - n_unrun
+    say(f"  {n_exec} snippet(s) executed; {sum(c.level_effective == 'VERIFIED' for c in claims)} VERIFIED, "
+        f"{sum(c.level_effective == 'FALSIFIED' for c in claims)} FALSIFIED, "
+        f"{sum(1 for c in claims if c.sandbox is None)} claim(s) without a snippet"
+        + (f", {n_unrun} snippet(s) not run (sandbox budget {cfg.sandbox_budget_s:g} s / {cfg.max_snippets} "
+           "snippets spent)" if n_unrun else ""))
+    rec["claims"] = [c.to_dict() for c in claims]
+    _write(run_dir / "sandbox" / "proofs.json", json.dumps(redact_tree([c.for_judge() for c in claims]), indent=1,
+                                                           ensure_ascii=False))
+
+    # ---------------------------------------------------------------- fast path or escalation
+    blockers = fast_path_blockers(gate, outcomes, claims, required, stage0_fast_path_warnings(s0.report))
+    if not blockers:
+        say.section("Decision: zero-API fast path")
+        say("  routine gate, both PASS, all six checks agree and every true check is backed by a claim pointing "
+            "at the code, no FAIL/NEEDS_ESCALATION flag, no falsified claim")
+        rec.update(verdict="PASS", path="fast-path", exit_code=EXIT_PASS,
+                   decision=["zero-API fast path: routine gate, both reviewers PASS, every required metric check "
+                             "true in both reviews and all six in agreement, each true check backed by a flag-NONE "
+                             "claim whose file_line resolves, registry citations and all five literature mandates "
+                             "addressed, no FAIL or NEEDS_ESCALATION flag, no falsified claim"],
+                   buckets=deterministic_buckets(outcomes, claims, required), synthesis=None)
+        return _finish(rec, run_root, run_dir, say, t_start)
+
+    say.section("Escalation to the Anthropic judge")
+    for r in blockers:
+        say(f"  - {r}")
+    synth = backends.get(SYNTH_ID)
+    model_for_gate = cfg.synth_model if (cfg.synth_model and gate == "routine") else synth_model_for(gate)
+    rec["escalation"] = {"reasons": blockers, "model_for_gate": model_for_gate,
+                         "backend": synth.describe() if synth is not None else None}
+    eprompt = build_escalation_prompt(ctx=ctx, reviews={rid: o.data for rid, o in outcomes.items()},
+                                      claims=[c.for_judge() for c in claims], stage0_lines=s0.report.lines(),
+                                      payload=payload, reasons=blockers)
+    leaks = outbound(eprompt.combined(), "escalation payload")
+    if leaks:
+        rec.update(verdict="BLOCKED", path="outbound-abort", exit_code=EXIT_STAGE0,
+                   decision=["the escalation payload failed its outbound scan and was withheld: the judge was not "
+                             "called (the reviewer prompts, which passed the same scan, had been sent)"] + leaks[:20],
+                   buckets=deterministic_buckets(outcomes, claims, required), synthesis=None)
+        _finish(rec, run_root, run_dir, say, t_start)
+        say("OUTBOUND SCAN VIOLATION: the escalation payload was withheld from the judge (exit 1)")
+        sys.exit(EXIT_STAGE0)
+    _write(run_dir / "prompts" / "escalation.txt", eprompt.combined())
+    rec["prompts"]["escalation"] = {"sha256": eprompt.sha256(), "chars": len(eprompt.combined())}
+    if isinstance(synth, AnthropicSynthesizer):
+        say(f"  judge: Anthropic Messages API, model {synth.model} (adaptive thinking, effort {synth.effort}, "
+            f"JSON-schema output)")
+    elif synth is not None:
+        say(f"  judge: {synth.describe()} standing in for {model_for_gate}")
+    if synth is not None:
+        state["sent"].append("the escalation payload")
+    synthesis, sdata, serrors, scalls = _judge(synth, eprompt, cfg, required, locks, outbound, run_dir)
+    rec["escalation"]["calls"] = [c.to_dict() for c in scalls]
+    rec["escalation"]["errors"] = serrors[:40]
+    if synthesis is None:
+        reason = serrors[0] if serrors else "escalation judge unavailable"
+        say(f"  UNRESOLVED: {_short(reason, 300)}")
+        rec.update(verdict="NEEDS_ESCALATION", path="unresolved", exit_code=EXIT_UNRESOLVED,
+                   decision=["escalation required but no valid adjudication was obtained (fail closed)"]
+                   + [_short(e, 400) for e in serrors[:5]],
+                   buckets=deterministic_buckets(outcomes, claims, required), synthesis=None)
+        return _finish(rec, run_root, run_dir, say, t_start)
+    rec["synthesis"] = sdata
+    problems = judge_guardrails(synthesis, outcomes, claims) + replay_mismatches(scalls, "the judge") \
+        + served_model_problems(scalls, synth)
+    if problems:
+        for p in problems:
+            say(f"  GUARDRAIL: {p}")
+        rec.update(verdict="NEEDS_ESCALATION", path="unresolved", exit_code=EXIT_UNRESOLVED,
+                   decision=[f"the judge returned {synthesis.verdict}, overruled by a deterministic guardrail "
+                             "(fail closed)"] + problems,
+                   buckets=_buckets_from(sdata))
+        return _finish(rec, run_root, run_dir, say, t_start)
+    verdict = synthesis.verdict
+    rec.update(verdict=verdict, path="escalated", exit_code=EXIT_PASS if verdict == "PASS" else EXIT_FAIL,
+               decision=[f"escalation judge verdict {verdict}: {_short(synthesis.rationale, 600)}"],
+               buckets=_buckets_from(sdata))
+    return _finish(rec, run_root, run_dir, say, t_start)
+
+
+def _outbound_check(s0: Stage0Result) -> Callable[[str, str], list[str]]:
+    def check(text: str, label: str) -> list[str]:
+        return scan_outbound({label: text}, s0.guard)
+    return check
+
+
+def _buckets_from(sdata: dict) -> dict[str, list[dict]]:
+    return {k: anonymize(sdata.get(k, [])) for k in ("where_reviewers_agree", "where_reviewers_disagree",
+                                                       "unique_discoveries")}
+
+
+def _judge(synth: Backend | None, prompt: ReviewPrompt, cfg: CouncilConfig, required: tuple[str, ...], locks: Path,
+           outbound: Callable[[str, str], list[str]], run_dir: Path
+           ) -> tuple[Synthesis | None, dict | None, list[str], list[CallResult]]:
+    if synth is None:
+        return None, None, ["escalation judge disabled (--synth none)"], []
+    calls: list[CallResult] = []
+    errors: list[str] = []
+    current = prompt
+    for attempt in (1, 2):
+        call = invoke(synth, current, reviewer_id=SYNTH_ID, schema=synthesis_schema(), timeout_s=cfg.synth_timeout_s,
+                      lock_dir=locks, lock_timeout_s=cfg.lock_timeout_s, outbound_check=outbound)
+        calls.append(call)
+        _write_raw(run_dir / "raw" / ("synthesis.txt" if attempt == 1 else "synthesis.repair.txt"), call)
+        if not call.ok:
+            errors.append(f"judge call failed: {call.error}")
+            return None, None, errors, calls
+        v = validate_synthesis(call.text, required)
+        if v.ok:
+            return v.model, v.data, errors, calls
+        errors += [("after repair: " if attempt == 2 else "") + e for e in v.errors]
+        if attempt == 1:
+            current = build_repair_prompt(prompt, call.text, v.errors)
+            if outbound(current.combined(), "judge repair prompt"):
+                errors.append("judge repair prompt refused by the outbound scan")
+                break
+            _write(run_dir / "prompts" / "escalation.repair.txt", current.combined())
+    errors.insert(0, "the judge's adjudication failed validation (after one repair attempt)")
+    return None, None, errors, calls
+
+
+def _preflight(cfg: CouncilConfig, rec: dict, prompts: dict[str, ReviewPrompt], backends: dict[str, Backend | None],
+               run_root: Path, run_dir: Path, say: Console, t_start: float) -> CouncilResult:
+    say.section("Preflight (--dry-run): no model is called")
+    status = {}
+    for rid in (*REVIEWERS, SYNTH_ID):
+        b = backends.get(rid)
+        if b is None:
+            status[rid] = {"backend": None, "available": False, "why": "disabled"}
+        else:
+            ok, why = b.available()
+            status[rid] = {"backend": b.describe(), "available": ok, "why": why}
+        st = status[rid]
+        say(f"  {rid:<15} {str(st['backend']):<40} {'ready' if st['available'] else 'NOT READY: ' + st['why']}")
+    for rid, p in prompts.items():
+        say(f"  prompt {rid}: {len(p.combined()):,} chars, sha256 {p.sha256()[:16]}…  -> "
+            f"{run_dir / 'prompts' / (rid + '.txt')}")
+    say(f"  escalation model for gate {cfg.gate}: "
+        f"{cfg.synth_model if (cfg.synth_model and cfg.gate == 'routine') else synth_model_for(cfg.gate)}")
+    rec.update(verdict="PREFLIGHT", path="preflight", exit_code=EXIT_PASS, backends=status,
+               decision=["preflight only (--dry-run): Stage 0 passed and the prompts were rendered and scanned; "
+                         "no model was called"])
+    return _finish(rec, run_root, run_dir, say, t_start)
 
 
 # =========================================================================== READ report
 
 
-def _finish(rec: dict, decision: str, rationale: list[str], run_dir: Path, run_root: Path, say: Console,
-            t_start: float, lock: FlockLock | None) -> CouncilResult:
-    rec["decision"] = decision
-    rec["exit_code"] = EXIT_CODES[decision]
-    rec["rationale"] = rationale
+def _finish(rec: dict, run_root: Path, run_dir: Path, say: Console, t_start: float) -> CouncilResult:
+    rec = redact_tree(rec)              # e.g. a bundle title that Stage 0 blocked for holding a key
+    rec["finished_utc"] = _utc()
     rec["elapsed_s"] = round(time.monotonic() - t_start, 3)
-    cited: set[str] = set()
-    for r in rec.get("reviews", {}).values():
-        cited |= set(r.get("citations") or [])
-    rec["citations_used"] = sorted(cited)
-    read_json = run_dir / "READ.json"
-    read_md = run_dir / "READ.md"
-    read_json.write_text(json.dumps(rec, indent=1, sort_keys=True, default=str) + "\n", encoding="utf-8")
-    read_md.write_text(render_read_md(rec), encoding="utf-8")
-    line = {"run_id": rec["run_id"], "created_at": rec["created_at"], "gate": rec["gate"], "decision": decision,
-            "exit_code": rec["exit_code"], "bundle_sha256": rec["bundle"]["sha256"], "dry_run": rec["dry_run"],
-            "read_json": str(read_json)}
-    ledger = run_root / "ledger.jsonl"
-    with FlockLock(run_root / "ledger.lock"):
-        with open(ledger, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(line, sort_keys=True) + "\n")
-    say()
-    say(f"DECISION: {decision} (exit {rec['exit_code']})")
-    for r in rationale:
-        say(f"  - {r}")
-    say(f"READ report: {read_md}")
-    say(f"             {read_json}")
-    say(f"tokens: stage0=0 referee=0 provider_calls={rec['tokens']['providers_called']}"
-        f"{' (stubs: zero tokens)' if rec['dry_run'] else ''} | elapsed {rec['elapsed_s']:.2f}s")
-    return CouncilResult(decision, rec["exit_code"], rec["run_id"], run_dir, read_md, read_json, rec)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    md = render_read_md(rec)
+    _write(run_dir / "READ.md", md)
+    _write(run_dir / "READ.json", json.dumps(rec, indent=1, ensure_ascii=False, default=str))
+    files = sorted(p for p in run_dir.rglob("*") if p.is_file() and p.name != "MANIFEST.sha256")
+    _write(run_dir / "MANIFEST.sha256", "".join(
+        f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(run_dir).as_posix()}\n" for p in files))
+    line = {"run_id": rec["run_id"], "finished_utc": rec["finished_utc"], "bundle": rec["bundle"]["title"],
+            "config": rec["bundle"]["config"], "gate": rec["gate"], "verdict": rec["verdict"], "path": rec["path"],
+            "exit_code": rec["exit_code"], "git_head": ((rec.get("manifest") or {}).get("git") or {}).get("head"),
+            "read_sha256": _sha256_text(md), "rubric_sha256": rec["council"]["rubric_sha256"], "label": rec["label"],
+            "live": rec.get("live"), "backends": rec.get("backends"),
+            "judge_served_model": next((((c.get("meta") or {}).get("served_model")) for c in reversed(
+                (rec.get("escalation") or {}).get("calls") or []) if (c.get("meta") or {}).get("served_model")),
+                None)}
+    if rec.get("error"):
+        line["error"] = rec["error"].get("type")
+    run_root.mkdir(parents=True, exist_ok=True)
+    with open(run_root / "ledger.jsonl", "a", encoding="utf-8", errors="backslashreplace") as fh:
+        fh.write(json.dumps(line, ensure_ascii=False) + "\n")
+    say.section(f"READ: {rec['verdict']} (exit {rec['exit_code']}, {rec['path']})")
+    for d in rec.get("decision", [])[:6]:
+        say(f"  {_short(d, 300)}")
+    say(f"  report: {run_dir / 'READ.md'}")
+    return CouncilResult(rec["exit_code"], rec["verdict"], rec["path"], run_dir, rec)
+
+
+def _basis_text(basis: list[dict]) -> str:
+    keys = [b.get("citation") for b in basis or []]
+    return ", ".join(k for k in keys if k) or "-"
+
+
+# Inline Markdown that can render: link and image brackets, code spans, emphasis, table pipes, and the backslash
+# itself; an underscore only where it can open or close emphasis (identifiers such as settle_cw stay readable).
+_MD_INLINE = re.compile(r"[\\`*\[\]|]|(?<![0-9A-Za-z])_|_(?![0-9A-Za-z])")
+
+
+def _cell(text: Any, n: int = 220) -> str:
+    """Untrusted text (reviewer, judge, bundle) as one inert line of Markdown. READ.md is rendered (the notebook
+    displays it), so model output must not be able to add an image or link a viewer would fetch, raw HTML, a
+    code-span or table breakout, or emphasis that imitates the council's own verdict lines."""
+    s = _MD_INLINE.sub(lambda m: "\\" + m.group(0), _short(strip_control(str(text)), n))
+    return s.replace("<", "&lt;")
+
+
+def _code(text: Any, n: int = 80) -> str:
+    """Untrusted text for a `code span`: backslash escapes are literal there, so backticks are replaced; the pipe
+    is still escaped because GFM splits table cells before it parses code spans."""
+    return _short(strip_control(str(text)), n).replace("`", "'").replace("|", "\\|")
 
 
 def render_read_md(rec: dict) -> str:
-    L: list[str] = []
-    b = rec["bundle"]
-    L += [f"# Council READ: {b['name']}", "",
-          "| field | value |", "|---|---|",
-          f"| Decision | **{rec['decision']}** (exit {rec['exit_code']}) |",
-          f"| Gate | `{rec['gate']}` |",
-          f"| Bundle sha256 | `{b['sha256'] or 'n/a'}` |",
-          f"| Run | `{rec['run_id']}` ({rec['created_at']}) |",
-          f"| Mode | {'dry run (stub providers, zero tokens)' if rec['dry_run'] else 'live providers'} |",
-          f"| Council | {rec['council_version']} / schema {rec['schema_version']} |", "",
-          "## Rationale", ""]
-    L += [f"- {r}" for r in rec["rationale"]] + [""]
-    if rec.get("stage0"):
-        L += ["## Stage 0: zero-token pre-flight", "", "| check | status | summary |", "|---|---|---|"]
-        for r in rec["stage0"]["results"]:
-            L.append(f"| {r['name']} | {r['status']} | {r['summary']} |")
-        for r in rec["stage0"]["results"]:
-            for d in r["details"][:10]:
-                L.append(f"- `{r['name']}`: {d}")
+    v, code, path = rec.get("verdict"), rec.get("exit_code"), rec.get("path")
+    title = rec.get("bundle", {}).get("title", "?")
+    git = ((rec.get("manifest") or {}).get("git") or {})
+    L: list[str] = [f"# READ: {_cell(title, 200)}", ""]
+    if rec.get("label"):
+        L += [f"> {_cell(rec['label'], 300)}", ""]
+    L += [f"**Verdict: {v}** (exit {code}: {exit_meaning(rec)}); path: `{path}`; gate: `{rec.get('gate')}`", ""]
+    if rec.get("live") is False:
+        shown = ", ".join(f"{rid} `{_code(b or 'none')}`" for rid, b in (rec.get("backends") or {}).items())
+        L += ["> **Not a live council run**: stubs or replays stood in for the providers COUNCIL_SPEC names "
+              f"({shown}).", ""]
+    if rec.get("error"):
+        L += [f"> **Council error after Stage 0**: {_cell(rec['error'].get('type'), 80)}: "
+              f"{_cell(rec['error'].get('message'), 600)} (traceback in READ.json)", ""]
+    L += [f"- run `{rec.get('run_id')}`, {rec.get('started_utc')} to {rec.get('finished_utc')} "
+          f"({rec.get('elapsed_s')} s)",
+          f"- git HEAD `{git.get('head') or 'n/a'}`"
+          + (f", {git.get('dirty_tracked_files')} modified tracked file(s)" if git.get("dirty_tracked_files") else ""),
+          f"- council {rec['council']['version']}, schema `{rec['council']['schema']}`, prompts "
+          f"`{rec['council']['prompts']}`, rubric sha256 `{rec['council']['rubric_sha256'][:16]}…`",
+          f"- required metric checks: {', '.join(rec['bundle']['required_metrics']) or '(none)'}", ""]
+    L += ["## Decision", ""] + [f"- {_cell(d, 700)}" for d in rec.get("decision", [])] + [""]
+
+    L += ["## Stage 0 (deterministic pre-flight)", "", "| check | status | detail |", "|---|---|---|"]
+    for c in (rec.get("stage0") or {}).get("checks", []):
+        detail = c.get("detail", "")
+        if c.get("findings"):
+            detail += " — " + "; ".join(c["findings"][:4])
+        L.append(f"| {c['name']} | {c['status']} | {_cell(detail, 400)} |")
+    L.append("")
+
+    reviews = rec.get("reviews") or {}
+    synth = rec.get("synthesis")
+    if reviews:
+        L += ["## Independent metrics check", "", "| check | required | Reviewer_Alpha | Reviewer_Beta | judge |",
+              "|---|---|---|---|---|"]
+        req = set(rec["bundle"]["required_metrics"])
+        for k in METRIC_FIELDS:
+            row = [k, "yes" if k in req else "no"]
+            for rid in REVIEWERS:
+                doc = (reviews.get(rid) or {}).get("review")
+                row.append(str(doc["independent_metrics_check"][k]).lower() if doc else "n/a")
+            row.append(str(synth["independent_metrics_check"][k]).lower() if synth else "-")
+            L.append("| " + " | ".join(row) + " |")
         L.append("")
-    ref = rec.get("referee")
-    if ref and "gates" in ref:
-        L += ["## Stage 1: deterministic referee (zero tokens)", "",
-              f"Window {ref['window_start']}..{ref['window_end']} ({ref['window_days']} days).", "",
-              "| gate | referee value | rule | result |", "|---|---|---|---|"]
-        s, q, bt, mg, hs = (ref[k] for k in ("settle_cw", "queue_position", "clustered_bootstrap", "move_g", "half_split"))
-        pf = lambda ok: "PASS" if ok else "**FAIL**"  # noqa: E731
-        L.append(f"| settle_cw | {_fmt(s['value'])} ({'settlement-marked' if s['settlement_marked'] else 'not settlement-marked'}) | > 0, settlement-marked | {pf(s['passed'])} |")
-        L.append(f"| queue_position | Q={q['q_assumed']} (q0_verified={q['q0_verified']}) | Q=10, or Q=0 verified | {pf(q['passed'])} |")
-        L.append(f"| clustered_bootstrap | CI_low {_fmt(bt['ci_low'])} ({bt['governing_scheme']}) | n >= 20,000, level >= 95%, CI_low > 0 | {pf(bt['passed'])} |")
-        L.append(f"| move_g | z = {_fmt(mg['z'], 3)} (n={mg['n']}) | z <= {schemas.MOVE_G_Z_MAX} | {pf(mg['passed'])} |")
-        L.append(f"| half_split | {_fmt(hs['first_half']['settle_cw'])} / {_fmt(hs['second_half']['settle_cw'])} | both 15-day halves > 0 | {pf(hs['passed'])} |")
-        L += ["", "| bootstrap scheme | CI_low | CI_high | clusters | seed |", "|---|---|---|---|---|"]
-        order = ("rows", "cols", "twoway")  # READ.json is key-sorted; render in a fixed order either way
-        for name, sc in sorted(bt["schemes"].items(),
-                               key=lambda kv: (order.index(kv[1]["kind"]) if kv[1]["kind"] in order else 9, kv[0])):
-            L.append(f"| {name} | {_fmt(sc['ci_low'])} | {_fmt(sc['ci_high'])} | {sc['clusters']} | {sc['seed']} |")
-        L += [""] + [f"- note: {n}" for n in ref["notes"]] + ([""] if ref["notes"] else [])
-    elif ref:
-        L += ["## Stage 1: deterministic referee", "", f"Error: {ref.get('error')}", ""]
-    if rec.get("reviews"):
-        L += ["## Reviews", "", "| reviewer | backend | verdict | effective | V/S/H/U | reproductions agree | referee discrepancies |",
+        L += ["## Reviews", ""]
+        for rid in REVIEWERS:
+            r = reviews.get(rid) or {}
+            doc = r.get("review")
+            if doc:
+                L.append(f"- **{rid}**: {doc['verdict']}{' (after one repair)' if r.get('repaired') else ''}. "
+                         f"{_cell(anonymize(doc['summary']), 600)}")
+            else:
+                L.append(f"- **{rid}**: {str(r.get('status', 'missing')).upper()}: "
+                         f"{_cell('; '.join(r.get('errors', [])), 400)}")
+        L.append("")
+
+    buckets = rec.get("buckets")
+    if buckets is not None:
+        src = "the escalation judge" if synth else "deterministic (no judge)"
+        L += [f"## Where Reviewers Agree ({src})", ""]
+        L += [f"- **[{i['label'].title()}]** `{i['domain']}` {_cell(i['statement'], 600)} "
+              f"Evidence: {_cell(i['evidence'], 300)} Basis: {_basis_text(i['academic_basis'])}"
+              for i in buckets.get("where_reviewers_agree", [])] or ["- (none)"]
+        L += ["", "## Where Reviewers Disagree & Why", ""]
+        L += [f"- **[{i['label'].title()}]** `{i['domain']}` **{_cell(i['topic'], 200)}**. Reviewer_Alpha: "
+              f"{_cell(i['reviewer_alpha_position'], 400)} Reviewer_Beta: {_cell(i['reviewer_beta_position'], 400)} "
+              f"Why: {_cell(i['why_they_differ'], 400)} Resolution: {_cell(i['resolution'], 500)} "
+              f"Basis: {_basis_text(i['academic_basis'])}"
+              for i in buckets.get("where_reviewers_disagree", [])] or ["- (none)"]
+        L += ["", "## Unique Discoveries", ""]
+        L += [f"- **[{i['label'].title()}]** `{i['domain']}` ({i['reviewer']}) {_cell(i['finding'], 600)} "
+              f"Assessment: {_cell(i['assessment'], 500)} Basis: {_basis_text(i['academic_basis'])}"
+              for i in buckets.get("unique_discoveries", [])] or ["- (none)"]
+        L.append("")
+        if synth:
+            L += ["### Judge's rationale", "", _cell(anonymize(synth.get("rationale", "")), 4000), ""]
+
+    claims = rec.get("claims") or []
+    if claims:
+        L += ["## Claims and sandbox proofs", "",
+              "| reviewer#claim | claimed -> after sandbox | flag | domain | file_line | sandbox | detail |",
               "|---|---|---|---|---|---|---|"]
-        for rid, r in rec["reviews"].items():
-            sc = r.get("status_counts") or {}
-            vshu = "/".join(str(sc.get(k, 0)) for k in ("VERIFIED", "SUPPORTED", "HYPOTHESIS", "UNKNOWN")) if sc else "-"
-            agree = sum(1 for x in r["repro"] if x["ok"] and x["agrees"] is not False)
-            L.append(f"| {rid} | {r['backend']} | {r['verdict'] or 'n/a'} | **{r['effective']}** | {vshu} | "
-                     f"{agree}/{len(r['repro'])} | {len(r['discrepancies'])} ({r['material_discrepancies']} material) |")
+        for c in claims:
+            sb = c.get("sandbox") or {}
+            L.append(f"| {c['reviewer']}#{c['index']} | {c['level_claimed']} -> {c['level_effective']} | {c['flag']} | "
+                     f"{c['domain']} | `{_code(c['file_line'] or '-', 80)}` ({c['file_line_status']}) | "
+                     f"{sb.get('status', 'none')} | {_cell(sb.get('detail') or c.get('note') or '', 160)} |")
         L.append("")
-        for rid, r in rec["reviews"].items():
-            L += [f"### {rid}", ""]
-            if not r["valid"]:
-                L += ["Invalid review:", ""] + [f"- {e}" for e in r["errors"]] + [""]
-                continue
-            L += [r["rationale"], ""]
-            for n in r["notes"] + r["downgraded"]:
-                L.append(f"- {n}")
-            for d in r["discrepancies"]:
-                L.append(f"- {d}")
-            for f in r["red_flags"]:
-                L.append(f"- red flag {f['severity']} {f['rubric_item']} ({f['citation_key']}): {f['description']}")
-            for act in r["required_actions"]:
-                L.append(f"- required action: {act}")
-            claims = (r.get("review") or {}).get("epistemic_claims", [])
-            if claims:
-                L += ["", "| claim | status | statement | academic basis |", "|---|---|---|---|"]
-                for c in claims:
-                    basis = "; ".join(f"{x['citation_key']} ({x['rubric_item']})" for x in c["academic_basis"])
-                    stmt = c["statement"].replace("|", "/").replace("\n", " ")
-                    L.append(f"| {c['claim_id']} | {c['status']} | {stmt} | {basis} |")
-            L.append("")
-        L += ["## Reproduction log (re-executed in the read-only sandbox)", "",
-              "| reviewer | item | lang | claimed | got | agrees | error |", "|---|---|---|---|---|---|---|"]
-        for rid, r in rec["reviews"].items():
-            for x in r["repro"]:
-                target = x["expected"] if x["expected"] is not None else x["reported"]
-                L.append(f"| {rid} | {x['item']} | {x['language']} | {_fmt(target, 6)} | {_fmt(x['value'], 6)} | "
-                         f"{x['agrees']} | {(x['error'] or '').replace('|', '/')[:120]} |")
-        L.append("")
-    esc = rec["escalation"]
-    if rec.get("reviews"):
-        L += ["## Escalation", ""]
-        if esc["performed"]:
-            L.append("Escalated to Reviewer_Gamma:")
-        elif esc["skipped"]:
-            L.append(f"Not escalated: {esc['skipped']}.")
-        else:
-            L.append("Not escalated: both blind reviews PASS cleanly.")
-        L += [f"- {r}" for r in esc["reasons"]] + [""]
-    if rec.get("post_review_seal"):
-        p = rec["post_review_seal"]
-        L += ["## Post-review seal re-check", "", f"{p['status']}: {p['summary']}", ""]
-    if rec.get("citations_used"):
-        L += ["## Academic basis cited by the reviews", ""]
-        for k in rec["citations_used"]:
-            L.append(f"- `{k}`: {citations.get(k).reference()}")
-        L.append("")
-    L += ["## Provenance", "", "| reviewer | backend | model | ok | elapsed s | prompt sha256 |", "|---|---|---|---|---|---|"]
-    for rid, p in rec.get("providers", {}).items():
-        meta = p.get("meta") or {}
-        model = p["model"] or ""
-        if meta.get("fallback_used"):
-            model = f"{model} -> served by {meta.get('served_model')} (server-side fallback)"
-        elif meta.get("served_model") and meta["served_model"] != model:
-            model = f"{model} (served: {meta['served_model']})"
-        L.append(f"| {rid} | {p['backend']} | {model} | {p['ok']} | {p['elapsed_s']:.2f} | "
-                 f"`{(p['prompt_sha256'] or '')[:16]}...` |")
-    L += ["", f"Tokens: Stage 0 = 0, referee = 0, provider calls = {rec['tokens']['providers_called']}"
-          f"{' (stub providers)' if rec['dry_run'] else ''}. Elapsed {rec.get('elapsed_s', 0):.2f}s.", ""]
+
+    cited = sorted({b.get("citation") for c in claims for b in c.get("academic_basis", [])}
+                   | {b.get("citation") for items in (buckets or {}).values() for i in items
+                      for b in i.get("academic_basis", [])})
+    cited = [k for k in cited if k in REGISTRY]
+    if cited:
+        L += ["## References", ""] + [f"- {line}" for line in bibliography(cited).splitlines()] + [""]
+
+    L += ["## Run provenance", ""]
+    for rid in REVIEWERS:
+        r = reviews.get(rid) or {}
+        for i, c in enumerate(r.get("calls", [])):
+            auth = (c.get("meta") or {}).get("auth")
+            L.append(f"- {rid} call {i + 1}: backend `{_code(c.get('backend'))}`, "
+                     f"model `{_code(c.get('model') or 'default')}`, "
+                     + (f"auth `{_code(auth)}`, " if auth else "")
+                     + f"ok={c.get('ok')}, {c.get('elapsed_s', 0):.1f} s, lock wait {c.get('lock_wait_s', 0):.1f} s, "
+                     f"prompt sha256 `{str(c.get('prompt_sha256'))[:16]}…`")
+    if any(((reviews.get(rid) or {}).get("calls") or [{}])[0].get("backend") in ("codex", "agy")
+           for rid in REVIEWERS):
+        L.append("- reviewer isolation: the reviewer CLIs got an allow-listed environment (no judge key, no vault "
+                 "passphrase); codex's read-only sandbox blocks writes and network for the agent's commands but "
+                 "not reads, so the hold-out's protection is Stage 0's guard on every byte sent")
+    esc = rec.get("escalation")
+    if esc:
+        L.append(f"- escalation: model for this gate `{_code(esc.get('model_for_gate'))}`, "
+                 f"backend `{_code(esc.get('backend'))}`")
+        for i, c in enumerate(esc.get("calls", [])):
+            meta = c.get("meta") or {}
+            served = meta.get("served_model") or c.get("model")
+            L.append(f"- judge call {i + 1}: ok={c.get('ok')}, served model `{_code(served)}`, "
+                     f"stop `{_code(meta.get('stop_reason', '-'))}`, {c.get('elapsed_s', 0):.1f} s")
+    for rid, p in (rec.get("prompts") or {}).items():
+        L.append(f"- prompt {rid}: {p['chars']:,} chars, sha256 `{p['sha256']}`")
+    sums = (rec.get("manifest") or {}).get("sha256sum")
+    if sums:
+        L += ["", "Stage 0 manifest (`sha256sum -c` format):", "", "```", sums.rstrip(), "```"]
+    L.append("")
     return "\n".join(L)
 
 
 # =========================================================================== CLI
 
 
-def _add_run_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--gate", choices=schemas.COUNCIL_GATES, default="prestate-freeze",
-                   help="decision policy (default: prestate-freeze)")
-    p.add_argument("--run-root", type=Path, default=None, help="where run folders and the ledger go")
-    p.add_argument("--alpha", choices=("auto", "colab", "agy"), default="auto",
-                   help="Reviewer_Alpha backend: google.colab.ai inside Colab, else agy -p (default: auto)")
-    p.add_argument("--alpha-model", default=None)
-    p.add_argument("--beta-model", default=None, help="codex exec -m MODEL")
-    p.add_argument("--gamma-model", default=DEFAULT_GAMMA_MODEL)
-    p.add_argument("--gamma-effort", default="high", choices=("low", "medium", "high", "xhigh", "max"))
-    p.add_argument("--timeout", type=float, default=1800.0, help="per provider call, seconds")
-    p.add_argument("--sandbox-timeout", type=float, default=120.0, help="per reproduction, seconds")
-    p.add_argument("--resamples", type=int, default=schemas.BOOTSTRAP_MIN_RESAMPLES)
-    p.add_argument("--seal-profile", choices=("strict", "portable"), default="strict",
-                   help="portable ignores inode/ctime/owner (use after copying the bundle)")
-    p.add_argument("--expect-sha256", default=None, help="pin the bundle digest (prestate freeze)")
-    p.add_argument("--review-anyway", action="store_true",
-                   help="call reviewers even when the referee already failed a gate")
-    p.add_argument("--quiet", action="store_true")
-
-
-def _config_from(args: argparse.Namespace, bundle: Path, *, dry_run: bool, scenario: str,
-                 project_dir: Path | None, run_root: Path) -> CouncilConfig:
-    return CouncilConfig(
-        bundle_dir=bundle, gate=args.gate, project_dir=project_dir, run_root=run_root, dry_run=dry_run,
-        scenario=scenario, alpha=args.alpha, alpha_model=args.alpha_model, beta_model=args.beta_model,
-        gamma_model=args.gamma_model, gamma_effort=args.gamma_effort, provider_timeout_s=args.timeout,
-        sandbox_timeout_s=args.sandbox_timeout, n_resamples=args.resamples, seal_profile=args.seal_profile,
-        expected_bundle_sha256=args.expect_sha256, review_anyway=args.review_anyway, quiet=args.quiet)
-
-
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="python -m council",
-                                 description="pm-maker adversarial model council (exit: APPROVE 0, REJECT 1, "
-                                             "BLOCKED 2, INCONCLUSIVE 3)")
-    ap.add_argument("--version", action="version", version=f"council {__version__}")
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = argparse.ArgumentParser(prog="python -m council", description=(
+        "pm-maker adversarial model council (COUNCIL_SPEC). Exit codes: 0 PASS, 1 Stage 0 violation, 2 FAIL, "
+        "3 unresolved, 64 usage, 75 busy."))
+    p.add_argument("--version", action="version", version=f"council {__version__}")
+    sub = p.add_subparsers(dest="cmd", required=True)
 
-    p = sub.add_parser("run", help="run the council on a bundle")
-    p.add_argument("--bundle", type=Path, required=True)
-    p.add_argument("--project-dir", type=Path, default=None, help="pm-maker checkout for the baseline pytest")
-    p.add_argument("--dry-run", action="store_true", help="stub providers (zero tokens)")
-    p.add_argument("--scenario", default="consensus", help="stub behaviour for --dry-run")
-    _add_run_args(p)
+    r = sub.add_parser("review", help="run the council on a bundle (council.toml)")
+    r.add_argument("bundle", type=Path, help="council.toml / council.json, or the directory holding it")
+    r.add_argument("--gate", choices=GATES, default="routine")
+    r.add_argument("--dry-run", action="store_true",
+                   help="preflight only: Stage 0, render and scan the prompts, check backends; call no model")
+    r.add_argument("--alpha", default="auto", help="auto (google.colab.ai, else agy -p) | colab | agy | replay:PATH")
+    r.add_argument("--beta", default="codex", help="codex | replay:PATH")
+    r.add_argument("--synth", default="anthropic", help="anthropic | replay:PATH | none")
+    r.add_argument("--alpha-model")
+    r.add_argument("--beta-model")
+    r.add_argument("--synth-model", help="routine gate only (prestate-freeze / live-deploy force claude-opus-4-6)")
+    r.add_argument("--project-dir", type=Path)
+    r.add_argument("--out", type=Path, help="run root (default: <bundle dir>/council-runs)")
+    r.add_argument("--holdout", action="append", default=[], help="extra sealed hold-out glob (repeatable)")
+    r.add_argument("--skip-pytest", action="store_true", help="skip the baseline pytest (not at live-deploy)")
+    r.add_argument("--seal-tolerance-ns", type=int, default=0)
+    r.add_argument("--review-timeout", type=float, default=1800.0)
+    r.add_argument("--synth-timeout", type=float, default=1800.0)
+    r.add_argument("--lock-timeout", type=float, default=3600.0)
+    r.add_argument("--beta-auth", choices=CodexBackend.AUTH_MODES,
+                   help="codex credential: auto (the stored `codex login` if any, else CODEX_API_KEY), chatgpt, "
+                        "api-key (default: $COUNCIL_CODEX_AUTH or auto)")
+    r.add_argument("--lock-dir", type=Path,
+                   help="provider lock directory (default: $COUNCIL_LOCK_DIR, $XDG_RUNTIME_DIR/pm-maker-council/"
+                        "locks or ~/.cache/pm-maker-council/locks)")
+    r.add_argument("--sandbox-budget", type=float, default=120.0,
+                   help="seconds of sandbox wall time for all snippets of the run (snippets past it are not run, "
+                        "and the run escalates)")
+    r.add_argument("--quiet", action="store_true")
 
-    d = sub.add_parser("demo", help="build a synthetic bundle and run a dry-run council on it")
-    from .demo import SCENARIOS
+    s = sub.add_parser("stage0", help="run Stage 0 only (exit 1 on any violation)")
+    s.add_argument("bundle", type=Path)
+    s.add_argument("--gate", choices=GATES, default="routine")
+    s.add_argument("--project-dir", type=Path)
+    s.add_argument("--holdout", action="append", default=[])
+    s.add_argument("--skip-pytest", action="store_true")
+    s.add_argument("--json", action="store_true", help="print the report as JSON")
 
-    d.add_argument("--scenario", default="consensus", choices=(*SCENARIOS, "all"))
-    d.add_argument("--workdir", type=Path, default=None, help="default: a new temporary directory")
-    d.add_argument("--brief", action="store_true", help="one line per run (for --scenario all)")
-    _add_run_args(d)
+    se = sub.add_parser("seal", help="record the hold-out's stat-only seal (mtime, size); never opens a file")
+    se.add_argument("bundle", type=Path)
+    se.add_argument("--out", type=Path, help="default: the bundle's holdout_seal, else <bundle dir>/holdout.seal.json")
+    se.add_argument("--project-dir", type=Path)
+    se.add_argument("--force", action="store_true",
+                    help="replace an existing seal record (re-baselines the guard: only for a deliberately "
+                         "regenerated hold-out that nobody has looked at)")
 
-    s0 = sub.add_parser("stage0", help="zero-token pre-flight only")
-    s0.add_argument("--bundle", type=Path, required=True)
-    s0.add_argument("--project-dir", type=Path, default=None)
-    s0.add_argument("--seal-profile", choices=("strict", "portable"), default="strict")
+    sc = sub.add_parser("schema", help="print, write or check council/schema.json and synthesis_schema.json")
+    g = sc.add_mutually_exclusive_group()
+    g.add_argument("--check", action="store_true", help="exit 1 if a schema file is stale")
+    g.add_argument("--write", action="store_true")
+    g.add_argument("--synthesis", action="store_true", help="print the judge's schema instead")
 
-    rf = sub.add_parser("referee", help="deterministic gate recomputation only (zero tokens)")
-    rf.add_argument("--bundle", type=Path, required=True)
-    rf.add_argument("--resamples", type=int, default=schemas.BOOTSTRAP_MIN_RESAMPLES)
+    sub.add_parser("doctor", help="what this machine offers: reviewers, judge, vault tools, the sandbox's kernel jail")
 
-    se = sub.add_parser("seal", help="close the oven: lock and record hold-out metadata")
-    se.add_argument("--root", type=Path, required=True)
-    se.add_argument("--path", action="append", required=True, help="relative path to seal (repeatable)")
-    se.add_argument("--seal-file", type=Path, default=None)
-    se.add_argument("--no-lock", action="store_true", help="record metadata without chmod")
-    se.add_argument("--force", action="store_true", help="overwrite an existing seal record (re-baselines the guard)")
+    ci = sub.add_parser("citations", help="print the vetted citation registry")
+    ci.add_argument("--spec", action="store_true", help="only the works COUNCIL_SPEC section 5 names")
 
-    mf = sub.add_parser("manifest", help="write a sha256sum-compatible MANIFEST.sha256")
-    mf.add_argument("--root", type=Path, required=True)
-    mf.add_argument("--exclude", type=Path, action="append", default=[])
+    d = sub.add_parser("demo", help="dry-run demo: synthetic pm-maker bundles, stub reviewers and judge, no network")
+    d.add_argument("--scenario", default="all")
+    d.add_argument("--out", type=Path)
+    d.add_argument("--brief", action="store_true", help="one table row per scenario instead of the full logs")
+    d.add_argument("--list", action="store_true")
+    d.add_argument("--read", action="store_true", help="print each scenario's READ.md after its log")
 
-    sc = sub.add_parser("schema", help="print or write the review JSON Schema")
-    sc.add_argument("--write", action="store_true", help=f"write {schemas.SCHEMA_PATH.name}")
-    sc.add_argument("--provider", action="store_true", help="the provider-safe subset")
-    sc.add_argument("--check", action="store_true", help="exit 1 if schema.json is stale")
-    return ap
+    v = sub.add_parser("vault", help="encrypted ~/.codex + ~/.gemini OAuth vault on Google Drive")
+    vs = v.add_subparsers(dest="vault_cmd", required=True)
+    vp = vs.add_parser("pack")
+    vp.add_argument("--dest", type=Path, help="default: /content/drive/MyDrive/pm-maker-council/oauth-vault.tar.gz.enc")
+    vp.add_argument("--method", choices=("fernet", "gpg"), default="fernet")
+    vp.add_argument("--skip-refused", action="store_true",
+                    help="leave refused files (keys, dotenv, trading credentials) out instead of aborting")
+    vu = vs.add_parser("unpack")
+    vu.add_argument("--src", type=Path)
+    vu.add_argument("--home", type=Path, help="restore under this home directory (default: ~)")
+    vu.add_argument("--overwrite", action="store_true")
+    vu.add_argument("--method", choices=("fernet", "gpg"), default="fernet",
+                    help="the method the vault was packed with; only that one is tried")
+    vi = vs.add_parser("inspect")
+    vi.add_argument("--src", type=Path)
+    vi.add_argument("--method", choices=("fernet", "gpg"), default="fernet")
+    return p
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:  # argparse: --help -> 0, bad usage -> 2; COUNCIL_SPEC exit 2 means FAIL
+        return EXIT_PASS if exc.code == 0 else EXIT_USAGE
     try:
         return _dispatch(args)
-    except (FileNotFoundError, ValueError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 64
+    except UsageError as exc:
+        print(f"usage error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
 
 
 def _dispatch(args: argparse.Namespace) -> int:
-    from . import stage0_gates as s0
-
-    if args.cmd == "run":
-        root = args.run_root or Path("council_runs")
-        cfg = _config_from(args, args.bundle, dry_run=args.dry_run, scenario=args.scenario,
-                           project_dir=args.project_dir, run_root=root)
-        return run_council(cfg).exit_code
-    if args.cmd == "demo":
-        from .demo import run_demo
-
-        return run_demo(args)
+    if args.cmd == "review":
+        cfg = CouncilConfig(
+            bundle=args.bundle, gate=args.gate, project_dir=args.project_dir, out_dir=args.out, alpha=args.alpha,
+            beta=args.beta, synth=args.synth, alpha_model=args.alpha_model, beta_model=args.beta_model,
+            synth_model=args.synth_model, preflight_only=args.dry_run, skip_pytest=args.skip_pytest,
+            extra_holdout=args.holdout, seal_tolerance_ns=args.seal_tolerance_ns,
+            review_timeout_s=args.review_timeout, synth_timeout_s=args.synth_timeout,
+            lock_timeout_s=args.lock_timeout, sandbox_budget_s=args.sandbox_budget, lock_dir=args.lock_dir,
+            beta_auth=args.beta_auth)
+        try:
+            return run_council(cfg, quiet=args.quiet).exit_code
+        except (UsageError, SystemExit):
+            raise
+        except Exception as exc:  # noqa: BLE001 - before Stage 0 finished: nothing was sent, no verdict
+            print("council error before any prompt was sent (no READ written; fail closed):\n"
+                  + strip_control("".join(traceback.format_exception(exc))), file=sys.stderr)
+            return EXIT_UNRESOLVED
     if args.cmd == "stage0":
-        spec = BundleSpec.load(args.bundle, project_dir=args.project_dir)
-        rep = s0.run_stage0(bundle_dir=spec.root, seal_file=spec.seal_file, manifest=spec.manifest,
-                            project_dir=spec.project_dir, seal_profile=args.seal_profile,
-                            use_coreutils=shutil.which("sha256sum") is not None)
-        for r in rep.results:
-            print(f"{r.status:<5} {r.name:<16} {r.summary}")
-            for d in r.details[:20]:
-                print(f"      - {d}")
-        print(f"Stage 0 {'PASSED' if rep.passed else 'FAILED'} (tokens spent: 0)")
-        return 0 if rep.passed else 2
-    if args.cmd == "referee":
-        spec = BundleSpec.load(args.bundle)
-        sealed = s0.sealed_paths_from(spec.seal_file, spec.root) if spec.seal_file.exists() else []
-        sb = DuckDBSandbox(SandboxConfig(database=spec.database, data_dirs=spec.data_dirs, denied_paths=tuple(sealed)))
-        digest = sha256_file(spec.manifest) if spec.manifest.exists() else "0" * 64
-        msql = parse_named_sql(spec.metrics_sql.read_text(encoding="utf-8")) if spec.metrics_sql else {}
-        ref = compute_referee(sb, bundle_sha256=digest, window=spec.window, metrics_sql=msql, n_resamples=args.resamples)
-        _print_referee(Console(sys.stdout), ref)
-        return 0 if ref.all_gates_pass else 1
+        try:
+            bundle = load_bundle(args.bundle, project_dir=args.project_dir, extra_holdout=args.holdout)
+        except BundleError as exc:
+            raise UsageError(str(exc)) from exc
+        required = bundle.required_for(args.gate)
+
+        def render(payload: Payload, manifest: dict) -> dict[str, str]:   # the exact prompts `review` would send
+            ctx = _context(bundle, args.gate, required, manifest)
+            return {f"prompt:{rid}": build_review_prompt(rid, payload, ctx).combined() for rid in REVIEWERS}
+
+        res = run_stage0(bundle, gate=args.gate, render_prompts=render, run_pytest=not args.skip_pytest)
+        say = Console()
+        if args.json:
+            print(redact_secrets(json.dumps(redact_tree({"report": res.report.to_dict(), "manifest": res.manifest}),
+                                            indent=1, default=str)))
+        else:
+            say(f"Stage 0 for {bundle.title} at gate {args.gate}:")
+            for line in res.report.lines():
+                say(line)
+        enforce(res, lambda line: print(strip_control(redact_secrets(line)), file=sys.stderr))
+        print("Stage 0 PASSED: nothing sealed was opened, no secret found, every artifact hashed.")
+        return EXIT_PASS
     if args.cmd == "seal":
-        root = args.root.resolve()
-        seal_file = args.seal_file or root / "holdout.seal.json"
-        if seal_file.exists() and not args.force:
-            print(f"error: {seal_file} already exists: the oven is closed. Re-sealing re-baselines the guard and "
-                  "would hide any change since the original seal; pass --force only if that is intended.",
-                  file=sys.stderr)
-            return 64
-        rec = s0.create_seal(root, args.path, seal_file, lock=not args.no_lock)
-        print(f"sealed {len(rec['entries'])} entries under {', '.join(rec['roots'])} -> {seal_file}")
-        return 0
-    if args.cmd == "manifest":
-        root = args.root.resolve()
-        excl = [(root / p) if not p.is_absolute() else p for p in args.exclude]
-        seal = root / "holdout.seal.json"
-        if seal.exists():
-            excl += s0.sealed_paths_from(seal, root)
-        path = s0.write_manifest(root, exclude=excl)
-        print(f"wrote {path} (bundle sha256 {s0.bundle_digest(path)})")
-        return 0
+        try:
+            bundle = load_bundle(args.bundle, project_dir=args.project_dir)
+        except BundleError as exc:
+            raise UsageError(str(exc)) from exc
+        guard = HoldoutGuard(bundle.holdout, bundle.project_dir)
+        if guard.unmatched:
+            raise UsageError("hold-out pattern(s) match nothing: " + ", ".join(guard.unmatched))
+        out = args.out or bundle.holdout_seal or (bundle.config_path.parent / "holdout.seal.json")
+        try:
+            path = create_seal(guard, out, force=args.force)
+        except ValueError as exc:
+            raise UsageError(str(exc)) from exc
+        s = guard.summary()
+        print(f"sealed {s['files']} file(s), {s['bytes']} bytes (stat only) -> {path}")
+        return EXIT_PASS
     if args.cmd == "schema":
+        from . import schemas
         if args.check:
-            current = schemas.load_schema() if schemas.SCHEMA_PATH.exists() else None
-            fresh = schemas.build_json_schema()
-            print("schema.json is up to date" if current == fresh else "schema.json is STALE: run `schema --write`")
-            return 0 if current == fresh else 1
+            stale = schemas.stale_schemas()
+            for pth in stale:
+                print(f"stale: {pth} (run: python -m council schema --write)")
+            if not stale:
+                print("schema files are up to date")
+            return 1 if stale else 0
         if args.write:
-            print(f"wrote {schemas.write_schema()}")
+            for pth in schemas.write_schemas():
+                print(f"wrote {pth}")
             return 0
-        print(json.dumps(schemas.provider_schema() if args.provider else schemas.build_json_schema(), indent=1))
+        print(json.dumps(synthesis_schema() if args.synthesis else reviewer_schema(), indent=2, ensure_ascii=False))
         return 0
-    raise ValueError(f"unknown command {args.cmd}")  # pragma: no cover
+    if args.cmd == "doctor":
+        from .colab_bootstrap import tool_status
+
+        say = Console()
+        for name, status in tool_status().items():
+            say(f"{name:<16} {status}")
+        return 0
+    if args.cmd == "citations":
+        keys = [k for k in CITATION_KEYS if REGISTRY[k].spec_named] if args.spec else None
+        print(bibliography(keys))
+        return 0
+    if args.cmd == "demo":
+        from . import demo
+        return demo.main_from_args(args)
+    if args.cmd == "vault":
+        from . import colab_bootstrap
+        return colab_bootstrap.vault_cli(args)
+    raise UsageError(f"unknown command {args.cmd}")  # pragma: no cover
 
 
-if __name__ == "__main__":  # pragma: no cover
-    raise SystemExit(main())
+__all__ = ["CouncilConfig", "CouncilResult", "ClaimRecord", "ReviewerOutcome", "run_council", "main",
+           "fast_path_blockers", "judge_guardrails", "adjudicate_claim", "resolve_file_line", "render_read_md",
+           "deterministic_buckets", "EXIT_PASS", "EXIT_STAGE0", "EXIT_FAIL", "EXIT_UNRESOLVED", "EXIT_USAGE",
+           "EXIT_BUSY", "SYNTH_MODELS", "UsageError"]

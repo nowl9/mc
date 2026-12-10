@@ -1,17 +1,34 @@
-"""Reviewer backends and ``flock`` serialization.
+"""Reviewer and judge backends, with ``flock`` serialization (COUNCIL_SPEC section 1).
 
-* ``Reviewer_Alpha``: ``google.colab.ai`` when running inside Colab, else the Antigravity CLI in
-  headless mode (``agy -p``). ``agy -p`` drops its stdout when stdout is not a terminal, so it runs
-  under a pseudo-terminal and the captured text is cleaned of ANSI sequences and carriage returns.
-* ``Reviewer_Beta``: ``codex exec`` in a read-only sandbox, ephemeral, prompt on stdin, final message
-  constrained by ``--output-schema`` and written with ``-o``.
-* ``Reviewer_Gamma`` (escalation only): the Anthropic SDK, streaming, structured JSON output, with
-  server-side model fallbacks enabled.
+* ``Reviewer_Alpha``: ``from google.colab import ai; ai.generate_text(...)`` inside Colab; outside
+  Colab it falls back automatically to the headless Antigravity CLI (``agy -p``). ``agy -p`` drops its
+  stdout when stdout is not a terminal, so it runs under a pseudo-terminal and the captured text is
+  cleaned of ANSI sequences and carriage returns.
+* ``Reviewer_Beta``: ``codex exec --sandbox read-only --ephemeral --output-schema council/schema.json -``
+  with the prompt piped on stdin, in an empty working directory, signed in with the ChatGPT Plus OAuth
+  login (``codex login``; ``CODEX_API_KEY`` only when no login is stored, or with ``auth="api-key"``).
+  codex's read-only sandbox stops the agent's commands from writing or reaching the network; it does
+  not stop them from reading: the agent can read any file the account can. The sealed hold-out stays
+  out of the prompts because Stage 0 guards every byte that is sent; keep the hold-out unreadable to the
+  account that runs codex (or run the council under a separate user) where that matters.
+* Every reviewer CLI starts from an allow-listed environment (:func:`child_env`): what it needs to run
+  and reach its API, plus its own credential. ``ANTHROPIC_API_KEY``, the vault passphrase and every
+  other token stay behind, and codex is told to pass only its ``core`` variables to the commands it runs.
+* Escalation judge / synthesizer: the official ``anthropic`` SDK. The key comes from
+  ``google.colab.userdata.get('ANTHROPIC_API_KEY')``, falling back to ``os.environ``. The model is
+  ``claude-sonnet-4-6`` for routine disagreements and ``claude-opus-4-6`` whenever the gate is
+  ``prestate-freeze`` or ``live-deploy``. Streaming, adaptive thinking, and the synthesis JSON Schema
+  enforced through ``output_config.format``.
 
 Alpha and Beta run in parallel threads and never see each other's prompt or output. Each provider
-call holds an exclusive ``flock(2)`` lock on ``provider-<name>.lock`` so concurrent council runs do
-not drive the same CLI at once; the runner also holds a non-blocking global ``council.lock``. These
-are the same locks the ``flock(1)`` utility takes, so shell jobs can serialize against the council.
+call holds an exclusive ``flock(2)`` lock on ``provider-<name>.lock`` in one directory per machine user
+(:func:`provider_lock_dir`: ``$COUNCIL_LOCK_DIR``, else ``$XDG_RUNTIME_DIR/pm-maker-council/locks``,
+else ``~/.cache/pm-maker-council/locks``), so concurrent council runs, on any bundle and any run root,
+queue instead of driving the same subscription at once (429 protection). A call that outlives its
+timeout keeps its lock until it has really stopped: codex runs in its own process group, killed whole;
+an in-process call (``google.colab.ai``, the Anthropic stream) hands the lock to its worker thread. The
+runner's non-blocking ``council.lock`` guards one run root (its ledger). These are the locks the
+``flock(1)`` utility takes, so shell jobs can join in.
 """
 
 from __future__ import annotations
@@ -31,16 +48,19 @@ import termios
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from .proc import run_group
 from .prompts import ReviewPrompt
-from .stage0_gates import assert_no_secrets
+from .schemas import SCHEMA_PATH
 
-DEFAULT_GAMMA_MODEL = "claude-opus-5-5"
-SERVER_FALLBACK_BETA = "server-side-fallback-2026-07-01"
+SYNTH_MODEL_ROUTINE = "claude-sonnet-4-6"
+SYNTH_MODEL_CRITICAL = "claude-opus-4-6"
+SYNTH_MODELS = {"routine": SYNTH_MODEL_ROUTINE, "prestate-freeze": SYNTH_MODEL_CRITICAL,
+                "live-deploy": SYNTH_MODEL_CRITICAL}
 ARG_PROMPT_LIMIT = 100_000  # bytes; Linux caps one argv string at 128 KiB (MAX_ARG_STRLEN)
 AGY_PROMPT_FILE = "REVIEW_PROMPT.md"
 AGY_FILE_INSTRUCTION = (
@@ -49,12 +69,72 @@ AGY_FILE_INSTRUCTION = (
 )
 
 
+def synth_model_for(gate: str) -> str:
+    """``claude-sonnet-4-6`` for routine disagreements; ``claude-opus-4-6`` is forced for the critical gates."""
+    try:
+        return SYNTH_MODELS[gate]
+    except KeyError:
+        raise ValueError(f"unknown gate {gate!r}") from None
+
+
 class ProviderError(RuntimeError):
     """A provider call failed (non-zero exit, timeout, refusal, API error...)."""
 
 
 class ProviderUnavailable(ProviderError):
     """The backend cannot run in this environment."""
+
+
+class ProviderTimeout(ProviderError):
+    """The call outlived its timeout. ``worker`` is the thread still running it (in-process backends): the
+    provider lock is handed to it and released only when it ends."""
+
+    def __init__(self, message: str, worker: threading.Thread | None = None):
+        super().__init__(message)
+        self.worker = worker
+
+
+# --------------------------------------------------------------------------- child environment
+
+# What a reviewer CLI inherits: enough to run, find its own config and reach its API through a proxy.
+CHILD_ENV_BASE: tuple[str, ...] = (
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "TERM", "TZ", "TMPDIR", "TMP", "TEMP",
+    "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+    "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "no_proxy", "all_proxy",
+)
+CHILD_ENV_PREFIXES: tuple[str, ...] = ("LC_",)
+# Each provider's own configuration and credentials, and nobody else's.
+PROVIDER_ENV: dict[str, tuple[str, ...]] = {
+    "codex": ("CODEX_HOME", "CODEX_API_KEY"),
+    "agy": ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_LOCATION", "GOOGLE_GENAI_USE_VERTEXAI"),
+}
+# Never handed to a reviewer CLI, even when named in COUNCIL_<PROVIDER>_ENV: the judge's key and the vault's.
+NEVER_INHERITED: frozenset[str] = frozenset({"ANTHROPIC_API_KEY", "COUNCIL_VAULT_PASSPHRASE"})
+
+
+def child_env(provider: str, base: dict[str, str] | None = None) -> dict[str, str]:
+    """The environment for a reviewer CLI: :data:`CHILD_ENV_BASE`, ``LC_*``, the provider's own variables
+    (:data:`PROVIDER_ENV`) and any names listed in ``COUNCIL_<PROVIDER>_ENV`` (comma-separated). Other
+    providers' credentials, ``ANTHROPIC_API_KEY``, the vault passphrase and every other variable stay behind."""
+    src = os.environ if base is None else base
+    extra = [n.strip() for n in src.get(f"COUNCIL_{provider.upper()}_ENV", "").split(",") if n.strip()]
+    others = {n for p, names in PROVIDER_ENV.items() if p != provider for n in names} - set(CHILD_ENV_BASE)
+    allowed = set(CHILD_ENV_BASE) | set(PROVIDER_ENV.get(provider, ())) | (set(extra) - others)
+    return {k: v for k, v in src.items()
+            if (k in allowed or k.startswith(CHILD_ENV_PREFIXES)) and k not in NEVER_INHERITED}
+
+
+def provider_lock_dir(environ: dict[str, str] | None = None) -> Path:
+    """One lock directory per machine user, whatever the run root: ``$COUNCIL_LOCK_DIR``, else
+    ``$XDG_RUNTIME_DIR/pm-maker-council/locks``, else ``~/.cache/pm-maker-council/locks``."""
+    env = os.environ if environ is None else environ
+    if env.get("COUNCIL_LOCK_DIR"):
+        return Path(env["COUNCIL_LOCK_DIR"]).expanduser()
+    if env.get("XDG_RUNTIME_DIR"):
+        return Path(env["XDG_RUNTIME_DIR"]) / "pm-maker-council" / "locks"
+    return Path.home() / ".cache" / "pm-maker-council" / "locks"
 
 
 class LockBusy(RuntimeError):
@@ -125,6 +205,14 @@ class FlockLock:
 # --------------------------------------------------------------------------- helpers
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][A-Za-z0-9]|\x1b[=>]")
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")    # C0 except tab and newline, DEL, C1
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")              # valid in a JSON escape, unencodable as UTF-8
+
+
+def strip_control(text: str) -> str:
+    """Remove ANSI/OSC escape sequences and every other control character except tab and newline, so text a
+    model or a bundle supplied cannot drive the terminal (cursor moves, clipboard writes, hidden lines)."""
+    return _LONE_SURROGATE.sub("\ufffd", _CONTROL.sub("", _ANSI.sub("", text)))
 
 
 def clean_terminal_text(text: str) -> str:
@@ -182,7 +270,10 @@ def run_in_pty(cmd: list[str], *, cwd: str | Path, env: dict[str, str], timeout_
     return proc.returncode, clean_terminal_text(b"".join(chunks).decode("utf-8", errors="replace"))
 
 
-def _call_with_timeout(fn: Callable[[], Any], timeout_s: float, label: str) -> Any:
+def _call_with_timeout(fn: Callable[[], Any], timeout_s: float, label: str,
+                       on_timeout: Callable[[], None] | None = None) -> Any:
+    """Run ``fn`` in a worker thread. On timeout, ``on_timeout`` gets a chance to abort it (close a stream) and
+    :class:`ProviderTimeout` carries the worker, so :func:`invoke` keeps the provider lock until it ends."""
     box: dict[str, Any] = {}
 
     def target() -> None:
@@ -195,7 +286,12 @@ def _call_with_timeout(fn: Callable[[], Any], timeout_s: float, label: str) -> A
     t.start()
     t.join(timeout_s)
     if t.is_alive():
-        raise ProviderError(f"{label} timed out after {timeout_s:.0f}s")
+        if on_timeout is not None:
+            try:
+                on_timeout()
+            except Exception:
+                pass
+        raise ProviderTimeout(f"{label} timed out after {timeout_s:.0f}s", worker=t)
     if "error" in box:
         raise box["error"]
     return box["value"]
@@ -300,7 +396,7 @@ class AgyBackend(Backend):
         ok, why = self.available()
         if not ok:
             raise ProviderUnavailable(why)
-        env = dict(os.environ, NO_COLOR="1", TERM="dumb", COLUMNS="1000")
+        env = dict(child_env("agy"), NO_COLOR="1", TERM="dumb", COLUMNS="1000")
         with tempfile.TemporaryDirectory(prefix="council-agy-") as wd:
             cmd, transport = self.command(prompt.combined(), Path(wd))
             if self.use_pty:
@@ -320,42 +416,71 @@ class AgyBackend(Backend):
 
 
 class CodexBackend(Backend):
-    """``codex exec``: read-only sandbox, ephemeral session, schema-constrained final message."""
+    """``codex exec --sandbox read-only --ephemeral --output-schema council/schema.json -`` (prompt on stdin)."""
 
     name = "codex"
 
+    AUTH_MODES = ("auto", "chatgpt", "api-key")
+
     def __init__(self, executable: str = "codex", *, model: str | None = None, reasoning_effort: str | None = "high",
-                 extra_args: tuple[str, ...] = ()):
+                 schema_path: Path | str = SCHEMA_PATH, extra_args: tuple[str, ...] = (), auth: str | None = None,
+                 max_output: int = 1_000_000):
+        auth = auth or os.environ.get("COUNCIL_CODEX_AUTH") or "auto"
+        if auth not in self.AUTH_MODES:
+            raise ValueError(f"codex auth must be one of {', '.join(self.AUTH_MODES)} (got {auth!r})")
         self.executable = executable
         self.model = model
         self.reasoning_effort = reasoning_effort
+        self.schema_path = Path(schema_path)
         self.extra_args = tuple(extra_args)
+        self.auth = auth
+        self.max_output = max_output
+
+    @staticmethod
+    def codex_home(env: dict[str, str] | None = None) -> Path:
+        env = os.environ if env is None else env
+        return Path(env["CODEX_HOME"]).expanduser() if env.get("CODEX_HOME") else Path.home() / ".codex"
+
+    def auth_mode(self, env: dict[str, str] | None = None) -> str:
+        """``chatgpt`` (the stored ``codex login``: the spec's Plus OAuth), ``api-key`` (``CODEX_API_KEY``) or
+        ``none``. With ``auto`` a stored login wins: CODEX_API_KEY would otherwise override it in ``codex exec``.
+        OPENAI_API_KEY is never used: ``codex exec`` ignores it, and copying it over would switch a ChatGPT
+        subscription to per-token billing without anyone asking."""
+        env = os.environ if env is None else env
+        if self.auth == "chatgpt" or (self.auth == "auto" and (self.codex_home(env) / "auth.json").is_file()):
+            return "chatgpt"
+        if self.auth == "api-key" or env.get("CODEX_API_KEY"):
+            return "api-key"
+        return "none"
 
     def available(self) -> tuple[bool, str]:
+        if not self.schema_path.is_file():
+            return False, f"output schema not found: {self.schema_path}"
+        if self.auth == "api-key" and not os.environ.get("CODEX_API_KEY"):
+            return False, "codex auth api-key: CODEX_API_KEY is not set"
         return (True, "") if shutil.which(self.executable) else (False, f"{self.executable!r} not found on PATH")
 
-    def command(self, schema_path: Path, last_message_path: Path) -> list[str]:
+    def command(self, last_message_path: Path) -> list[str]:
         exe = shutil.which(self.executable) or self.executable
-        cmd = [exe, "exec", "--ephemeral", "--sandbox", "read-only", "--skip-git-repo-check",
-               "--output-schema", str(schema_path), "-o", str(last_message_path)]
+        cmd = [exe, "exec", "--sandbox", "read-only", "--ephemeral", "--output-schema", str(self.schema_path),
+               "--skip-git-repo-check", "--color", "never", "-o", str(last_message_path)]
         if self.model:
             cmd += ["-m", self.model]
         if self.reasoning_effort:
             cmd += ["-c", f'model_reasoning_effort="{self.reasoning_effort}"']
+        # the agent's shell commands get only codex's core variables (HOME, PATH, ...), never a credential
+        cmd += ["-c", 'shell_environment_policy.inherit="core"']
         return cmd + list(self.extra_args) + ["-"]  # "-": read the prompt from stdin
 
-    @staticmethod
-    def env(base: dict[str, str] | None = None) -> dict[str, str]:
-        """Child environment. `codex exec` sends CODEX_API_KEY and ignores OPENAI_API_KEY (checked with
-        codex-cli 0.175.0), so an OPENAI_API_KEY is copied into CODEX_API_KEY when that is unset."""
-        env = dict(os.environ if base is None else base, NO_COLOR="1")
-        if not env.get("CODEX_API_KEY") and env.get("OPENAI_API_KEY"):
-            env["CODEX_API_KEY"] = env["OPENAI_API_KEY"]
+    def env(self, base: dict[str, str] | None = None) -> dict[str, str]:
+        """The child environment: :func:`child_env` for codex, without CODEX_API_KEY when the stored ChatGPT
+        login is the credential (codex exec would let the key override the login)."""
+        env = dict(child_env("codex", base), NO_COLOR="1")
+        if self.auth_mode(os.environ if base is None else base) == "chatgpt":
+            env.pop("CODEX_API_KEY", None)
         return env
 
     def complete(self, prompt: ReviewPrompt, *, schema: dict, timeout_s: float) -> Reply:
-        import json
-
         ok, why = self.available()
         if not ok:
             raise ProviderUnavailable(why)
@@ -363,18 +488,19 @@ class CodexBackend(Backend):
             io_dir, work = Path(tmp) / "io", Path(tmp) / "work"
             io_dir.mkdir()
             work.mkdir()  # empty working directory: nothing for the agent to browse
-            schema_path, last = io_dir / "schema.json", io_dir / "last_message.json"
-            schema_path.write_text(json.dumps(schema), encoding="utf-8")
-            cmd = self.command(schema_path, last)
-            try:
-                proc = subprocess.run(cmd, input=prompt.combined(), capture_output=True, text=True, cwd=work,
-                                      timeout=timeout_s, env=self.env())
+            last = io_dir / "last_message.json"
+            cmd = self.command(last)
+            mode = self.auth_mode()
+            try:      # its own process group: a timeout kills the npm launcher AND the native binary
+                proc = run_group(cmd, input=prompt.combined(), timeout=timeout_s, cwd=work, env=self.env(),
+                                 max_output=self.max_output)
             except subprocess.TimeoutExpired as exc:
                 raise ProviderError(f"codex exec timed out after {timeout_s:.0f}s") from exc
             if proc.returncode != 0:
                 output = proc.stderr or proc.stdout
-                hint = (" (no credentials reached the API: set CODEX_API_KEY or OPENAI_API_KEY, or run `codex login`)"
-                        if "Missing bearer or basic authentication" in output else "")
+                hint = (" (no credentials reached the API: run `codex login` for the ChatGPT Plus sign-in, or set "
+                        "CODEX_API_KEY when no login is stored)" if "Missing bearer or basic authentication" in output
+                        else "")
                 raise ProviderError(f"codex exec exited with status {proc.returncode}: {_tail(output)}{hint}")
             text = last.read_text(encoding="utf-8") if last.exists() else ""
             source = "output-last-message"
@@ -382,23 +508,53 @@ class CodexBackend(Backend):
                 text, source = proc.stdout, "stdout"
         if not text.strip():
             raise ProviderError("codex exec produced no final message")
-        return Reply(text, {"transport": "stdin", "source": source, "exit_code": proc.returncode})
+        return Reply(text, {"transport": "stdin", "source": source, "exit_code": proc.returncode, "auth": mode,
+                            "command": " ".join(Path(c).name if i == 0 else c for i, c in enumerate(cmd))})
 
 
-class AnthropicBackend(Backend):
-    """Claude via the Anthropic SDK: streaming, structured JSON output, server-side fallbacks."""
+def resolve_anthropic_key(environ: dict[str, str] | None = None) -> tuple[str | None, str]:
+    """``google.colab.userdata.get('ANTHROPIC_API_KEY')`` first, then ``os.environ``. Returns (key, source)."""
+    try:
+        from google.colab import userdata  # type: ignore[import-not-found]
+
+        try:
+            key = userdata.get("ANTHROPIC_API_KEY")
+        except Exception:  # SecretNotFoundError / NotebookAccessError: fall back to the environment
+            key = None
+        if key:
+            return key, "google.colab.userdata"
+    except Exception:  # not running inside Colab
+        pass
+    key = (environ if environ is not None else os.environ).get("ANTHROPIC_API_KEY")
+    return (key, "os.environ") if key else (None, "none")
+
+
+class AnthropicSynthesizer(Backend):
+    """Escalation judge on the Anthropic Messages API: streaming, adaptive thinking, JSON-schema output."""
 
     name = "anthropic"
 
-    def __init__(self, model: str = DEFAULT_GAMMA_MODEL, *, effort: str = "high", max_tokens: int = 64_000,
-                 client: Any = None, timeout_s: float = 1800.0, fallbacks: bool = True, structured: bool = True):
+    def __init__(self, model: str = SYNTH_MODEL_ROUTINE, *, effort: str = "high", max_tokens: int = 64_000,
+                 client: Any = None, api_key: str | None = None, timeout_s: float = 1800.0):
         self.model = model
         self.effort = effort
         self.max_tokens = max_tokens
         self.client = client
+        self.api_key = api_key
         self.timeout_s = timeout_s
-        self.fallbacks = fallbacks
-        self.structured = structured
+        self.key_source = "injected client" if client is not None else None
+
+    @classmethod
+    def for_gate(cls, gate: str, **kwargs: Any) -> "AnthropicSynthesizer":
+        return cls(synth_model_for(gate), **kwargs)
+
+    def _key(self) -> str | None:
+        if self.api_key:
+            self.key_source = self.key_source or "argument"
+            return self.api_key
+        key, source = resolve_anthropic_key()
+        self.key_source = source
+        return key
 
     def available(self) -> tuple[bool, str]:
         if self.client is not None:
@@ -406,39 +562,42 @@ class AnthropicBackend(Backend):
         try:
             import anthropic  # noqa: F401
         except ImportError:
-            return False, "the anthropic SDK is not installed"
-        if not (os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")):
-            return False, "ANTHROPIC_API_KEY is not set"
+            return False, "the anthropic SDK is not installed (pip install anthropic)"
+        if not self._key():
+            return False, ("ANTHROPIC_API_KEY not found in Colab secrets (google.colab.userdata) or the "
+                           "environment")
         return True, ""
 
     def request_kwargs(self, prompt: ReviewPrompt, schema: dict) -> dict:
-        output_config: dict[str, Any] = {"effort": self.effort}
-        if self.structured:
-            output_config["format"] = {"type": "json_schema", "schema": schema}
-        kwargs: dict[str, Any] = {
+        return {
             "model": self.model,
             "max_tokens": self.max_tokens,
             "system": prompt.system,
             "messages": [{"role": "user", "content": prompt.user}],
-            "output_config": output_config,
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": self.effort, "format": {"type": "json_schema", "schema": schema}},
         }
-        if self.fallbacks:
-            kwargs["betas"] = [SERVER_FALLBACK_BETA]
-            kwargs["fallbacks"] = "default"
-        return kwargs
 
     def complete(self, prompt: ReviewPrompt, *, schema: dict, timeout_s: float) -> Reply:
         import anthropic
 
-        client = self.client or anthropic.Anthropic(timeout=min(self.timeout_s, timeout_s), max_retries=2)
+        client = self.client or anthropic.Anthropic(api_key=self._key(), timeout=min(self.timeout_s, timeout_s),
+                                                    max_retries=2)
         kwargs = self.request_kwargs(prompt, schema)
+        live: dict[str, Any] = {}
 
         def call() -> Any:
-            with client.beta.messages.stream(**kwargs) as stream:
+            with client.messages.stream(**kwargs) as stream:
+                live["stream"] = stream
                 return stream.get_final_message()
 
+        def abort() -> None:          # on timeout: close the HTTP stream so the worker ends promptly
+            stream = live.get("stream")
+            if stream is not None:
+                stream.close()
+
         try:
-            msg = _call_with_timeout(call, timeout_s, self.name)
+            msg = _call_with_timeout(call, timeout_s, self.name, on_timeout=abort)
         except anthropic.BadRequestError as exc:
             raise ProviderError(f"Anthropic API rejected the request (400): {exc.message}") from exc
         except anthropic.AuthenticationError as exc:
@@ -456,44 +615,17 @@ class AnthropicBackend(Backend):
         except anthropic.APIConnectionError as exc:
             raise ProviderError(f"could not reach the Anthropic API: {exc}") from exc
         if msg.stop_reason == "refusal":
-            category = getattr(getattr(msg, "stop_details", None), "category", None)
-            raise ProviderError("the model declined to produce the review (stop_reason=refusal"
-                                f"{', category=' + category if category else ''}"
-                                f"{', after server-side fallbacks' if self.fallbacks else ''})")
+            raise ProviderError("the model declined to adjudicate (stop_reason=refusal)")
         if msg.stop_reason == "max_tokens":
-            raise ProviderError(f"review truncated at max_tokens={self.max_tokens}")
-        return Reply(*self._read_message(msg))
-
-    def _read_message(self, msg: Any) -> tuple[str, dict]:
-        """Text of the model that served the turn, plus provenance.
-
-        With server-side fallbacks, ``content`` can hold a declined model's partial output, then a
-        ``fallback`` block, then the substitute model's output: only text after the last ``fallback``
-        block is the review. A ``fallback_message`` entry in ``usage.iterations`` marks a turn that a
-        fallback model served (also when no preceding model ran, in which case there is no block).
-        """
-        blocks = list(getattr(msg, "content", None) or [])
-        cut = max((i for i, b in enumerate(blocks) if getattr(b, "type", None) == "fallback"), default=-1)
-        text = "".join(getattr(b, "text", "") for b in blocks[cut + 1:] if getattr(b, "type", None) == "text")
-        hops = [{"from": getattr(getattr(b, "from_", None), "model", None),
-                 "to": getattr(getattr(b, "to", None), "model", None),
-                 "category": getattr(getattr(b, "trigger", None), "category", None)}
-                for b in blocks if getattr(b, "type", None) == "fallback"]
+            raise ProviderError(f"adjudication truncated at max_tokens={self.max_tokens}")
+        text = "".join(getattr(b, "text", "") for b in (msg.content or []) if getattr(b, "type", None) == "text")
         usage = getattr(msg, "usage", None)
-        served_by = next((getattr(it, "model", None) for it in (getattr(usage, "iterations", None) or [])
-                          if getattr(it, "type", None) == "fallback_message"), None)
-        meta = {
-            "transport": "sdk-stream",
-            "requested_model": self.model,
-            "served_model": served_by or getattr(msg, "model", None),
-            "fallback_used": bool(served_by or hops),
-            "fallback_hops": hops,
-            "stop_reason": msg.stop_reason,
+        return Reply(text, {
+            "transport": "sdk-stream", "requested_model": self.model, "served_model": getattr(msg, "model", None),
+            "stop_reason": msg.stop_reason, "effort": self.effort, "key_source": self.key_source,
             "input_tokens": getattr(usage, "input_tokens", None),
             "output_tokens": getattr(usage, "output_tokens", None),
-            "fallbacks": "default" if self.fallbacks else None,
-        }
-        return text, meta
+        })
 
 
 class StubBackend(Backend):
@@ -512,8 +644,24 @@ class StubBackend(Backend):
         return Reply(self.responder(prompt), {"transport": "in-process", "stub": True})
 
 
+PROMPT_SIDECAR = ".prompt.sha256"   # raw/<name>.txt.prompt.sha256: the sha256 of the prompt that reply answered
+_SHA256_LINE = re.compile(r"\s*([0-9a-f]{64})\b")
+
+
+def recorded_prompt_sha256(reply_path: Path) -> str | None:
+    """The sha256 of the prompt a saved reply answered, from the sidecar the runner writes next to it."""
+    side = reply_path.with_name(reply_path.name + PROMPT_SIDECAR)
+    try:
+        m = _SHA256_LINE.match(side.read_text(encoding="utf-8", errors="replace")[:200])
+    except OSError:
+        return None
+    return m.group(1) if m else None
+
+
 class ReplayBackend(Backend):
-    """Re-adjudicate a saved raw provider output without spending tokens."""
+    """Re-adjudicate a saved raw provider output without spending tokens. The reply is tied to the prompt it
+    answered (``prompt_matches``); the runner never lets a reply recorded for another prompt, or for an unknown
+    one, decide a run, and refuses replays altogether at prestate-freeze and live-deploy."""
 
     def __init__(self, path: Path | str, *, name: str = "replay"):
         self.path = Path(path)
@@ -524,7 +672,23 @@ class ReplayBackend(Backend):
         return (True, "") if self.path.is_file() else (False, f"replay file not found: {self.path}")
 
     def complete(self, prompt: ReviewPrompt, *, schema: dict, timeout_s: float) -> Reply:
-        return Reply(self.path.read_text(encoding="utf-8"), {"transport": "replay", "path": str(self.path)})
+        recorded = recorded_prompt_sha256(self.path)
+        return Reply(self.path.read_text(encoding="utf-8"), {
+            "transport": "replay", "path": str(self.path), "prompt_sha256_recorded": recorded,
+            "prompt_matches": None if recorded is None else recorded == prompt.sha256()})
+
+
+LIVE_BACKENDS: dict[str, tuple[type[Backend], ...]] = {
+    # COUNCIL_SPEC section 1: Alpha is Google (google.colab.ai, else agy -p), Beta is codex exec, the judge Anthropic
+    "Reviewer_Alpha": (ColabAIBackend, AgyBackend),
+    "Reviewer_Beta": (CodexBackend,),
+    "Synthesizer": (AnthropicSynthesizer,),
+}
+
+
+def is_live(role: str, backend: Backend | None) -> bool:
+    """Whether ``backend`` is the real provider COUNCIL_SPEC names for ``role`` (not a stub, replay or other)."""
+    return backend is not None and type(backend) in LIVE_BACKENDS.get(role, ())
 
 
 def make_alpha_backend(kind: str = "auto", *, model: str | None = None, agy_executable: str = "agy") -> Backend:
@@ -565,44 +729,74 @@ def _lock_name(backend: Backend) -> str:
     return "provider-" + re.sub(r"[^A-Za-z0-9_.-]+", "_", backend.name) + ".lock"
 
 
+OutboundCheck = Callable[[str, str], list[str]]
+
+
+def _refuse_if_flagged(text: str, label: str, outbound_check: OutboundCheck | None) -> None:
+    if outbound_check is not None:
+        findings = outbound_check(text, label)
+        if findings:
+            raise PermissionError(f"refusing to send {label}: " + "; ".join(findings[:5]))
+
+
 def invoke(backend: Backend, prompt: ReviewPrompt, *, reviewer_id: str, schema: dict, timeout_s: float,
-           lock_dir: Path | None = None, lock_timeout_s: float | None = None) -> CallResult:
-    """One provider call under its provider lock. Secrets in the prompt raise PermissionError (not caught)."""
-    assert_no_secrets(prompt.combined(), f"prompt for {reviewer_id}")
+           lock_dir: Path | None = None, lock_timeout_s: float | None = None,
+           outbound_check: OutboundCheck | None = None) -> CallResult:
+    """One provider call under its provider ``flock``. A flagged prompt raises PermissionError (never sent)."""
+    _refuse_if_flagged(prompt.combined(), f"prompt for {reviewer_id}", outbound_check)
     t0 = time.monotonic()
-    lock = FlockLock(lock_dir / _lock_name(backend), timeout_s=lock_timeout_s) if lock_dir else nullcontext()
+    lock = FlockLock(lock_dir / _lock_name(backend), timeout_s=lock_timeout_s) if lock_dir else None
+    handed_off = False
     try:
-        with lock:
-            waited = getattr(lock, "waited_s", 0.0)
-            t1 = time.monotonic()
-            ok, why = backend.available()
-            if not ok:
-                raise ProviderUnavailable(why)
+        if lock is not None:
+            lock.acquire()
+        waited = lock.waited_s if lock is not None else 0.0
+        t1 = time.monotonic()
+        ok, why = backend.available()
+        if not ok:
+            raise ProviderUnavailable(why)
+        try:
             reply = backend.complete(prompt, schema=schema, timeout_s=timeout_s)
-            return CallResult(reviewer_id, backend.name, backend.model, True, reply.text, None,
-                              time.monotonic() - t1, waited, prompt.sha256(), reply.meta)
+        except ProviderTimeout as exc:
+            if lock is not None and exc.worker is not None and exc.worker.is_alive():
+                _release_when_done(lock, exc.worker)    # the call is still running: so is its claim on the lock
+                handed_off = True
+            raise
+        return CallResult(reviewer_id, backend.name, backend.model, True, reply.text, None,
+                          time.monotonic() - t1, waited, prompt.sha256(), reply.meta)
     except PermissionError:
         raise
     except LockBusy as exc:
         err = f"{exc} (waited {lock_timeout_s}s)"
     except ProviderError as exc:
-        err = str(exc)
+        err = str(exc) + (" (still running: its provider lock is held until it ends)" if handed_off else "")
     except Exception as exc:  # a backend bug must not crash the council: record it, fail closed
         err = f"{type(exc).__name__}: {exc}"
+    finally:
+        if lock is not None and not handed_off:
+            lock.release()
     return CallResult(reviewer_id, backend.name, backend.model, False, "", err, time.monotonic() - t0, 0.0,
                       prompt.sha256(), {})
 
 
-def run_parallel(calls: dict[str, tuple[Backend, ReviewPrompt]], *, schema: dict | Callable[[str], dict],
-                 timeout_s: float, lock_dir: Path | None, lock_timeout_s: float | None = None) -> dict[str, CallResult]:
-    """Blind parallel reviews: one thread per reviewer, each with only its own prompt (and own schema when
-    ``schema`` is a callable such as :func:`council.schemas.provider_schema`, called with the reviewer id)."""
+def _release_when_done(lock: FlockLock, worker: threading.Thread) -> None:
+    def wait_then_release() -> None:
+        worker.join()
+        lock.release()
+
+    threading.Thread(target=wait_then_release, name="council-lock-handoff", daemon=True).start()
+
+
+def run_parallel(calls: dict[str, tuple[Backend, ReviewPrompt]], *, schema: dict, timeout_s: float,
+                 lock_dir: Path | None, lock_timeout_s: float | None = None,
+                 outbound_check: OutboundCheck | None = None) -> dict[str, CallResult]:
+    """Blind parallel reviews: one thread per reviewer, each with only its own prompt."""
     for rid, (_, prompt) in calls.items():  # refuse before anything is sent
-        assert_no_secrets(prompt.combined(), f"prompt for {rid}")
+        _refuse_if_flagged(prompt.combined(), f"prompt for {rid}", outbound_check)
     with ThreadPoolExecutor(max_workers=max(1, len(calls)), thread_name_prefix="council-review") as pool:
         futures = {
-            rid: pool.submit(invoke, backend, prompt, reviewer_id=rid, schema=schema(rid) if callable(schema) else schema,
-                             timeout_s=timeout_s, lock_dir=lock_dir, lock_timeout_s=lock_timeout_s)
+            rid: pool.submit(invoke, backend, prompt, reviewer_id=rid, schema=schema, timeout_s=timeout_s,
+                             lock_dir=lock_dir, lock_timeout_s=lock_timeout_s, outbound_check=outbound_check)
             for rid, (backend, prompt) in calls.items()
         }
         return {rid: fut.result() for rid, fut in futures.items()}

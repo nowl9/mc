@@ -1,1395 +1,209 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:pm-maker:council:review:1.0",
-  "title": "pm-maker council review",
-  "description": "Strict output of one council reviewer. Gate objects carry `passed` flags that must equal the pre-registered rules applied to the reported numbers (settle_cw > 0 and settlement-marked; Q=10 or verified Q=0; >= 20000 clustered bootstrap resamples with CI_low > 0; Move G z <= -1.645; both 15-day halves > 0). Cross-field rules JSON Schema cannot express (unique claim ids, date arithmetic, ci_low <= ci_high) are enforced by council/schemas.py.",
-  "$defs": {
-    "AcademicBasis": {
-      "additionalProperties": false,
-      "properties": {
-        "citation_key": {
-          "enum": [
-            "avellaneda_stoikov_2008",
-            "bailey_borwein_lopezdeprado_zhu_2014",
-            "bailey_borwein_lopezdeprado_zhu_2017_pbo",
-            "bailey_lopezdeprado_2012_psr",
-            "bailey_lopezdeprado_2014_dsr",
-            "berg_forsythe_nelson_rietz_2008",
-            "burgi_deng_whelan_2025",
-            "cameron_gelbach_miller_2008",
-            "cameron_gelbach_miller_2011",
-            "cameron_miller_2015",
-            "cont_de_larrard_2013",
-            "cont_kukanov_stoikov_2014",
-            "cont_stoikov_talreja_2010",
-            "davezies_dhaultfoeuille_guyonvarch_2021",
-            "easley_kiefer_ohara_paperman_1996",
-            "easley_lopezdeprado_ohara_2012",
-            "efron_1979",
-            "glosten_milgrom_1985",
-            "gueant_lehalle_fernandez_tapia_2013",
-            "hansen_2005",
-            "hanson_2003",
-            "harvey_2017",
-            "harvey_liu_2015",
-            "harvey_liu_zhu_2016",
-            "hasbrouck_1991",
-            "ho_stoll_1981",
-            "huang_lehalle_rosenbaum_2015",
-            "huang_stoll_1996",
-            "kunsch_1989",
-            "kyle_1985",
-            "lo_mackinlay_zhang_2002",
-            "mackinnon_nielsen_webb_2021",
-            "mackinnon_nielsen_webb_2023",
-            "manski_2006",
-            "menzel_2021",
-            "moallemi_yuan_2016",
-            "nosek_et_al_2018",
-            "owen_2007",
-            "page_clemen_2013",
-            "parlour_1998",
-            "petersen_2009",
-            "politis_romano_1994",
-            "romano_wolf_2005",
-            "rothschild_sethi_2016",
-            "snowberg_wolfers_2010",
-            "thaler_ziemba_1988",
-            "thompson_2011",
-            "white_2000",
-            "wolfers_zitzewitz_2004",
-            "wolfers_zitzewitz_2006"
-          ],
-          "title": "Citation Key",
-          "type": "string"
-        },
-        "rubric_item": {
-          "enum": [
-            "INV-1",
-            "INV-2",
-            "INV-3",
-            "INV-4",
-            "INV-5",
-            "QUE-1",
-            "QUE-2",
-            "QUE-3",
-            "QUE-4",
-            "QUE-5",
-            "OVF-1",
-            "OVF-2",
-            "OVF-3",
-            "OVF-4",
-            "OVF-5",
-            "PMK-1",
-            "PMK-2",
-            "PMK-3",
-            "PMK-4",
-            "PMK-5",
-            "PMK-6",
-            "CLU-1",
-            "CLU-2",
-            "CLU-3",
-            "CLU-4",
-            "CLU-5",
-            "CLU-6"
-          ],
-          "title": "Rubric Item",
-          "type": "string"
-        },
-        "relevance": {
-          "maxLength": 600,
-          "minLength": 20,
-          "title": "Relevance",
-          "type": "string"
-        }
-      },
-      "required": [
-        "citation_key",
-        "rubric_item",
-        "relevance"
-      ],
-      "title": "AcademicBasis",
-      "type": "object"
-    },
-    "ClusteredBootstrapCheck": {
-      "additionalProperties": false,
-      "properties": {
-        "n_resamples": {
-          "maximum": 10000000,
-          "minimum": 1,
-          "title": "N Resamples",
-          "type": "integer"
-        },
-        "cluster_dims": {
-          "items": {
-            "enum": [
-              "market",
-              "event",
-              "day",
-              "series"
-            ],
-            "type": "string"
-          },
-          "maxItems": 4,
-          "minItems": 1,
-          "title": "Cluster Dims",
-          "type": "array",
-          "uniqueItems": true
-        },
-        "ci_level": {
-          "exclusiveMaximum": 1.0,
-          "minimum": 0.5,
-          "title": "Ci Level",
-          "type": "number"
-        },
-        "ci_low": {
-          "title": "Ci Low",
-          "type": "number"
-        },
-        "ci_high": {
-          "title": "Ci High",
-          "type": "number"
-        },
-        "seed": {
-          "anyOf": [
-            {
-              "type": "integer"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "title": "Seed"
-        },
-        "reproduction_sql_or_py": {
-          "$ref": "#/$defs/Reproduction"
-        },
-        "passed": {
-          "title": "Passed",
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "n_resamples",
-        "cluster_dims",
-        "ci_level",
-        "ci_low",
-        "ci_high",
-        "seed",
-        "reproduction_sql_or_py",
-        "passed"
-      ],
-      "title": "ClusteredBootstrapCheck",
-      "type": "object",
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "passed": {
-                "const": true
-              }
-            }
-          },
-          "then": {
-            "allOf": [
-              {
-                "properties": {
-                  "reproduction_sql_or_py": {
-                    "properties": {
-                      "language": {
-                        "enum": [
-                          "sql",
-                          "python"
-                        ]
-                      }
-                    }
-                  }
-                }
-              },
-              {
-                "properties": {
-                  "n_resamples": {
-                    "minimum": 20000
-                  },
-                  "ci_level": {
-                    "minimum": 0.95
-                  },
-                  "ci_low": {
-                    "exclusiveMinimum": 0
-                  },
-                  "seed": {
-                    "type": "integer"
-                  }
-                }
-              }
-            ]
-          }
-        },
-        {
-          "if": {
-            "allOf": [
-              {
-                "properties": {
-                  "reproduction_sql_or_py": {
-                    "properties": {
-                      "language": {
-                        "enum": [
-                          "sql",
-                          "python"
-                        ]
-                      }
-                    }
-                  }
-                }
-              },
-              {
-                "properties": {
-                  "n_resamples": {
-                    "minimum": 20000
-                  },
-                  "ci_level": {
-                    "minimum": 0.95
-                  },
-                  "ci_low": {
-                    "exclusiveMinimum": 0
-                  },
-                  "seed": {
-                    "type": "integer"
-                  }
-                }
-              }
-            ]
-          },
-          "then": {
-            "properties": {
-              "passed": {
-                "const": true
-              }
-            }
-          }
-        }
-      ]
-    },
-    "EpistemicClaim": {
-      "additionalProperties": false,
-      "properties": {
-        "claim_id": {
-          "pattern": "^C[0-9]{1,3}$",
-          "title": "Claim Id",
-          "type": "string"
-        },
-        "statement": {
-          "maxLength": 2000,
-          "minLength": 10,
-          "title": "Statement",
-          "type": "string"
-        },
-        "status": {
-          "enum": [
-            "VERIFIED",
-            "SUPPORTED",
-            "HYPOTHESIS",
-            "UNKNOWN"
-          ],
-          "title": "Status",
-          "type": "string"
-        },
-        "academic_basis": {
-          "items": {
-            "$ref": "#/$defs/AcademicBasis"
-          },
-          "maxItems": 8,
-          "minItems": 1,
-          "title": "Academic Basis",
-          "type": "array",
-          "uniqueItems": true
-        },
-        "reproduction_sql_or_py": {
-          "$ref": "#/$defs/Reproduction"
-        },
-        "falsification_test": {
-          "maxLength": 1000,
-          "minLength": 10,
-          "title": "Falsification Test",
-          "type": "string"
-        }
-      },
-      "required": [
-        "claim_id",
-        "statement",
-        "status",
-        "academic_basis",
-        "reproduction_sql_or_py",
-        "falsification_test"
-      ],
-      "title": "EpistemicClaim",
-      "type": "object",
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "status": {
-                "const": "VERIFIED"
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "reproduction_sql_or_py": {
-                "properties": {
-                  "language": {
-                    "enum": [
-                      "sql",
-                      "python"
-                    ]
-                  },
-                  "expected": {
-                    "type": "number"
-                  }
-                }
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "status": {
-                "const": "SUPPORTED"
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "reproduction_sql_or_py": {
-                "properties": {
-                  "language": {
-                    "enum": [
-                      "sql",
-                      "python"
-                    ]
-                  }
-                }
-              }
-            }
-          }
-        }
-      ]
-    },
-    "HalfSplitCheck": {
-      "additionalProperties": false,
-      "properties": {
-        "first_half": {
-          "$ref": "#/$defs/HalfWindow"
-        },
-        "second_half": {
-          "$ref": "#/$defs/HalfWindow"
-        },
-        "reproduction_sql_or_py": {
-          "$ref": "#/$defs/Reproduction"
-        },
-        "passed": {
-          "title": "Passed",
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "first_half",
-        "second_half",
-        "reproduction_sql_or_py",
-        "passed"
-      ],
-      "title": "HalfSplitCheck",
-      "type": "object",
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "passed": {
-                "const": true
-              }
-            }
-          },
-          "then": {
-            "allOf": [
-              {
-                "properties": {
-                  "reproduction_sql_or_py": {
-                    "properties": {
-                      "language": {
-                        "enum": [
-                          "sql",
-                          "python"
-                        ]
-                      }
-                    }
-                  }
-                }
-              },
-              {
-                "properties": {
-                  "first_half": {
-                    "properties": {
-                      "days": {
-                        "const": 15
-                      },
-                      "settle_cw": {
-                        "exclusiveMinimum": 0
-                      }
-                    }
-                  },
-                  "second_half": {
-                    "properties": {
-                      "days": {
-                        "const": 15
-                      },
-                      "settle_cw": {
-                        "exclusiveMinimum": 0
-                      }
-                    }
-                  }
-                }
-              }
-            ]
-          }
-        },
-        {
-          "if": {
-            "allOf": [
-              {
-                "properties": {
-                  "reproduction_sql_or_py": {
-                    "properties": {
-                      "language": {
-                        "enum": [
-                          "sql",
-                          "python"
-                        ]
-                      }
-                    }
-                  }
-                }
-              },
-              {
-                "properties": {
-                  "first_half": {
-                    "properties": {
-                      "days": {
-                        "const": 15
-                      },
-                      "settle_cw": {
-                        "exclusiveMinimum": 0
-                      }
-                    }
-                  },
-                  "second_half": {
-                    "properties": {
-                      "days": {
-                        "const": 15
-                      },
-                      "settle_cw": {
-                        "exclusiveMinimum": 0
-                      }
-                    }
-                  }
-                }
-              }
-            ]
-          },
-          "then": {
-            "properties": {
-              "passed": {
-                "const": true
-              }
-            }
-          }
-        }
-      ]
-    },
-    "HalfWindow": {
-      "additionalProperties": false,
-      "properties": {
-        "start": {
-          "format": "date",
-          "title": "Start",
-          "type": "string"
-        },
-        "end": {
-          "format": "date",
-          "title": "End",
-          "type": "string"
-        },
-        "days": {
-          "maximum": 366,
-          "minimum": 1,
-          "title": "Days",
-          "type": "integer"
-        },
-        "settle_cw": {
-          "title": "Settle Cw",
-          "type": "number"
-        }
-      },
-      "required": [
-        "start",
-        "end",
-        "days",
-        "settle_cw"
-      ],
-      "title": "HalfWindow",
-      "type": "object"
-    },
-    "IndependentMetricsCheck": {
-      "additionalProperties": false,
-      "properties": {
-        "settle_cw": {
-          "$ref": "#/$defs/SettleCwCheck"
-        },
-        "queue_position": {
-          "$ref": "#/$defs/QueuePositionCheck"
-        },
-        "clustered_bootstrap": {
-          "$ref": "#/$defs/ClusteredBootstrapCheck"
-        },
-        "move_g": {
-          "$ref": "#/$defs/MoveGCheck"
-        },
-        "half_split": {
-          "$ref": "#/$defs/HalfSplitCheck"
-        },
-        "all_gates_pass": {
-          "title": "All Gates Pass",
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "settle_cw",
-        "queue_position",
-        "clustered_bootstrap",
-        "move_g",
-        "half_split",
-        "all_gates_pass"
-      ],
-      "title": "IndependentMetricsCheck",
-      "type": "object",
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "all_gates_pass": {
-                "const": true
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "settle_cw": {
-                "properties": {
-                  "passed": {
-                    "const": true
-                  }
-                }
-              },
-              "queue_position": {
-                "properties": {
-                  "passed": {
-                    "const": true
-                  }
-                }
-              },
-              "clustered_bootstrap": {
-                "properties": {
-                  "passed": {
-                    "const": true
-                  }
-                }
-              },
-              "move_g": {
-                "properties": {
-                  "passed": {
-                    "const": true
-                  }
-                }
-              },
-              "half_split": {
-                "properties": {
-                  "passed": {
-                    "const": true
-                  }
-                }
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "settle_cw": {
-                "properties": {
-                  "passed": {
-                    "const": true
-                  }
-                }
-              },
-              "queue_position": {
-                "properties": {
-                  "passed": {
-                    "const": true
-                  }
-                }
-              },
-              "clustered_bootstrap": {
-                "properties": {
-                  "passed": {
-                    "const": true
-                  }
-                }
-              },
-              "move_g": {
-                "properties": {
-                  "passed": {
-                    "const": true
-                  }
-                }
-              },
-              "half_split": {
-                "properties": {
-                  "passed": {
-                    "const": true
-                  }
-                }
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "all_gates_pass": {
-                "const": true
-              }
-            }
-          }
-        }
-      ]
-    },
-    "MoveGCheck": {
-      "additionalProperties": false,
-      "properties": {
-        "z": {
-          "title": "Z",
-          "type": "number"
-        },
-        "reproduction_sql_or_py": {
-          "$ref": "#/$defs/Reproduction"
-        },
-        "passed": {
-          "title": "Passed",
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "z",
-        "reproduction_sql_or_py",
-        "passed"
-      ],
-      "title": "MoveGCheck",
-      "type": "object",
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "passed": {
-                "const": true
-              }
-            }
-          },
-          "then": {
-            "allOf": [
-              {
-                "properties": {
-                  "reproduction_sql_or_py": {
-                    "properties": {
-                      "language": {
-                        "enum": [
-                          "sql",
-                          "python"
-                        ]
-                      }
-                    }
-                  }
-                }
-              },
-              {
-                "properties": {
-                  "z": {
-                    "maximum": -1.645
-                  }
-                }
-              }
-            ]
-          }
-        },
-        {
-          "if": {
-            "allOf": [
-              {
-                "properties": {
-                  "reproduction_sql_or_py": {
-                    "properties": {
-                      "language": {
-                        "enum": [
-                          "sql",
-                          "python"
-                        ]
-                      }
-                    }
-                  }
-                }
-              },
-              {
-                "properties": {
-                  "z": {
-                    "maximum": -1.645
-                  }
-                }
-              }
-            ]
-          },
-          "then": {
-            "properties": {
-              "passed": {
-                "const": true
-              }
-            }
-          }
-        }
-      ]
-    },
-    "QueuePositionCheck": {
-      "additionalProperties": false,
-      "properties": {
-        "q_assumed": {
-          "maximum": 100000,
-          "minimum": 0,
-          "title": "Q Assumed",
-          "type": "integer"
-        },
-        "q0_verified": {
-          "title": "Q0 Verified",
-          "type": "boolean"
-        },
-        "q0_verification": {
-          "anyOf": [
-            {
-              "maxLength": 2000,
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "title": "Q0 Verification"
-        },
-        "reproduction_sql_or_py": {
-          "$ref": "#/$defs/Reproduction"
-        },
-        "passed": {
-          "title": "Passed",
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "q_assumed",
-        "q0_verified",
-        "q0_verification",
-        "reproduction_sql_or_py",
-        "passed"
-      ],
-      "title": "QueuePositionCheck",
-      "type": "object",
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "q0_verified": {
-                "const": true
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "q0_verification": {
-                "type": "string",
-                "pattern": "\\S"
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "passed": {
-                "const": true
-              }
-            }
-          },
-          "then": {
-            "allOf": [
-              {
-                "properties": {
-                  "reproduction_sql_or_py": {
-                    "properties": {
-                      "language": {
-                        "enum": [
-                          "sql",
-                          "python"
-                        ]
-                      }
-                    }
-                  }
-                }
-              },
-              {
-                "anyOf": [
-                  {
-                    "properties": {
-                      "q_assumed": {
-                        "const": 10
-                      }
-                    }
-                  },
-                  {
-                    "properties": {
-                      "q_assumed": {
-                        "const": 0
-                      },
-                      "q0_verified": {
-                        "const": true
-                      },
-                      "q0_verification": {
-                        "type": "string",
-                        "pattern": "\\S"
-                      }
-                    }
-                  }
-                ]
-              }
-            ]
-          }
-        },
-        {
-          "if": {
-            "allOf": [
-              {
-                "properties": {
-                  "reproduction_sql_or_py": {
-                    "properties": {
-                      "language": {
-                        "enum": [
-                          "sql",
-                          "python"
-                        ]
-                      }
-                    }
-                  }
-                }
-              },
-              {
-                "anyOf": [
-                  {
-                    "properties": {
-                      "q_assumed": {
-                        "const": 10
-                      }
-                    }
-                  },
-                  {
-                    "properties": {
-                      "q_assumed": {
-                        "const": 0
-                      },
-                      "q0_verified": {
-                        "const": true
-                      },
-                      "q0_verification": {
-                        "type": "string",
-                        "pattern": "\\S"
-                      }
-                    }
-                  }
-                ]
-              }
-            ]
-          },
-          "then": {
-            "properties": {
-              "passed": {
-                "const": true
-              }
-            }
-          }
-        }
-      ]
-    },
-    "RedFlag": {
-      "additionalProperties": false,
-      "properties": {
-        "rubric_item": {
-          "enum": [
-            "INV-1",
-            "INV-2",
-            "INV-3",
-            "INV-4",
-            "INV-5",
-            "QUE-1",
-            "QUE-2",
-            "QUE-3",
-            "QUE-4",
-            "QUE-5",
-            "OVF-1",
-            "OVF-2",
-            "OVF-3",
-            "OVF-4",
-            "OVF-5",
-            "PMK-1",
-            "PMK-2",
-            "PMK-3",
-            "PMK-4",
-            "PMK-5",
-            "PMK-6",
-            "CLU-1",
-            "CLU-2",
-            "CLU-3",
-            "CLU-4",
-            "CLU-5",
-            "CLU-6"
-          ],
-          "title": "Rubric Item",
-          "type": "string"
-        },
-        "severity": {
-          "enum": [
-            "BLOCKER",
-            "MAJOR",
-            "MINOR"
-          ],
-          "title": "Severity",
-          "type": "string"
-        },
-        "citation_key": {
-          "enum": [
-            "avellaneda_stoikov_2008",
-            "bailey_borwein_lopezdeprado_zhu_2014",
-            "bailey_borwein_lopezdeprado_zhu_2017_pbo",
-            "bailey_lopezdeprado_2012_psr",
-            "bailey_lopezdeprado_2014_dsr",
-            "berg_forsythe_nelson_rietz_2008",
-            "burgi_deng_whelan_2025",
-            "cameron_gelbach_miller_2008",
-            "cameron_gelbach_miller_2011",
-            "cameron_miller_2015",
-            "cont_de_larrard_2013",
-            "cont_kukanov_stoikov_2014",
-            "cont_stoikov_talreja_2010",
-            "davezies_dhaultfoeuille_guyonvarch_2021",
-            "easley_kiefer_ohara_paperman_1996",
-            "easley_lopezdeprado_ohara_2012",
-            "efron_1979",
-            "glosten_milgrom_1985",
-            "gueant_lehalle_fernandez_tapia_2013",
-            "hansen_2005",
-            "hanson_2003",
-            "harvey_2017",
-            "harvey_liu_2015",
-            "harvey_liu_zhu_2016",
-            "hasbrouck_1991",
-            "ho_stoll_1981",
-            "huang_lehalle_rosenbaum_2015",
-            "huang_stoll_1996",
-            "kunsch_1989",
-            "kyle_1985",
-            "lo_mackinlay_zhang_2002",
-            "mackinnon_nielsen_webb_2021",
-            "mackinnon_nielsen_webb_2023",
-            "manski_2006",
-            "menzel_2021",
-            "moallemi_yuan_2016",
-            "nosek_et_al_2018",
-            "owen_2007",
-            "page_clemen_2013",
-            "parlour_1998",
-            "petersen_2009",
-            "politis_romano_1994",
-            "romano_wolf_2005",
-            "rothschild_sethi_2016",
-            "snowberg_wolfers_2010",
-            "thaler_ziemba_1988",
-            "thompson_2011",
-            "white_2000",
-            "wolfers_zitzewitz_2004",
-            "wolfers_zitzewitz_2006"
-          ],
-          "title": "Citation Key",
-          "type": "string"
-        },
-        "description": {
-          "maxLength": 1500,
-          "minLength": 10,
-          "title": "Description",
-          "type": "string"
-        }
-      },
-      "required": [
-        "rubric_item",
-        "severity",
-        "citation_key",
-        "description"
-      ],
-      "title": "RedFlag",
-      "type": "object"
-    },
-    "Reproduction": {
-      "additionalProperties": false,
-      "description": "Executable evidence for a claim or gate, re-run in the read-only DuckDB sandbox.",
-      "properties": {
-        "language": {
-          "enum": [
-            "sql",
-            "python",
-            "none"
-          ],
-          "title": "Language",
-          "type": "string"
-        },
-        "code": {
-          "maxLength": 20000,
-          "title": "Code",
-          "type": "string"
-        },
-        "expected": {
-          "anyOf": [
-            {
-              "type": "number"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "title": "Expected"
-        },
-        "tolerance": {
-          "anyOf": [
-            {
-              "minimum": 0,
-              "type": "number"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "title": "Tolerance"
-        }
-      },
-      "required": [
-        "language",
-        "code",
-        "expected",
-        "tolerance"
-      ],
-      "title": "Reproduction",
-      "type": "object",
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "language": {
-                "const": "none"
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "code": {
-                "const": ""
-              },
-              "expected": {
-                "type": "null"
-              }
-            }
-          },
-          "else": {
-            "properties": {
-              "code": {
-                "pattern": "\\S"
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "expected": {
-                "type": "null"
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "tolerance": {
-                "type": "null"
-              }
-            }
-          },
-          "else": {
-            "properties": {
-              "tolerance": {
-                "type": "number"
-              }
-            }
-          }
-        }
-      ]
-    },
-    "SettleCwCheck": {
-      "additionalProperties": false,
-      "properties": {
-        "pnl_metric": {
-          "const": "settle_cw",
-          "title": "Pnl Metric",
-          "type": "string"
-        },
-        "settlement_marked": {
-          "title": "Settlement Marked",
-          "type": "boolean"
-        },
-        "value": {
-          "title": "Value",
-          "type": "number"
-        },
-        "reproduction_sql_or_py": {
-          "$ref": "#/$defs/Reproduction"
-        },
-        "passed": {
-          "title": "Passed",
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "pnl_metric",
-        "settlement_marked",
-        "value",
-        "reproduction_sql_or_py",
-        "passed"
-      ],
-      "title": "SettleCwCheck",
-      "type": "object",
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "passed": {
-                "const": true
-              }
-            }
-          },
-          "then": {
-            "allOf": [
-              {
-                "properties": {
-                  "reproduction_sql_or_py": {
-                    "properties": {
-                      "language": {
-                        "enum": [
-                          "sql",
-                          "python"
-                        ]
-                      }
-                    }
-                  }
-                }
-              },
-              {
-                "properties": {
-                  "settlement_marked": {
-                    "const": true
-                  },
-                  "value": {
-                    "exclusiveMinimum": 0
-                  }
-                }
-              }
-            ]
-          }
-        },
-        {
-          "if": {
-            "allOf": [
-              {
-                "properties": {
-                  "reproduction_sql_or_py": {
-                    "properties": {
-                      "language": {
-                        "enum": [
-                          "sql",
-                          "python"
-                        ]
-                      }
-                    }
-                  }
-                }
-              },
-              {
-                "properties": {
-                  "settlement_marked": {
-                    "const": true
-                  },
-                  "value": {
-                    "exclusiveMinimum": 0
-                  }
-                }
-              }
-            ]
-          },
-          "then": {
-            "properties": {
-              "passed": {
-                "const": true
-              }
-            }
-          }
-        }
-      ]
-    }
-  },
-  "additionalProperties": false,
+  "type": "object",
+  "description": "pm-maker council review (Reviewer_Alpha / Reviewer_Beta).",
   "properties": {
-    "schema_version": {
-      "const": "pm-maker-council/1.0",
-      "title": "Schema Version",
-      "type": "string"
-    },
-    "reviewer_id": {
-      "enum": [
-        "Reviewer_Alpha",
-        "Reviewer_Beta",
-        "Reviewer_Gamma"
-      ],
-      "title": "Reviewer Id",
-      "type": "string"
-    },
-    "gate": {
-      "enum": [
-        "routine",
-        "prestate-freeze",
-        "live-deploy"
-      ],
-      "title": "Gate",
-      "type": "string"
-    },
-    "bundle_sha256": {
-      "pattern": "^[0-9a-f]{64}$",
-      "title": "Bundle Sha256",
-      "type": "string"
-    },
     "verdict": {
+      "type": "string",
+      "description": "PASS only if every independent_metrics_check is true and no claim is flagged FAIL or NEEDS_ESCALATION.",
       "enum": [
         "PASS",
         "FAIL",
-        "INCONCLUSIVE"
-      ],
-      "title": "Verdict",
-      "type": "string"
+        "NEEDS_ESCALATION"
+      ]
     },
-    "verdict_rationale": {
-      "maxLength": 4000,
-      "minLength": 40,
-      "title": "Verdict Rationale",
-      "type": "string"
-    },
-    "epistemic_claims": {
-      "items": {
-        "$ref": "#/$defs/EpistemicClaim"
-      },
-      "maxItems": 40,
-      "minItems": 1,
-      "title": "Epistemic Claims",
-      "type": "array",
-      "description": "claim_id values must be unique (checked by schemas.py)"
+    "summary": {
+      "type": "string",
+      "description": "Two to five sentences: what was checked and why the verdict follows."
     },
     "independent_metrics_check": {
-      "$ref": "#/$defs/IndependentMetricsCheck"
-    },
-    "red_flags": {
-      "items": {
-        "$ref": "#/$defs/RedFlag"
+      "type": "object",
+      "description": "Six required checks. true = independently confirmed in the supplied artifacts; false = violated OR not confirmable from the supplied artifacts (fail closed).",
+      "properties": {
+        "uses_settle_cw": {
+          "type": "boolean",
+          "description": "true only if you confirmed: Edge and every gate statistic are computed on settle_cw, the settlement-marked weighted PnL defined in the PRESTATED spec; nowhere is an unweighted mean over individual fills used as the edge."
+        },
+        "enforces_q10_or_verified_q0": {
+          "type": "boolean",
+          "description": "true only if you confirmed: The passive-fill simulator assumes queue position Q=10 as defined in the PRESTATED spec, or Q=0 only where queue position is verified by recorded queue-position telemetry; there is no fill-on-touch assumption and fills are conditioned on the trade-through that would have reached the order."
+        },
+        "clustered_bootstrap_20k_ci_low_gt_0": {
+          "type": "boolean",
+          "description": "true only if you confirmed: The gate's inference uses at least 20,000 clustered bootstrap resamples that respect the dependence structure (clusters over correlated events/contracts/dates, or stationary blocks over time), and it passes only if the lower confidence bound of settle_cw edge is strictly greater than 0. I.i.d. resampling across correlated multi-bracket events is an automatic FAIL. Outcome check: before live-deploy, true means the spec and scorer implement and enforce this bar; at live-deploy, the staged scored result of the sealed window must also meet it."
+        },
+        "both_15d_halves_positive": {
+          "type": "boolean",
+          "description": "true only if you confirmed: The gate splits the 30-day evaluation window into its two 15-day halves and passes only if settle_cw edge is strictly greater than 0 in each half. Outcome check: before live-deploy, true means the spec and scorer implement and enforce this bar; at live-deploy, the staged scored result of the sealed window must also meet it."
+        },
+        "move_g_z_lte_neg_1_645": {
+          "type": "boolean",
+          "description": "true only if you confirmed: The Move G statistic is computed as the PRESTATED spec defines it, and the gate passes only if z <= -1.645 (one-sided 5% level). Outcome check: before live-deploy, true means the spec and scorer implement and enforce this bar; at live-deploy, the staged scored result of the sealed window must also meet it."
+        },
+        "fail_closed_guards_intact": {
+          "type": "boolean",
+          "description": "true only if you confirmed: Execution keeps every fail-closed guard: quoting stays blocked while startup_unreconciled holds, quotes are cancelled on a one-sided or stale feed, exchange API access is flock-serialized against 429 rate limits, and no guard is bypassed, weakened or defaulted open."
+        }
       },
-      "maxItems": 40,
-      "title": "Red Flags",
-      "type": "array"
+      "required": [
+        "uses_settle_cw",
+        "enforces_q10_or_verified_q0",
+        "clustered_bootstrap_20k_ci_low_gt_0",
+        "both_15d_halves_positive",
+        "move_g_z_lte_neg_1_645",
+        "fail_closed_guards_intact"
+      ],
+      "additionalProperties": false
     },
-    "required_actions": {
+    "epistemic_claims": {
+      "type": "array",
+      "description": "One to 50 claims; every flagged defect must appear here.",
       "items": {
-        "maxLength": 500,
-        "minLength": 5,
-        "type": "string"
-      },
-      "maxItems": 20,
-      "title": "Required Actions",
-      "type": "array"
+        "type": "object",
+        "properties": {
+          "level": {
+            "type": "string",
+            "description": "VERIFIED = reproduced by the attached snippet; SUPPORTED = direct evidence in the artifacts; HYPOTHESIS = plausible but unconfirmed; UNKNOWN = cannot be determined.",
+            "enum": [
+              "VERIFIED",
+              "SUPPORTED",
+              "HYPOTHESIS",
+              "UNKNOWN"
+            ]
+          },
+          "domain": {
+            "type": "string",
+            "description": "The audit domain this claim belongs to.",
+            "enum": [
+              "adverse_selection_inventory",
+              "queue_priority_fill_realism",
+              "multiple_testing_selection_bias",
+              "prediction_market_microstructure",
+              "clustered_dependent_inference",
+              "holdout_leakage",
+              "state_graveyard_lineage",
+              "fail_closed_execution",
+              "fee_rounding",
+              "state_machine",
+              "metrics_definition",
+              "other"
+            ]
+          },
+          "file_line": {
+            "type": "string",
+            "description": "Where the evidence is, as path:line or path:start-end relative to the bundle (empty string if not tied to a file)."
+          },
+          "finding": {
+            "type": "string",
+            "description": "The claim itself, specific and falsifiable."
+          },
+          "reproduction_sql_or_py": {
+            "type": "string",
+            "description": "Empty string, or ONE DuckDB SQL SELECT whose first column of the first row is a BOOLEAN that is TRUE when the claim holds, or Python that sets `result` to a bool (or asserts) when it holds. Runs read-only against the <=100-row samples with a 15-second timeout."
+          },
+          "flag": {
+            "type": "string",
+            "description": "NONE = no defect; FAIL = a defect that blocks this gate; NEEDS_ESCALATION = a possible defect that needs adjudication.",
+            "enum": [
+              "NONE",
+              "FAIL",
+              "NEEDS_ESCALATION"
+            ]
+          },
+          "academic_basis": {
+            "type": "array",
+            "description": "At least one entry. Cite only registry keys; UNKNOWN must then be the only entry.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "citation": {
+                  "type": "string",
+                  "description": "A key from the council citation registry, or UNKNOWN when no formal theoretical bound or literature result applies (never invent a source).",
+                  "enum": [
+                    "avellaneda_stoikov_2008",
+                    "bailey_borwein_lopezdeprado_zhu_2014",
+                    "bailey_borwein_lopezdeprado_zhu_2017_pbo",
+                    "bailey_lopezdeprado_2012_psr",
+                    "bailey_lopezdeprado_2014_dsr",
+                    "berg_forsythe_nelson_rietz_2008",
+                    "berg_rietz_2018",
+                    "burgi_deng_whelan_2025",
+                    "cameron_gelbach_miller_2008",
+                    "cameron_gelbach_miller_2011",
+                    "cameron_miller_2015",
+                    "cont_de_larrard_2013",
+                    "cont_kukanov_stoikov_2014",
+                    "cont_stoikov_talreja_2010",
+                    "davezies_dhaultfoeuille_guyonvarch_2021",
+                    "easley_kiefer_ohara_paperman_1996",
+                    "easley_lopezdeprado_ohara_2012",
+                    "efron_1979",
+                    "glosten_milgrom_1985",
+                    "gueant_lehalle_fernandez_tapia_2013",
+                    "hansen_2005",
+                    "hanson_2003",
+                    "harvey_2017",
+                    "harvey_liu_2015",
+                    "harvey_liu_zhu_2016",
+                    "hasbrouck_1991",
+                    "ho_stoll_1981",
+                    "huang_lehalle_rosenbaum_2015",
+                    "huang_stoll_1996",
+                    "kunsch_1989",
+                    "kyle_1985",
+                    "lo_mackinlay_zhang_2002",
+                    "mackinnon_nielsen_webb_2021",
+                    "mackinnon_nielsen_webb_2023",
+                    "manski_2006",
+                    "menzel_2021",
+                    "moallemi_yuan_2016",
+                    "nosek_et_al_2018",
+                    "owen_2007",
+                    "page_clemen_2013",
+                    "parlour_1998",
+                    "petersen_2009",
+                    "politis_romano_1994",
+                    "romano_wolf_2005",
+                    "rothschild_sethi_2016",
+                    "snowberg_wolfers_2010",
+                    "thaler_ziemba_1988",
+                    "thompson_2011",
+                    "white_2000",
+                    "wolfers_zitzewitz_2004",
+                    "wolfers_zitzewitz_2006",
+                    "UNKNOWN"
+                  ]
+                },
+                "application": {
+                  "type": "string",
+                  "description": "How this source bears on the finding (or, for UNKNOWN, why no formal bound exists)."
+                }
+              },
+              "required": [
+                "citation",
+                "application"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "level",
+          "domain",
+          "file_line",
+          "finding",
+          "reproduction_sql_or_py",
+          "flag",
+          "academic_basis"
+        ],
+        "additionalProperties": false
+      }
     }
   },
   "required": [
-    "schema_version",
-    "reviewer_id",
-    "gate",
-    "bundle_sha256",
     "verdict",
-    "verdict_rationale",
-    "epistemic_claims",
+    "summary",
     "independent_metrics_check",
-    "red_flags",
-    "required_actions"
+    "epistemic_claims"
   ],
-  "type": "object",
-  "allOf": [
-    {
-      "if": {
-        "properties": {
-          "verdict": {
-            "const": "PASS"
-          }
-        }
-      },
-      "then": {
-        "properties": {
-          "independent_metrics_check": {
-            "properties": {
-              "all_gates_pass": {
-                "const": true
-              }
-            }
-          },
-          "red_flags": {
-            "not": {
-              "contains": {
-                "properties": {
-                  "severity": {
-                    "const": "BLOCKER"
-                  }
-                }
-              }
-            }
-          },
-          "epistemic_claims": {
-            "contains": {
-              "properties": {
-                "status": {
-                  "const": "VERIFIED"
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-  ]
+  "additionalProperties": false
 }
