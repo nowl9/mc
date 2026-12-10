@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pm-maker-council"
+version = "1.0.0"
+description = "Adversarial model council for pm-maker research bundles: zero-token pre-flight, deterministic referee, blind dual review, conditional escalation."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  "duckdb>=2.0",
+  "numpy>=1.26",
+  "pydantic>=2.7",
+  "jsonschema>=4.21",
+]
+
+[project.optional-dependencies]
+anthropic = ["anthropic>=2.19"]
+dev = ["pytest>=8.0", "nbformat>=5.9", "anthropic>=2.19"]
+
+[project.scripts]
+pm-council = "council.runner:main"
+
+[tool.setuptools]
+packages = ["council"]
+
+[tool.setuptools.package-data]
+council = ["schema.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
