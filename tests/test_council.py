@@ -779,7 +779,11 @@ prompt = sys.stdin.read()
 out = args[args.index("-o") + 1]
 schema = json.load(open(args[args.index("--output-schema") + 1]))
 open(os.environ["FAKE_LOG"], "w").write(json.dumps({"argv": args, "prompt_len": len(prompt), "cwd_files": os.listdir("."),
-                                                     "schema_keys": sorted(schema)}))
+                                                     "schema_keys": sorted(schema),
+                                                     "codex_key": os.environ.get("CODEX_API_KEY")}))
+if not os.environ.get("CODEX_API_KEY"):  # what codex-cli 0.175.0 prints when no key is sent
+    sys.stderr.write("ERROR: unexpected status 401 Unauthorized: Missing bearer or basic authentication in header\n")
+    sys.exit(1)
 open(out, "w").write(open(os.environ["FAKE_REPLY"]).read())
 print("codex: session finished")
 '''
@@ -804,6 +808,8 @@ def test_codex_backend_with_fake_cli(tmp_path, monkeypatch, review):
     (tmp_path / "reply.json").write_text(json.dumps(review))
     monkeypatch.setenv("FAKE_REPLY", str(tmp_path / "reply.json"))
     monkeypatch.setenv("FAKE_LOG", str(tmp_path / "log.json"))
+    monkeypatch.delenv("CODEX_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-placeholder")
     be = CodexBackend(model="gpt-test", reasoning_effort="high")
     cmd = be.command(Path("/s.json"), Path("/o.json"))
     assert cmd[1:6] == ["exec", "--ephemeral", "--sandbox", "read-only", "--skip-git-repo-check"]
@@ -814,6 +820,27 @@ def test_codex_backend_with_fake_cli(tmp_path, monkeypatch, review):
     log = json.loads((tmp_path / "log.json").read_text())
     assert log["prompt_len"] == len("sys\n\nuser prompt") and log["cwd_files"] == []
     assert "$defs" in log["schema_keys"]
+    # codex exec reads only CODEX_API_KEY: the OpenAI key is handed over in the child, os.environ is untouched
+    assert log["codex_key"] == "openai-placeholder" and "CODEX_API_KEY" not in os.environ
+
+
+def test_codex_backend_key_precedence_and_auth_hint(tmp_path, monkeypatch, review):
+    _fake_exe(tmp_path / "bin", "codex", FAKE_CODEX)
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    (tmp_path / "reply.json").write_text(json.dumps(review))
+    monkeypatch.setenv("FAKE_REPLY", str(tmp_path / "reply.json"))
+    monkeypatch.setenv("FAKE_LOG", str(tmp_path / "log.json"))
+    assert CodexBackend.env({"OPENAI_API_KEY": "a", "CODEX_API_KEY": "b"})["CODEX_API_KEY"] == "b"
+    assert CodexBackend.env({"OPENAI_API_KEY": "a", "CODEX_API_KEY": ""})["CODEX_API_KEY"] == "a"
+    assert "CODEX_API_KEY" not in CodexBackend.env({"PATH": "/bin"})
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-placeholder")
+    monkeypatch.setenv("CODEX_API_KEY", "codex-placeholder")
+    CodexBackend().complete(ReviewPrompt("sys", "p"), schema=schemas.provider_schema(), timeout_s=30)
+    assert json.loads((tmp_path / "log.json").read_text())["codex_key"] == "codex-placeholder"
+    monkeypatch.delenv("OPENAI_API_KEY")
+    monkeypatch.delenv("CODEX_API_KEY")
+    with pytest.raises(ProviderError, match=r"Missing bearer.*set CODEX_API_KEY or OPENAI_API_KEY, or run `codex login`"):
+        CodexBackend().complete(ReviewPrompt("sys", "p"), schema=schemas.provider_schema(), timeout_s=30)
 
 
 def test_real_codex_cli_accepts_the_council_command_line(tmp_path):

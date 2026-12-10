@@ -113,7 +113,8 @@ def tool_status() -> dict[str, Any]:
 
 
 def install_codex_cli() -> str:
-    """``npm install -g @openai/codex``. Needs Node.js; codex then needs OPENAI_API_KEY or `codex login`."""
+    """``npm install -g @openai/codex``. Needs Node.js; `codex exec` then needs CODEX_API_KEY or OPENAI_API_KEY
+    (the backend copies the latter into the former) or a `codex login`."""
     npm = shutil.which("npm")
     if not npm:
         return "npm not found: install Node.js first"

@@ -344,6 +344,15 @@ class CodexBackend(Backend):
             cmd += ["-c", f'model_reasoning_effort="{self.reasoning_effort}"']
         return cmd + list(self.extra_args) + ["-"]  # "-": read the prompt from stdin
 
+    @staticmethod
+    def env(base: dict[str, str] | None = None) -> dict[str, str]:
+        """Child environment. `codex exec` sends CODEX_API_KEY and ignores OPENAI_API_KEY (checked with
+        codex-cli 0.175.0), so an OPENAI_API_KEY is copied into CODEX_API_KEY when that is unset."""
+        env = dict(os.environ if base is None else base, NO_COLOR="1")
+        if not env.get("CODEX_API_KEY") and env.get("OPENAI_API_KEY"):
+            env["CODEX_API_KEY"] = env["OPENAI_API_KEY"]
+        return env
+
     def complete(self, prompt: ReviewPrompt, *, schema: dict, timeout_s: float) -> Reply:
         import json
 
@@ -359,11 +368,14 @@ class CodexBackend(Backend):
             cmd = self.command(schema_path, last)
             try:
                 proc = subprocess.run(cmd, input=prompt.combined(), capture_output=True, text=True, cwd=work,
-                                      timeout=timeout_s, env=dict(os.environ, NO_COLOR="1"))
+                                      timeout=timeout_s, env=self.env())
             except subprocess.TimeoutExpired as exc:
                 raise ProviderError(f"codex exec timed out after {timeout_s:.0f}s") from exc
             if proc.returncode != 0:
-                raise ProviderError(f"codex exec exited with status {proc.returncode}: {_tail(proc.stderr or proc.stdout)}")
+                output = proc.stderr or proc.stdout
+                hint = (" (no credentials reached the API: set CODEX_API_KEY or OPENAI_API_KEY, or run `codex login`)"
+                        if "Missing bearer or basic authentication" in output else "")
+                raise ProviderError(f"codex exec exited with status {proc.returncode}: {_tail(output)}{hint}")
             text = last.read_text(encoding="utf-8") if last.exists() else ""
             source = "output-last-message"
             if not text.strip():

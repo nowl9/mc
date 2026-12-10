@@ -165,7 +165,7 @@ touched it during the run, the decision is BLOCKED.
 | reviewer | transport | notes |
 |---|---|---|
 | Reviewer_Alpha | `google.colab.ai.generate_text` inside Colab, else `agy -p` | `agy` runs under a pseudo-terminal (it prints nothing without a TTY); prompts over ~100 KB go through a file |
-| Reviewer_Beta | `codex exec --ephemeral --sandbox read-only --skip-git-repo-check --output-schema S -o OUT -` | prompt on stdin, empty working directory, optional `-m` and `model_reasoning_effort` |
+| Reviewer_Beta | `codex exec --ephemeral --sandbox read-only --skip-git-repo-check --output-schema S -o OUT -` | prompt on stdin, empty working directory, optional `-m` and `model_reasoning_effort`; `codex exec` sends only `CODEX_API_KEY` (it ignores `OPENAI_API_KEY`), so the council copies `OPENAI_API_KEY` into `CODEX_API_KEY` for the child process when that is unset |
 | Reviewer_Gamma | Anthropic Python SDK, streaming | structured output (`output_config.format` json_schema), `effort` set explicitly, typed error handling, `refusal`/`max_tokens` stop reasons checked; server-side fallbacks enabled (`fallbacks="default"`, beta `server-side-fallback-2026-07-01`): if the requested model declines for policy reasons, the API retries on that model's default substitute; the council keeps only the serving model's text and records which model served |
 
 How each path is tested:
@@ -175,7 +175,9 @@ How each path is tested:
   errors, plus a full escalation run.
 - **Beta:** a fake `codex` executable, plus `test_real_codex_cli_accepts_the_council_command_line`.
   That test checks every flag against the installed CLI's `codex exec --help` (it runs when `codex`
-  is on PATH or `COUNCIL_REAL_CODEX` points at it).
+  is on PATH or `COUNCIL_REAL_CODEX` points at it). Run by hand outside the suite: with a dummy
+  key in `OPENAI_API_KEY` only, codex-cli 0.175.0 sends it and OpenAI rejects it as incorrect.
+  Without the copy into `CODEX_API_KEY`, no key is sent.
 - **Alpha:** a fake `google.colab.ai` module and a fake `agy` that prints only under a TTY.
 
 A live run needs the provider credentials, and these paths have not been run against the live
