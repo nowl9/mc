@@ -656,6 +656,9 @@ def _print_referee(say: Console, ref: RefereeReport) -> None:
 def _print_assessment(say: Console, a: Assessment, call: CallResult) -> None:
     say(f"  {a.reviewer_id} [{call.backend}] {call.elapsed_s:.2f}s"
         + (f" (waited {call.lock_wait_s:.2f}s for provider lock)" if call.lock_wait_s > 0.05 else ""))
+    if call.meta.get("fallback_used"):
+        say(f"    served by {call.meta.get('served_model')} via server-side fallback "
+            f"(requested {call.meta.get('requested_model')})")
     if not a.valid:
         say(f"    INVALID review ({len(a.errors)} problem(s)):")
         for e in a.errors[:6]:
@@ -821,7 +824,13 @@ def render_read_md(rec: dict) -> str:
         L.append("")
     L += ["## Provenance", "", "| reviewer | backend | model | ok | elapsed s | prompt sha256 |", "|---|---|---|---|---|---|"]
     for rid, p in rec.get("providers", {}).items():
-        L.append(f"| {rid} | {p['backend']} | {p['model'] or ''} | {p['ok']} | {p['elapsed_s']:.2f} | "
+        meta = p.get("meta") or {}
+        model = p["model"] or ""
+        if meta.get("fallback_used"):
+            model = f"{model} -> served by {meta.get('served_model')} (server-side fallback)"
+        elif meta.get("served_model") and meta["served_model"] != model:
+            model = f"{model} (served: {meta['served_model']})"
+        L.append(f"| {rid} | {p['backend']} | {model} | {p['ok']} | {p['elapsed_s']:.2f} | "
                  f"`{(p['prompt_sha256'] or '')[:16]}...` |")
     L += ["", f"Tokens: Stage 0 = 0, referee = 0, provider calls = {rec['tokens']['providers_called']}"
           f"{' (stub providers)' if rec['dry_run'] else ''}. Elapsed {rec.get('elapsed_s', 0):.2f}s.", ""]
@@ -898,6 +907,7 @@ def build_parser() -> argparse.ArgumentParser:
     se.add_argument("--path", action="append", required=True, help="relative path to seal (repeatable)")
     se.add_argument("--seal-file", type=Path, default=None)
     se.add_argument("--no-lock", action="store_true", help="record metadata without chmod")
+    se.add_argument("--force", action="store_true", help="overwrite an existing seal record (re-baselines the guard)")
 
     mf = sub.add_parser("manifest", help="write a sha256sum-compatible MANIFEST.sha256")
     mf.add_argument("--root", type=Path, required=True)
@@ -954,6 +964,11 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.cmd == "seal":
         root = args.root.resolve()
         seal_file = args.seal_file or root / "holdout.seal.json"
+        if seal_file.exists() and not args.force:
+            print(f"error: {seal_file} already exists: the oven is closed. Re-sealing re-baselines the guard and "
+                  "would hide any change since the original seal; pass --force only if that is intended.",
+                  file=sys.stderr)
+            return 64
         rec = s0.create_seal(root, args.path, seal_file, lock=not args.no_lock)
         print(f"sealed {len(rec['entries'])} entries under {', '.join(rec['roots'])} -> {seal_file}")
         return 0

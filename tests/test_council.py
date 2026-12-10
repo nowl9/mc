@@ -816,6 +816,27 @@ def test_codex_backend_with_fake_cli(tmp_path, monkeypatch, review):
     assert "$defs" in log["schema_keys"]
 
 
+def test_real_codex_cli_accepts_the_council_command_line(tmp_path):
+    """Checks every flag CodexBackend passes against the installed Codex CLI's own `codex exec --help`.
+
+    Runs where the real CLI exists (Colab after `bootstrap(install_codex=True)`, or COUNCIL_REAL_CODEX=<path>);
+    `--help` only, so no credentials and no tokens.
+    """
+    exe = os.environ.get("COUNCIL_REAL_CODEX") or shutil.which("codex")
+    if not exe:
+        pytest.skip("the real Codex CLI is not installed (put codex on PATH or set COUNCIL_REAL_CODEX)")
+    proc = subprocess.run([exe, "exec", "--help"], capture_output=True, text=True, timeout=120)
+    help_text = proc.stdout + proc.stderr
+    if "Usage: codex exec" not in help_text:
+        pytest.skip(f"{exe} is not the OpenAI Codex CLI")
+    cmd = CodexBackend(executable=exe, model="any-model").command(tmp_path / "schema.json", tmp_path / "last.txt")
+    flags = [t for t in cmd[2:] if t.startswith("-") and t != "-"]
+    assert {"--ephemeral", "--sandbox", "--skip-git-repo-check", "--output-schema", "-o", "-m", "-c"} <= set(flags)
+    for flag in flags:
+        assert re.search(rf"(?:^|[\s,]){re.escape(flag)}(?:[\s,=<]|$)", help_text, re.M), f"codex exec lacks {flag}"
+    assert "read-only" in help_text and "stdin" in help_text  # sandbox mode value; `-` reads the prompt from stdin
+
+
 def test_agy_backend_needs_a_pty(tmp_path, monkeypatch, review):
     _fake_exe(tmp_path / "bin", "agy", FAKE_AGY)
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
@@ -955,6 +976,159 @@ def test_anthropic_backend_availability(monkeypatch):
     ok, why = AnthropicBackend().available()
     assert not ok and "ANTHROPIC_API_KEY" in why
     assert AnthropicBackend(client=object()).available() == (True, "")
+
+
+# ---------------------------------------------- Gamma through the real Anthropic SDK (only the HTTP layer is mocked)
+
+
+def _http():
+    try:  # the SDK's HTTP layer: httpx2 in current releases, httpx in older ones
+        import httpx2 as http
+    except ImportError:
+        import httpx as http
+    return http
+
+
+def _sse(blocks, *, model="claude-opus-5-5", stop="end_turn", iterations=None, stop_details=None) -> bytes:
+    """A Messages API event stream. ``blocks``: text strings, or dicts sent as other content blocks."""
+    ev = [("message_start", {"type": "message_start", "message": {
+        "id": "msg_test", "type": "message", "role": "assistant", "model": model, "content": [],
+        "stop_reason": None, "stop_sequence": None,
+        "usage": {"input_tokens": 1234, "output_tokens": 1, "cache_creation_input_tokens": 0,
+                  "cache_read_input_tokens": 0}}})]
+    for i, b in enumerate(blocks):
+        if isinstance(b, str):
+            ev.append(("content_block_start", {"type": "content_block_start", "index": i,
+                                               "content_block": {"type": "text", "text": ""}}))
+            ev += [("content_block_delta", {"type": "content_block_delta", "index": i,
+                                            "delta": {"type": "text_delta", "text": b[j:j + 3000]}})
+                   for j in range(0, len(b), 3000)]
+        else:
+            ev.append(("content_block_start", {"type": "content_block_start", "index": i, "content_block": b}))
+        ev.append(("content_block_stop", {"type": "content_block_stop", "index": i}))
+    usage = {"output_tokens": 987, **({"iterations": iterations} if iterations is not None else {})}
+    ev += [("message_delta", {"type": "message_delta", "usage": usage,
+                              "delta": {"stop_reason": stop, "stop_sequence": None, "stop_details": stop_details}}),
+           ("message_stop", {"type": "message_stop"})]
+    return "".join(f"event: {e}\ndata: {json.dumps(d)}\n\n" for e, d in ev).encode()
+
+
+def _sse_response(payload: bytes):
+    return _http().Response(200, headers={"content-type": "text/event-stream"}, content=payload)
+
+
+def _sdk_client(handler):
+    anthropic = pytest.importorskip("anthropic")
+    http = _http()
+    return anthropic.Anthropic(api_key="placeholder-not-a-key", base_url="https://api.anthropic.invalid",
+                               max_retries=0, http_client=http.Client(transport=http.MockTransport(handler)))
+
+
+def _fallback_payload(text: str, served: str = "fallback-model-under-test") -> bytes:
+    hop = {"type": "fallback", "from": {"model": "claude-opus-5-5"}, "to": {"model": served},
+           "trigger": {"category": None}}
+    zero = {"cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
+    iterations = [{"type": "message", "model": "claude-opus-5-5", "input_tokens": 1000, "output_tokens": 5, **zero},
+                  {"type": "fallback_message", "model": served, "input_tokens": 1234, "output_tokens": 980, **zero}]
+    return _sse(['{"declined": "partial out', hop, text], iterations=iterations)
+
+
+def test_anthropic_backend_real_sdk_request_and_stream(review):
+    seen = {}
+
+    def handler(request):
+        seen.update(url=str(request.url), headers=request.headers, body=json.loads(request.read()))
+        return _sse_response(_sse([json.dumps(review)]))
+
+    schema = schemas.provider_schema(GAMMA)
+    reply = AnthropicBackend(client=_sdk_client(handler)).complete(ReviewPrompt("sys", "usr"), schema=schema,
+                                                                   timeout_s=30)
+    assert json.loads(reply.text) == review
+    assert reply.meta["served_model"] == "claude-opus-5-5" and reply.meta["fallback_used"] is False
+    assert (reply.meta["input_tokens"], reply.meta["output_tokens"]) == (1234, 987)
+    body = seen["body"]
+    assert seen["url"].startswith("https://api.anthropic.invalid/v1/messages")
+    assert SERVER_FALLBACK_BETA in seen["headers"]["anthropic-beta"]
+    assert body["model"] == "claude-opus-5-5" and body["max_tokens"] == 32000 and body["stream"] is True
+    assert body["system"] == "sys" and body["messages"] == [{"role": "user", "content": "usr"}]
+    assert body["fallbacks"] == "default"
+    assert body["output_config"] == {"effort": "high", "format": {"type": "json_schema", "schema": schema}}
+    assert body["output_config"]["format"]["schema"]["properties"]["reviewer_id"]["enum"] == [GAMMA]
+    assert not {"thinking", "temperature", "top_p", "top_k"} & set(body)
+
+
+def test_anthropic_backend_real_sdk_keeps_only_the_serving_models_text(review):
+    payload = _fallback_payload(json.dumps(review))
+    reply = AnthropicBackend(client=_sdk_client(lambda r: _sse_response(payload))).complete(
+        ReviewPrompt("s", "u"), schema={}, timeout_s=30)
+    assert json.loads(reply.text) == review  # the declined model's partial output is not part of the review
+    assert reply.meta["fallback_used"] and reply.meta["served_model"] == "fallback-model-under-test"
+    assert reply.meta["requested_model"] == "claude-opus-5-5"
+    assert reply.meta["fallback_hops"] == [{"from": "claude-opus-5-5", "to": "fallback-model-under-test",
+                                            "category": None}]
+
+
+def test_anthropic_backend_real_sdk_refusal_and_http_errors():
+    http = _http()
+    refusal = _sse([], stop="refusal", stop_details={"type": "refusal", "category": "general_harms"})
+    with pytest.raises(ProviderError, match="declined.*category=general_harms.*after server-side fallbacks"):
+        AnthropicBackend(client=_sdk_client(lambda r: _sse_response(refusal))).complete(
+            ReviewPrompt("s", "u"), schema={}, timeout_s=30)
+    truncated = _sse(['{"verdict": "PA'], stop="max_tokens")
+    with pytest.raises(ProviderError, match="truncated"):
+        AnthropicBackend(client=_sdk_client(lambda r: _sse_response(truncated))).complete(
+            ReviewPrompt("s", "u"), schema={}, timeout_s=30)
+
+    def status(code, kind):
+        return lambda r: http.Response(code, json={"type": "error", "error": {"type": kind, "message": kind}})
+
+    for code, kind, match in [(400, "invalid_request_error", r"rejected the request \(400\)"),
+                              (401, "authentication_error", "authentication failed"),
+                              (404, "not_found_error", "not found"),
+                              (429, "rate_limit_error", "rate limit"),
+                              (529, "overloaded_error", "error 529")]:
+        with pytest.raises(ProviderError, match=match):
+            AnthropicBackend(client=_sdk_client(status(code, kind))).complete(ReviewPrompt("s", "u"), schema={},
+                                                                              timeout_s=30)
+
+    def down(request):
+        raise http.ConnectError("connection refused", request=request)
+
+    with pytest.raises(ProviderError, match="could not reach"):
+        AnthropicBackend(client=_sdk_client(down)).complete(ReviewPrompt("s", "u"), schema={}, timeout_s=30)
+
+
+@pytest.mark.parametrize("fallback", [False, True], ids=["served-as-requested", "served-by-fallback"])
+def test_e2e_escalation_through_real_anthropic_sdk(tmp_path, fallback):
+    d = build_demo(tmp_path / "disagreement", "disagreement")
+    sb = DuckDBSandbox(SandboxConfig(database=d.bundle / "data" / "research.duckdb", data_dirs=(d.bundle / "data",),
+                                     denied_paths=(d.bundle / "holdout",)))
+    stubs, reviewer, bodies = stub_backends(sb, scenario="disagreement"), StubReviewer(sb, "disagreement"), []
+
+    def handler(request):
+        body = json.loads(request.read())
+        bodies.append(body)
+        text = reviewer(ReviewPrompt(system=body["system"], user=body["messages"][0]["content"]))
+        return _sse_response(_fallback_payload(text) if fallback else _sse([text]))
+
+    backends = {ALPHA: stubs[ALPHA], BETA: stubs[BETA], GAMMA: AnthropicBackend(client=_sdk_client(handler))}
+    out = io.StringIO()
+    res = run_council(CouncilConfig(bundle_dir=d.bundle, gate="prestate-freeze", project_dir=d.project,
+                                    run_root=tmp_path / "runs", backends=backends, sandbox_timeout_s=60), out=out)
+    assert res.decision == "APPROVE" and res.exit_code == 0 and len(bodies) == 1
+    assert "ESCALATION" in bodies[0]["messages"][0]["content"] and bodies[0]["fallbacks"] == "default"
+    assert bodies[0]["output_config"]["format"]["schema"]["properties"]["reviewer_id"]["enum"] == [GAMMA]
+    rec = res.record
+    assert rec["reviews"][GAMMA]["effective"] == "PASS" and rec["escalation"]["performed"]
+    meta = rec["providers"][GAMMA]["meta"]
+    md = res.read_md.read_text()
+    if fallback:
+        assert meta["fallback_used"] and meta["served_model"] == "fallback-model-under-test"
+        assert "served by fallback-model-under-test via server-side fallback" in out.getvalue()
+        assert "| Reviewer_Gamma | anthropic | claude-opus-5-5 -> served by fallback-model-under-test" in md
+    else:
+        assert not meta["fallback_used"] and meta["served_model"] == "claude-opus-5-5"
+        assert "| Reviewer_Gamma | anthropic | claude-opus-5-5 | True |" in md
 
 
 # =========================================================================== runner: assessment and policy
@@ -1185,13 +1359,33 @@ def test_cli_commands(tmp_path, capsys):
     _mk_holdout(raw)
     (raw / "doc.md").write_text("hello\n")
     assert main(["seal", "--root", str(raw), "--path", "holdout"]) == 0
+    first = (raw / "holdout.seal.json").read_bytes()
+    assert main(["seal", "--root", str(raw), "--path", "holdout"]) == 64  # the oven stays closed
+    assert (raw / "holdout.seal.json").read_bytes() == first
+    early = capsys.readouterr()
+    assert "already exists" in early.err
+    assert main(["seal", "--root", str(raw), "--path", "holdout", "--force"]) == 0
     assert main(["manifest", "--root", str(raw)]) == 0
     assert "holdout/" not in (raw / "MANIFEST.sha256").read_text()
-    out = capsys.readouterr().out
+    out = early.out + capsys.readouterr().out
     assert "Stage 0 PASSED" in out and "ALL GATES PASS" in out
     assert main(["run", "--bundle", str(tmp_path / "missing")]) == 64
     v = subprocess.run([PY, "-m", "council", "--version"], cwd=REPO, capture_output=True, text=True)
     assert v.returncode == 0 and __version__ in v.stdout
+
+
+def test_fresh_bundle_flow_seal_manifest_stage0(tmp_path, capsys):
+    """The notebook's "your bundle" flow on an unsealed export: seal once, manifest, Stage 0."""
+    d = build_demo(tmp_path / "fresh", "consensus", seal=False)
+    assert not d.seal_file.exists() and not d.manifest.exists()
+    assert main(["seal", "--root", str(d.bundle), "--path", "holdout"]) == 0
+    assert stat.S_IMODE(os.lstat(d.bundle / "holdout" / "oos_pnl_2026-11.csv").st_mode) == 0o000
+    assert main(["manifest", "--root", str(d.bundle)]) == 0
+    assert "holdout/" not in d.manifest.read_text()
+    assert main(["stage0", "--bundle", str(d.bundle), "--project-dir", str(d.project)]) == 0
+    assert "Stage 0 PASSED" in capsys.readouterr().out
+    with pytest.raises(ValueError):
+        build_demo(tmp_path / "t", "tampered-holdout", seal=False)
 
 
 def test_demo_expectations_cover_every_gate():
@@ -1259,6 +1453,7 @@ def test_notebook_is_valid_and_code_compiles():
                 lines.append(line)
         compile("\n".join(lines), "<cell>", "exec")
     text = "\n".join(code)
-    for needle in ("colab_bootstrap", "python -m council demo", "--gate prestate-freeze", "python -m council seal",
-                   "python -m council run", "pytest -q tests/test_council.py"):
+    for needle in ("colab_bootstrap", "-m council demo", "--gate prestate-freeze", "-m council seal",
+                   "-m council manifest", "-m council stage0", "-m council run", "-m pytest -q tests/test_council.py",
+                   "IN_COLAB", "drive.mount"):
         assert needle in text, needle

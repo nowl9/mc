@@ -444,20 +444,44 @@ class AnthropicBackend(Backend):
         except anthropic.APIConnectionError as exc:
             raise ProviderError(f"could not reach the Anthropic API: {exc}") from exc
         if msg.stop_reason == "refusal":
-            raise ProviderError("the model declined to produce the review (stop_reason=refusal)")
+            category = getattr(getattr(msg, "stop_details", None), "category", None)
+            raise ProviderError("the model declined to produce the review (stop_reason=refusal"
+                                f"{', category=' + category if category else ''}"
+                                f"{', after server-side fallbacks' if self.fallbacks else ''})")
         if msg.stop_reason == "max_tokens":
             raise ProviderError(f"review truncated at max_tokens={self.max_tokens}")
-        text = "".join(getattr(b, "text", "") for b in msg.content if getattr(b, "type", None) == "text")
+        return Reply(*self._read_message(msg))
+
+    def _read_message(self, msg: Any) -> tuple[str, dict]:
+        """Text of the model that served the turn, plus provenance.
+
+        With server-side fallbacks, ``content`` can hold a declined model's partial output, then a
+        ``fallback`` block, then the substitute model's output: only text after the last ``fallback``
+        block is the review. A ``fallback_message`` entry in ``usage.iterations`` marks a turn that a
+        fallback model served (also when no preceding model ran, in which case there is no block).
+        """
+        blocks = list(getattr(msg, "content", None) or [])
+        cut = max((i for i, b in enumerate(blocks) if getattr(b, "type", None) == "fallback"), default=-1)
+        text = "".join(getattr(b, "text", "") for b in blocks[cut + 1:] if getattr(b, "type", None) == "text")
+        hops = [{"from": getattr(getattr(b, "from_", None), "model", None),
+                 "to": getattr(getattr(b, "to", None), "model", None),
+                 "category": getattr(getattr(b, "trigger", None), "category", None)}
+                for b in blocks if getattr(b, "type", None) == "fallback"]
         usage = getattr(msg, "usage", None)
+        served_by = next((getattr(it, "model", None) for it in (getattr(usage, "iterations", None) or [])
+                          if getattr(it, "type", None) == "fallback_message"), None)
         meta = {
             "transport": "sdk-stream",
-            "served_model": getattr(msg, "model", None),
+            "requested_model": self.model,
+            "served_model": served_by or getattr(msg, "model", None),
+            "fallback_used": bool(served_by or hops),
+            "fallback_hops": hops,
             "stop_reason": msg.stop_reason,
             "input_tokens": getattr(usage, "input_tokens", None),
             "output_tokens": getattr(usage, "output_tokens", None),
             "fallbacks": "default" if self.fallbacks else None,
         }
-        return Reply(text, meta)
+        return text, meta
 
 
 class StubBackend(Backend):

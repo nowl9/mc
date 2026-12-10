@@ -250,7 +250,10 @@ def _fake_secret(seed: int = 7) -> str:
             return value
 
 
-def build_demo(workdir: Path | str, scenario: str = "consensus", *, seed: int = DEMO_SEED) -> DemoBundle:
+def build_demo(workdir: Path | str, scenario: str = "consensus", *, seed: int = DEMO_SEED,
+               seal: bool = True) -> DemoBundle:
+    """Synthetic bundle + pm-maker project. ``seal=False`` leaves the hold-out unsealed and writes no
+    manifest, as a freshly exported bundle would be before ``council seal`` and ``council manifest``."""
     if scenario not in SCENARIOS:
         raise ValueError(f"unknown scenario {scenario!r}; choose from {', '.join(SCENARIOS)}")
     workdir = Path(workdir).resolve()
@@ -300,11 +303,15 @@ def build_demo(workdir: Path | str, scenario: str = "consensus", *, seed: int = 
     (bundle / "holdout" / "oos_pnl_2026-11.csv").write_text("\n".join(hold_lines) + "\n", encoding="utf-8")
     (bundle / "holdout" / "README.txt").write_text("Sealed out-of-sample month. Do not open before the prestate "
                                                     "freeze.\n", encoding="utf-8")
-    seal = bundle / "holdout.seal.json"
-    create_seal(bundle, ["holdout"], seal, lock=True, note="closed oven: November 2026 out-of-sample month")
     (project / "pm_maker" / "__init__.py").write_text(_PROJECT_INIT, encoding="utf-8")
     (project / "tests" / "test_pm_maker.py").write_text(_PROJECT_TESTS, encoding="utf-8")
     (project / "pytest.ini").write_text("[pytest]\ntestpaths = tests\n", encoding="utf-8")
+    seal_file, manifest = bundle / "holdout.seal.json", bundle / "MANIFEST.sha256"
+    if not seal:
+        if scenario in ("tampered-holdout", "leaked-secret"):
+            raise ValueError(f"scenario {scenario!r} needs a sealed bundle")
+        return DemoBundle(workdir, bundle, project, seal_file, manifest, scenario)
+    create_seal(bundle, ["holdout"], seal_file, lock=True, note="closed oven: November 2026 out-of-sample month")
     manifest = write_manifest(bundle, exclude=[bundle / "holdout"])
 
     if scenario == "tampered-holdout":  # someone peeked and "fixed" the out-of-sample file
@@ -317,7 +324,7 @@ def build_demo(workdir: Path | str, scenario: str = "consensus", *, seed: int = 
         (bundle / "code" / "deploy_notes.md").write_text(
             "# deploy notes\n\nexport ANTHROPIC_API_KEY=" + _fake_secret() + "\n", encoding="utf-8")
         manifest = write_manifest(bundle, exclude=[bundle / "holdout"])
-    return DemoBundle(workdir, bundle, project, seal, manifest, scenario)
+    return DemoBundle(workdir, bundle, project, seal_file, manifest, scenario)
 
 
 # =========================================================================== stub reviewers

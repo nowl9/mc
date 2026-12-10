@@ -53,10 +53,14 @@ Colab Secrets without printing them, reports which provider CLIs exist), runs th
 demo. Then it mounts Drive to seal, manifest and review a real bundle. Inside Colab,
 Reviewer_Alpha uses `google.colab.ai`; `install_codex_cli()` installs the Codex CLI with npm.
 
+The notebook also runs in plain Jupyter. Outside Colab it uses the local checkout and swaps the
+Drive bundle for a fresh synthetic one. With no providers configured, the live run then fails closed
+(INCONCLUSIVE, exit 3).
+
 ## Running on a real bundle
 
 ```bash
-python -m council seal     --root BUNDLE --path holdout          # close the oven (chmod 000/500 + metadata record)
+python -m council seal     --root BUNDLE --path holdout          # close the oven once (chmod 000/500 + metadata record)
 python -m council manifest --root BUNDLE                         # MANIFEST.sha256 (sealed paths left out)
 python -m council stage0   --bundle BUNDLE --project-dir PM_MAKER_CHECKOUT
 python -m council referee  --bundle BUNDLE
@@ -64,7 +68,8 @@ python -m council run      --bundle BUNDLE --project-dir PM_MAKER_CHECKOUT --gat
                            --expect-sha256 <digest printed by stage0>
 ```
 
-`run --dry-run` uses the stub reviewers. `--alpha colab|agy` forces Alpha's transport.
+`seal` refuses to overwrite an existing seal record: re-sealing would re-baseline the guard and hide
+any change made since the original seal (`--force` overrides). `run --dry-run` uses the stub reviewers. `--alpha colab|agy` forces Alpha's transport.
 `--beta-model`, `--gamma-model` (default `claude-opus-5-5`) and `--gamma-effort` (default `high`) pick
 models. `--seal-profile portable` ignores inode/ctime/owner after a metadata-preserving copy (for
 example to Drive); `strict` is the default. `python -m council schema --check` exits 1 if
@@ -159,7 +164,20 @@ touched it during the run, the decision is BLOCKED.
 |---|---|---|
 | Reviewer_Alpha | `google.colab.ai.generate_text` inside Colab, else `agy -p` | `agy` runs under a pseudo-terminal (it prints nothing without a TTY); prompts over ~100 KB go through a file |
 | Reviewer_Beta | `codex exec --ephemeral --sandbox read-only --skip-git-repo-check --output-schema S -o OUT -` | prompt on stdin, empty working directory, optional `-m` and `model_reasoning_effort` |
-| Reviewer_Gamma | Anthropic Python SDK, streaming | structured output (`output_config.format` json_schema), `effort` set explicitly, typed error handling, `refusal`/`max_tokens` stop reasons checked; server-side fallbacks enabled (`fallbacks="default"`, beta `server-side-fallback-2026-07-01`) |
+| Reviewer_Gamma | Anthropic Python SDK, streaming | structured output (`output_config.format` json_schema), `effort` set explicitly, typed error handling, `refusal`/`max_tokens` stop reasons checked; server-side fallbacks enabled (`fallbacks="default"`, beta `server-side-fallback-2026-07-01`): if the requested model declines for policy reasons, the API retries on that model's default substitute; the council keeps only the serving model's text and records which model served |
+
+How each path is tested:
+
+- **Gamma:** the real `anthropic` SDK with only its HTTP transport mocked. The tests cover the
+  request body and beta header, streaming, fallback-served turns, refusals, truncation and HTTP
+  errors, plus a full escalation run.
+- **Beta:** a fake `codex` executable, plus `test_real_codex_cli_accepts_the_council_command_line`.
+  That test checks every flag against the installed CLI's `codex exec --help` (it runs when `codex`
+  is on PATH or `COUNCIL_REAL_CODEX` points at it).
+- **Alpha:** a fake `google.colab.ai` module and a fake `agy` that prints only under a TTY.
+
+A live run needs the provider credentials, and these paths have not been run against the live
+services.
 
 Alpha and Beta run in parallel threads with only their own prompt. Calls to the same provider are
 serialized with a per-provider `flock` (compatible with `flock(1)`). Every prompt passes the secret
