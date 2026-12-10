@@ -166,7 +166,7 @@ touched it during the run, the decision is BLOCKED.
 |---|---|---|
 | Reviewer_Alpha | `google.colab.ai.generate_text` inside Colab, else `agy -p` | `agy` runs under a pseudo-terminal (it prints nothing without a TTY); prompts over ~100 KB go through a file |
 | Reviewer_Beta | `codex exec --ephemeral --sandbox read-only --skip-git-repo-check --output-schema S -o OUT -` | prompt on stdin, empty working directory, optional `-m` and `model_reasoning_effort`; `codex exec` sends only `CODEX_API_KEY` (it ignores `OPENAI_API_KEY`), so the council copies `OPENAI_API_KEY` into `CODEX_API_KEY` for the child process when that is unset |
-| Reviewer_Gamma | Anthropic Python SDK, streaming | structured output (`output_config.format` json_schema), `effort` set explicitly, typed error handling, `refusal`/`max_tokens` stop reasons checked; server-side fallbacks enabled (`fallbacks="default"`, beta `server-side-fallback-2026-07-01`): if the requested model declines for policy reasons, the API retries on that model's default substitute; the council keeps only the serving model's text and records which model served |
+| Reviewer_Gamma | Anthropic Python SDK, streaming | structured output (`output_config.format` json_schema), `effort` set explicitly, `max_tokens` 64,000 (thinking cannot be turned off on Opus 5.5 and counts against it), typed error handling, `refusal`/`max_tokens` stop reasons checked; server-side fallbacks enabled (`fallbacks="default"`, beta `server-side-fallback-2026-07-01`): if the requested model declines for policy reasons, the API retries on that model's default substitute; the council keeps only the serving model's text and records which model served |
 
 How each path is tested:
 

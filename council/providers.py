@@ -390,7 +390,7 @@ class AnthropicBackend(Backend):
 
     name = "anthropic"
 
-    def __init__(self, model: str = DEFAULT_GAMMA_MODEL, *, effort: str = "high", max_tokens: int = 32_000,
+    def __init__(self, model: str = DEFAULT_GAMMA_MODEL, *, effort: str = "high", max_tokens: int = 64_000,
                  client: Any = None, timeout_s: float = 1800.0, fallbacks: bool = True, structured: bool = True):
         self.model = model
         self.effort = effort

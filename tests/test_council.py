@@ -1076,7 +1076,7 @@ def test_anthropic_backend_real_sdk_request_and_stream(review):
     body = seen["body"]
     assert seen["url"].startswith("https://api.anthropic.invalid/v1/messages")
     assert SERVER_FALLBACK_BETA in seen["headers"]["anthropic-beta"]
-    assert body["model"] == "claude-opus-5-5" and body["max_tokens"] == 32000 and body["stream"] is True
+    assert body["model"] == "claude-opus-5-5" and body["max_tokens"] == 64000 and body["stream"] is True
     assert body["system"] == "sys" and body["messages"] == [{"role": "user", "content": "usr"}]
     assert body["fallbacks"] == "default"
     assert body["output_config"] == {"effort": "high", "format": {"type": "json_schema", "schema": schema}}
