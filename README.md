@@ -47,7 +47,9 @@ that compute their numbers through the same sandbox. Scenarios:
 
 ### Colab
 
-Open `notebooks/pm_maker_council.ipynb`. It clones the repo, runs `council/colab_bootstrap.py`
+Open `notebooks/pm_maker_council.ipynb`. It clones the repo at `REPO_REF` (default `main`; set it to
+the branch or tag that holds `council/`, and the first cell stops with instructions if the clone has
+none), runs `council/colab_bootstrap.py`
 (installs missing requirements, loads `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `CODEX_API_KEY` from
 Colab Secrets without printing them, reports which provider CLIs exist), runs the tests and the
 demo. Then it mounts Drive to seal, manifest and review a real bundle. Inside Colab,

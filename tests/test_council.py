@@ -1455,5 +1455,5 @@ def test_notebook_is_valid_and_code_compiles():
     text = "\n".join(code)
     for needle in ("colab_bootstrap", "-m council demo", "--gate prestate-freeze", "-m council seal",
                    "-m council manifest", "-m council stage0", "-m council run", "-m pytest -q tests/test_council.py",
-                   "IN_COLAB", "drive.mount"):
+                   "IN_COLAB", "drive.mount", "--branch {REPO_REF}", "no council/ package in"):
         assert needle in text, needle
