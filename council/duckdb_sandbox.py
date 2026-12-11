@@ -25,11 +25,17 @@ nothing is executable; no TCP), and a seccomp filter against sockets, exec, leav
 signalling other processes. That jail is what holds when a snippet reaches ``ctypes`` or a fresh ``duckdb``
 connection through ``sys.modules``. Python snippets run only when Landlock is in force; elsewhere they are
 ``blocked`` and SQL, which runs on the locked connection, still works. In front of the jail, Python snippets
-pass a static AST policy (allow-listed imports, no dunders, no ``open``/``eval``/``exec``) and run under a
-PEP 578 audit hook that denies writes, subprocesses, sockets and any sealed hold-out path; OS limits cap CPU
-time, address space and file writes (RLIMIT_FSIZE=0). The parent keeps at most 1 MB of each output stream,
-accepts exactly one result line carrying a per-run nonce from a child that exited cleanly, and withholds any
-output that matches the outbound secret / hold-out scan.
+pass a static AST policy (allow-listed imports; no dunder, whether named, defined, bound by a pattern or spelled
+in a string; no ``open``/``eval``/``exec``; no frame, introspection or raw-memory attribute, read directly or
+through a class pattern) and run under a PEP 578 audit hook that denies writes, subprocesses, sockets, any
+sealed hold-out path, frame getters and dynamic code (every ``exec`` and ``compile`` except the snippet's own and
+the modules the import system loads); OS limits cap CPU time, address space and file writes (RLIMIT_FSIZE=0).
+The parent keeps at most 1 MB of each output stream, accepts exactly one result line carrying a per-run nonce
+from a child that exited cleanly, and withholds any output that matches the outbound secret / hold-out scan,
+whatever status the child reported. The policy and the hook close the known routes from a snippet to the
+harness's own state (the nonce, the result line); they do not make CPython a security boundary, and a hostile
+snippet that corrupted the interpreter's memory could still misreport its own result. The kernel jail is what
+contains it, and every proof travels with its code.
 """
 
 from __future__ import annotations
@@ -78,7 +84,20 @@ BANNED_ATTRS = frozenset({
     "system", "popen", "connect", "load", "save", "savez", "savez_compressed",
     # routes to already-imported modules (typing.sys.modules["ctypes"], operator.attrgetter("sys")(typing))
     "sys", "modules", "builtins", "os", "environ", "getenv", "attrgetter", "methodcaller",
+    # frames, which lead to the harness's own globals (a generator's gi_frame.f_back.f_back.f_globals)
+    "gi_frame", "gi_code", "gi_yieldfrom", "cr_frame", "cr_code", "cr_await", "cr_origin", "ag_frame", "ag_code",
+    "ag_await", "tb_frame", "tb_next", "f_back", "f_globals", "f_locals", "f_builtins", "f_code", "f_trace",
+    # introspection modules an allowed module carries as an attribute (dataclasses.inspect.getmembers)
+    "inspect", "gc", "types", "importlib", "traceback", "linecache", "weakref", "copyreg",
+    # functions that evaluate strings as Python (a string annotation is code to typing.get_type_hints)
+    "get_type_hints", "singledispatch", "singledispatchmethod", "ForwardRef", "evaluate_forward_ref",
+    # raw memory: an array over any address, an object's address, a metaclass to build one with
+    "as_strided", "DummyArray", "ctypes", "ABCMeta",
+    # deserializers that call what the data names (a pickle can set the harness's globals)
+    "pickle", "marshal", "shelve", "Unpickler",
 })
+# A dunder spelled inside a string: '{0.__globals__}'.format(f), {"__array_interface__": ...}
+_DUNDER_TEXT = re.compile(r"__\w+__")
 STATUSES = ("confirmed", "falsified", "error", "timeout", "blocked", "skipped")
 
 
@@ -157,11 +176,35 @@ def check_python_policy(code: str) -> None:
         elif isinstance(node, ast.Attribute):
             if node.attr.startswith("_") or node.attr in BANNED_ATTRS:
                 raise SandboxPolicyError(f"attribute {node.attr!r} is not allowed")
+        elif isinstance(node, ast.MatchClass):         # case object(gi_frame=f) reads the attribute too
+            for attr in node.kwd_attrs:
+                if attr.startswith("_") or attr in BANNED_ATTRS:
+                    raise SandboxPolicyError(f"attribute {attr!r} is not allowed (in a class pattern)")
         elif isinstance(node, ast.Name):
-            if node.id in BANNED_NAMES or (node.id.startswith("__") and node.id.endswith("__")):
-                raise SandboxPolicyError(f"name {node.id!r} is not allowed")
+            _check_bound_name(node.id)
         elif isinstance(node, (ast.Global, ast.Nonlocal)):
             raise SandboxPolicyError("global/nonlocal statements are not allowed")
+        elif isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+            text = node.value if isinstance(node.value, str) else node.value.decode("latin-1")
+            m = _DUNDER_TEXT.search(text)
+            if m:
+                raise SandboxPolicyError(f"a string spelling the dunder {m.group(0)!r} is not allowed")
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.MatchMapping)):
+            _check_bound_name(node.rest if isinstance(node, ast.MatchMapping) else node.name)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar, ast.ExceptHandler)):
+            _check_bound_name(node.name)
+        elif isinstance(node, ast.arg):
+            _check_bound_name(node.arg)
+        elif isinstance(node, ast.alias):
+            _check_bound_name(node.asname)
+
+
+def _check_bound_name(name: str | None) -> None:
+    """A name the snippet reads or binds (a variable, a ``def``/``class``, a ``case ... as`` capture, a parameter,
+    an ``import ... as`` alias): neither a banned builtin nor a dunder (a class defining ``__array_interface__``
+    hands numpy a raw address)."""
+    if name and (name in BANNED_NAMES or (name.startswith("__") and name.endswith("__"))):
+        raise SandboxPolicyError(f"name {name!r} is not allowed")
 
 
 # --------------------------------------------------------------------------- child harness
@@ -259,7 +302,33 @@ BLOCKED_PREFIXES = ("subprocess.", "os.exec", "os.posix_spawn", "os.spawn", "os.
 # Matched exactly: as prefixes they would also catch harmless events (sys._getframemodulename, which
 # collections.namedtuple raises whenever library code builds a namedtuple class).
 BLOCKED_EVENTS = frozenset(("sys.addaudithook", "sys.settrace", "sys.setprofile", "sys._getframe",
-                            "sys._current_frames"))
+                            "sys._current_frames", "code.__new__"))
+# Frames lead to the harness's globals: reading a generator's, coroutine's or traceback's frame is denied.
+FRAME_GETTERS = frozenset(("gi_frame", "cr_frame", "ag_frame", "tb_frame"))
+_SNIPPET = [None]     # the snippet's own code object: the one exec allowed outside the import system
+DYNAMIC = ("sandbox: dynamic code denied (eval, exec, compile, string annotations, namedtuple and dataclass "
+           "construction)")
+import threading
+_WALKING = set()      # threads inside _importing(): their own audit events are not policed
+
+def _importing():
+    """True when the code being executed or compiled is a module the import system is loading (a module may
+    build namedtuples and dataclasses as it loads), with no snippet frame between it and the import system: a
+    snippet function called during an import gets no exemption."""
+    tid = threading.get_ident()
+    _WALKING.add(tid)
+    try:
+        f = sys._getframe(2)
+        while f is not None:
+            name = f.f_code.co_filename
+            if name == "<reproduction>":
+                return False
+            if name.startswith("<frozen importlib._bootstrap"):
+                return True
+            f = f.f_back
+        return False
+    finally:
+        _WALKING.discard(tid)
 BLOCKED_MODULES = ("subprocess", "socket", "ctypes", "multiprocessing", "pty", "shutil", "urllib", "http", "ssl",
                    "asyncio", "pickle", "marshal", "tempfile", "glob", "_posixsubprocess", "_ctypes", "_socket",
                    "_multiprocessing", "resource", "mmap", "fcntl", "signal", "posix")
@@ -279,6 +348,8 @@ def _denied(p):
         return True                                      # undecidable: fail closed
 
 def _hook(event, args):
+    if _WALKING and threading.get_ident() in _WALKING:
+        return
     if event == "open":
         path, mode, flags = (list(args) + [None, None, None])[:3]
         if isinstance(path, (str, bytes, os.PathLike)) and _denied(path):
@@ -290,12 +361,39 @@ def _hook(event, args):
     elif (event in ("os.listdir", "os.scandir") and args and isinstance(args[0], (str, bytes, os.PathLike))
           and _denied(args[0])):
         raise PermissionError("sandbox: sealed hold-out path")
+    elif event == "object.__getattr__" and len(args) > 1 and args[1] in FRAME_GETTERS:
+        raise PermissionError("sandbox: frame access denied (%s)" % args[1])
+    elif event in ("exec", "compile"):
+        if event == "exec" and args and _SNIPPET[0] is not None and args[0] is _SNIPPET[0]:
+            return
+        if not _importing():
+            raise PermissionError(DYNAMIC)
     elif event in BLOCKED_EVENTS or event.startswith(BLOCKED_PREFIXES) or (
             event == "import" and args and str(args[0]).split(".")[0] in BLOCKED_MODULES):
         raise PermissionError("sandbox: %s denied" % event)
 
 out = {"settings": SETTINGS}
-buf_out, buf_err = io.StringIO(), io.StringIO()
+
+class _Tee(io.TextIOBase):
+    """The snippet's stdout or stderr: kept for the result, and passed on to the real pipe as it is written, so a
+    snippet killed at the time limit still leaves what it printed for the parent to attach."""
+    def __init__(self, real):
+        self._buf, self._real = io.StringIO(), real
+    def writable(self):
+        return True
+    def write(self, s):
+        s = str(s)
+        self._buf.write(s)
+        try:
+            self._real.write(s)
+            self._real.flush()
+        except Exception:
+            pass
+        return len(s)
+    def getvalue(self):
+        return self._buf.getvalue()
+
+buf_out, buf_err = _Tee(_real_stdout), _Tee(sys.stderr)
 
 if P["language"] == "sql":
     try:
@@ -357,6 +455,7 @@ except SyntaxError as exc:
     out.update(status="error", detail="SyntaxError: %s (line %s)" % (exc.msg, exc.lineno))
     _emit(out)
     sys.exit(0)
+_SNIPPET[0] = code
 sys.addaudithook(_hook)
 sys.stdout, sys.stderr = buf_out, buf_err
 try:
@@ -498,8 +597,10 @@ class DuckDBSandbox:
 
     def _screen(self, res: SnippetResult) -> SnippetResult:
         """Withhold output the outbound scan would stop (a secret, a sealed hold-out path): it would otherwise
-        travel to the judge inside the execution proofs."""
-        if self.config.output_check is None or res.status in ("skipped", "blocked"):
+        travel to the judge inside the execution proofs. Every result the child reported is screened, whatever its
+        status; only the ``skipped`` and ``blocked`` results this process made itself, before any child ran, are
+        not (a child that claims ``blocked`` is still screened)."""
+        if self.config.output_check is None or getattr(res, "_made_here", False):
             return res
         blob = "\n".join([res.detail or "", res.value or "", res.stdout or "", res.stderr or "",
                           json.dumps(res.columns, default=str), json.dumps(res.rows, default=str)])
@@ -516,7 +617,7 @@ class DuckDBSandbox:
 
     def _run(self, snippet: str, t0: float) -> SnippetResult:
         if not snippet or not snippet.strip():
-            return SnippetResult("skipped", "none", "no reproduction supplied")
+            return _made_here(SnippetResult("skipped", "none", "no reproduction supplied"))
         language, code = detect_language(snippet)
         res = SnippetResult("error", language, code_sha256=hashlib.sha256(code.encode()).hexdigest())
         try:
@@ -528,7 +629,7 @@ class DuckDBSandbox:
                 check_python_policy(code)
         except SandboxPolicyError as exc:
             res.status, res.detail = "blocked", f"policy: {exc}"
-            return res
+            return _made_here(res)
         sentinel = f"{RESULT_SENTINEL}{secrets.token_hex(12)}:"
         payload = {
             "language": language, "code": code, "samples": [[a, str(p)] for a, p in self.samples],
@@ -602,7 +703,9 @@ class DuckDBSandbox:
         rows = status.get("rows") if isinstance(status.get("rows"), list) else []
         res.rows = [[_cell(v) for v in r[:64]] for r in rows[:self.config.max_rows] if isinstance(r, list)]
         res.stdout = _text(status.get("stdout"), MAX_CAPTURE, tail=True)
-        res.stderr = (_text(status.get("stderr"), MAX_CAPTURE, tail=True) + _tail(proc.stderr))[-MAX_CAPTURE:]
+        # The snippet's stderr was passed on as it was written, so the raw stream already holds it, in order with
+        # anything the process itself wrote there: adding the result's copy would print it twice.
+        res.stderr = _tail(proc.stderr)
         settings = status.get("settings") if isinstance(status.get("settings"), dict) else {}
         res.settings = {_text(k, 64): (v if isinstance(v, (bool, int, float)) or v is None else _text(v, 500))
                         for k, v in list(settings.items())[:16]}
@@ -630,6 +733,12 @@ class DuckDBSandbox:
 
         with ThreadPoolExecutor(max_workers=max(1, max_workers), thread_name_prefix="council-sandbox") as ex:
             return list(ex.map(one, enumerate(snippets)))
+
+
+def _made_here(res: SnippetResult) -> SnippetResult:
+    """Mark a result this process made without running a child (not a field: READ.json does not carry it)."""
+    res._made_here = True    # type: ignore[attr-defined]
+    return res
 
 
 def _text(v: Any, limit: int, tail: bool = False) -> str:

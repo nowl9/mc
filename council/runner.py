@@ -15,10 +15,12 @@ Pipeline, per run:
    an isolated read-only DuckDB subprocess (2GB, 1 thread, 15 s), so claims
    become VERIFIED or FALSIFIED before anyone adjudicates them.
 4. **Zero-API fast path** (routine gate, both PASS, all six checks agree, no
-   automatic-FAIL check false, every true check backed by a claim whose
+   required check false (an unrequired automatic-FAIL check reported false
+   only adds a READ note), every true check backed by a claim whose
    file_line resolves, registry citations and all five literature mandates
    addressed, no FAIL / NEEDS_ESCALATION flag, no falsified claim, no repair
-   that changed a verdict, flag or check, the sandbox budget kept) or
+   that changed a verdict, flag or check, no Stage 0 WARN that leaves a PASS
+   without its usual backing, the sandbox budget kept) or
    **escalation** to the
    Anthropic judge (claude-sonnet-4-6 for routine, claude-opus-4-6 forced for
    prestate-freeze and live-deploy) with anonymized reviews, sandbox proofs and
@@ -45,11 +47,12 @@ import secrets
 import sys
 import time
 import traceback
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, TextIO
 
-from . import __version__
+from . import __version__, envguard
 from .bundle import Bundle, BundleError, Payload, load_bundle
 from .citations import CITATION_KEYS, REGISTRY, bibliography
 from .duckdb_sandbox import DuckDBSandbox, SnippetResult
@@ -59,10 +62,10 @@ from .providers import (LIVE_BACKENDS, PROMPT_SIDECAR, SYNTH_MODELS, AnthropicSy
                         CodexBackend, FlockLock, LockBusy, ReplayBackend, invoke, is_live, make_alpha_backend,
                         provider_lock_dir, run_parallel, strip_control, synth_model_for)
 from .schemas import (AUTO_FAIL_CHECKS, GATES, MANDATE_DOMAINS, MAX_CLAIMS, METRIC_EVIDENCE_DOMAINS,
-                      METRIC_FIELDS, REVIEWERS, SCHEMA_VERSION, UNKNOWN_BASIS, Review, Synthesis, loose_review_facts,
+                      METRIC_FIELDS, REVIEWERS, SCHEMA_VERSION, UNKNOWN_BASIS, Review, Synthesis, reply_occurrences,
                       reviewer_schema, synthesis_schema, validate_review, validate_synthesis)
-from .stage0_gates import (WARN, HoldoutGuard, Stage0Report, Stage0Result, create_seal, enforce, redact_secrets,
-                           redact_tree, run_stage0, scan_outbound)
+from .stage0_gates import (WARN, HoldoutGuard, Stage0Report, Stage0Result, create_seal, enforce, git_status_note,
+                           redact_secrets, redact_tree, run_stage0, scan_outbound)
 
 EXIT_PASS, EXIT_STAGE0, EXIT_FAIL, EXIT_UNRESOLVED, EXIT_USAGE, EXIT_BUSY = 0, 1, 2, 3, 64, 75
 EXIT_MEANING = {EXIT_PASS: "PASS", EXIT_STAGE0: "Stage 0 violation (hard abort, nothing sent)", EXIT_FAIL: "FAIL",
@@ -71,7 +74,9 @@ EXIT_MEANING = {EXIT_PASS: "PASS", EXIT_STAGE0: "Stage 0 violation (hard abort, 
 # where a path's exit code means something more specific than EXIT_MEANING says
 PATH_MEANING = {"outbound-abort": "outbound scan violation: the escalation payload was withheld from the judge (the "
                                   "reviewer prompts had been sent)",
-                "error": "unresolved: council error after Stage 0 (fail closed)"}
+                "error": "unresolved: council error after Stage 0 (fail closed)",
+                "preflight": "preflight only (--dry-run): Stage 0 passed, the prompts were rendered and scanned, and "
+                             "no model was called; this is not a verdict"}
 SYNTH_ID = "Synthesizer"
 CRITICAL_GATES = ("prestate-freeze", "live-deploy")
 
@@ -356,32 +361,58 @@ class ReviewerOutcome:
                 "calls": [c.to_dict() for c in self.calls]}
 
 
-def repair_changes(rejected_text: str, repaired: Review) -> list[str]:
+def repair_changes(rejected_text: str, repaired: Review, repaired_text: str) -> list[str]:
     """What a repair changed that matters for the verdict, against the rejected reply read leniently.
 
     A repair exists to fix the form of a reply (a citation key, a missing field), not its findings. A changed
     verdict, a FAIL / NEEDS_ESCALATION flag that disappeared, or a metric check that went from false to true is
-    reported here, and keeps the run off the fast path."""
-    first = loose_review_facts(rejected_text)
+    reported here, and keeps the run off the fast path. Both replies are read the same way (key and value in JSON,
+    JSON inside envelopes, a Python dict, YAML or Markdown; "verdict is X" phrasings in any case), and a reading
+    the repair kept word for word (a finding that quotes an earlier council's "Verdict: FAIL") cancels out; one it
+    dropped or reworded does not. An upper-case FAIL / NEEDS_ESCALATION said more often before the repair than
+    after counts too (a Markdown table cell or prose names no verdict or flag). Lower-case prose with no verdict
+    key ("my verdict would be fail") is not read."""
+    first, second = reply_occurrences(rejected_text), reply_occurrences(repaired_text)
+
+    def dropped(kind: str) -> list[str]:
+        kept = Counter(second[kind])
+        left = []
+        for o in first[kind]:
+            if kept[o] > 0:
+                kept[o] -= 1
+            else:
+                left.append(o[0])
+        return left
+
     out: list[str] = []
-    other = [v for v in first["verdicts"] if v != repaired.verdict]
-    if other:
-        out.append(f"the repair changed the verdict ({'/'.join(first['verdicts'])} -> {repaired.verdict})")
-    counts = repaired.flag_counts()
+    said = sorted({v for v, _ in first["verdict"]})
+    if any(v != repaired.verdict for v in dropped("verdict")):
+        out.append(f"the repair changed the verdict ({'/'.join(said)} -> {repaired.verdict})")
+    counts, gone = repaired.flag_counts(), Counter(dropped("flag"))
     for f in ("FAIL", "NEEDS_ESCALATION"):
-        if first["flags"][f] > counts[f]:
-            out.append(f"the repair dropped {first['flags'][f] - counts[f]} {f} flag(s)")
+        before = sum(1 for v, _ in first["flag"] if v == f)
+        kept = max(counts[f], before - gone[f])
+        if before > kept:
+            out.append(f"the repair dropped {before - kept} {f} flag(s)")
     now = repaired.independent_metrics_check.as_dict()
-    flipped = [k for k in first["false_checks"] if now.get(k)]
+    flipped = sorted({v.split("=")[0] for v in dropped("metric")
+                      if v.endswith("=false") and now.get(v.split("=")[0])})
     if flipped:
         out.append("the repair turned " + ", ".join(flipped) + " from false to true")
+    if not out:
+        before, after = Counter(v for v, _ in first["token"]), Counter(v for v, _ in second["token"])
+        for f in ("FAIL", "NEEDS_ESCALATION"):
+            if before[f] > after[f]:
+                out.append(f"the rejected reply said {f} {before[f] - after[f]} more time(s) than its repair (a "
+                           "table cell, a code span or prose the council reads as no verdict or flag)")
     return out
 
 
 def stage0_fast_path_warnings(report: Stage0Report) -> list[str]:
     """Stage 0 WARNs that leave a two-reviewer PASS without its usual backing: no closed-oven guard, no git HEAD,
-    a hold-out window other than 30 days. A dirty working tree alone is not one of them: the per-file hashes
-    pin the reviewed code, and routine reviews of uncommitted work are the common case."""
+    a hold-out window other than 30 days, a green baseline suite the tripwire could not fully watch or that could
+    have read the council's keys. A dirty working tree alone is not one of them: the per-file hashes pin the
+    reviewed code, and routine reviews of uncommitted work are the common case."""
     out = []
     for c in report.checks:
         if c.status != WARN:
@@ -447,7 +478,6 @@ def evidence_gaps(outcomes: dict[str, ReviewerOutcome], claims: list[ClaimRecord
     - a claim whose file_line does not resolve to a staged file and line;
     - a check reported true without a flag-NONE claim, in a domain that covers it, whose file_line resolves
       (the prompt asks for exactly that claim for every true check);
-    - an automatic-FAIL check reported false (the bundle may leave it unrequired; the rubric does not);
     - no citation from the registry at all (UNKNOWN only);
     - with both reviews PASS: a literature mandate (COUNCIL_SPEC section 5) that no claim addresses."""
     out: list[str] = []
@@ -469,10 +499,6 @@ def evidence_gaps(outcomes: dict[str, ReviewerOutcome], claims: list[ClaimRecord
         if unbacked:
             out.append(f"{rid} reports true, without a flag-NONE claim whose file_line resolves in a domain that "
                        "covers the check: " + ", ".join(unbacked))
-        auto = [k for k in AUTO_FAIL_CHECKS if not checks[k]]
-        if auto:
-            out.append(f"{rid} passes although it reports {', '.join(auto)} false (an automatic FAIL in the "
-                       "rubric, required by the bundle or not)")
         if not {b["citation"] for c in mine for b in c.academic_basis} - {UNKNOWN_BASIS}:
             out.append(f"{rid}: the PASS cites no work from the citation registry (UNKNOWN only)")
     if len(passing) == len(REVIEWERS):
@@ -499,6 +525,25 @@ def judge_guardrails(synthesis: Synthesis, outcomes: dict[str, ReviewerOutcome],
 
 
 # =========================================================================== deterministic buckets
+
+
+def unrequired_false_notes(outcomes: dict[str, ReviewerOutcome], required: tuple[str, ...]) -> list[str]:
+    """READ notes, never fast-path blockers: a PASS review that reports an automatic-FAIL check false which the
+    bundle does not require. A PASS carries no FAIL flag, so the reviewer found no such defect, only no evidence:
+    the verdict does not rest on the check, and nothing in the run establishes it either."""
+    notes: list[str] = []
+    for rid in REVIEWERS:
+        o = outcomes.get(rid)
+        if o is None or o.review is None or o.review.verdict != "PASS":
+            continue
+        checks = o.review.independent_metrics_check.as_dict()
+        off = [k for k in AUTO_FAIL_CHECKS if not checks[k] and k not in required]
+        if off:
+            notes.append(f"{rid} reports {', '.join(off)} false and flags no defect: this bundle does not require "
+                         f"{'that check' if len(off) == 1 else 'those checks'}, so the PASS does not rest on "
+                         f"{'it' if len(off) == 1 else 'them'}, but this run does not establish "
+                         f"{'it' if len(off) == 1 else 'them'} either")
+    return notes
 
 
 def deterministic_buckets(outcomes: dict[str, ReviewerOutcome], claims: list[ClaimRecord],
@@ -559,7 +604,9 @@ def deterministic_buckets(outcomes: dict[str, ReviewerOutcome], claims: list[Cla
                 "assessment": (f"flag {c.flag}; {c.level_claimed} -> {c.level_effective}; sandbox {c.sandbox_status}"
                                + (f"; {c.note}" if c.note else "")),
                 "academic_basis": c.academic_basis})
-    return {"where_reviewers_agree": agree, "where_reviewers_disagree": disagree, "unique_discoveries": unique}
+    # COUNCIL_SPEC section 3: provider names are stripped when the reviews are cross-compared, judge or no judge
+    return anonymize({"where_reviewers_agree": agree, "where_reviewers_disagree": disagree,
+                      "unique_discoveries": unique})
 
 
 # =========================================================================== result
@@ -663,7 +710,7 @@ def _context(bundle: Bundle, gate: str, required: tuple[str, ...], manifest: dic
     summary = manifest.get("holdout_summary") or {}
     head = git.get("head")
     return RunContext(title=bundle.title, gate=gate, required=required, git_head=head,
-                      git_dirty=(bool(git.get("dirty_tracked_files")) if head else None),
+                      git_status=git_status_note(git),
                       holdout_files=int(summary.get("files") or 0), holdout_bytes=int(summary.get("bytes") or 0),
                       holdout_window=bundle.holdout_window, manifest_sha256sum=manifest.get("sha256sum", ""))
 
@@ -702,6 +749,8 @@ def _pipeline_body(cfg: CouncilConfig, bundle: Bundle, run_root: Path, run_dir: 
         say(f"  gate {gate} requires all six metric checks (bundle asked for {len(bundle.required_metrics)})")
 
     # ---------------------------------------------------------------- Stage 0
+    # before any child starts: no key left in this process's environment block, and the process not dumpable
+    rec["process_guard"] = envguard.describe(envguard.guard_process())
     say.section("Stage 0: deterministic pre-flight (no model is called)")
     prompts: dict[str, ReviewPrompt] = {}
     holder: dict[str, RunContext] = {}
@@ -713,8 +762,10 @@ def _pipeline_body(cfg: CouncilConfig, bundle: Bundle, run_root: Path, run_dir: 
             prompts[rid] = build_review_prompt(rid, payload, ctx)
         return {f"prompt:{rid}": p.combined() for rid, p in prompts.items()}
 
+    replays = {f"{rid} replay": b.path for rid, b in backends.items() if isinstance(b, ReplayBackend)}
+    replays |= {f"{label} prompt sidecar": p.with_name(p.name + PROMPT_SIDECAR) for label, p in replays.items()}
     s0 = run_stage0(bundle, gate=gate, render_prompts=render, run_pytest=not cfg.skip_pytest,
-                    seal_tolerance_ns=cfg.seal_tolerance_ns)
+                    seal_tolerance_ns=cfg.seal_tolerance_ns, council_inputs=replays)
     for line in s0.report.lines():
         say(line)
     rec["stage0"] = s0.report.to_dict()
@@ -724,7 +775,10 @@ def _pipeline_body(cfg: CouncilConfig, bundle: Bundle, run_root: Path, run_dir: 
         rec.update(verdict="BLOCKED", path="stage0-abort", exit_code=EXIT_STAGE0,
                    decision=["Stage 0 violation: no prompt was sent to any provider"]
                    + [f"{c.name}: {c.detail}" for c in s0.report.violations])
-        _finish(rec, run_root, run_dir, say, t_start)
+        try:
+            _finish(rec, run_root, run_dir, say, t_start)
+        except Exception as exc:  # noqa: BLE001 - the report is best effort; the abort is not
+            say(f"could not write the BLOCKED READ ({type(exc).__name__}: {exc}); aborting all the same")
         enforce(s0, say)  # sys.exit(1)
     state["after_stage0"] = True
     payload = s0.payload
@@ -785,7 +839,7 @@ def _pipeline_body(cfg: CouncilConfig, bundle: Bundle, run_root: Path, run_dir: 
             v = validate_review(call.text, required)
             if v.ok:
                 o.status, o.review, o.data, o.repaired = "valid", v.model, v.data, True
-                o.repair_changes = repair_changes(o.calls[0].text, v.model)
+                o.repair_changes = repair_changes(o.calls[0].text, v.model, call.text)
             else:
                 o.errors += ["after repair: " + e for e in v.errors]
     for rid in REVIEWERS:
@@ -831,6 +885,9 @@ def _pipeline_body(cfg: CouncilConfig, bundle: Bundle, run_root: Path, run_dir: 
 
     # ---------------------------------------------------------------- fast path or escalation
     blockers = fast_path_blockers(gate, outcomes, claims, required, stage0_fast_path_warnings(s0.report))
+    rec["notes"] = unrequired_false_notes(outcomes, required)
+    for n in rec["notes"]:
+        say(f"  note: {n}")
     if not blockers:
         say.section("Decision: zero-API fast path")
         say("  routine gate, both PASS, all six checks agree and every true check is backed by a claim pointing "
@@ -1040,12 +1097,18 @@ def render_read_md(rec: dict) -> str:
               f"{_cell(rec['error'].get('message'), 600)} (traceback in READ.json)", ""]
     L += [f"- run `{rec.get('run_id')}`, {rec.get('started_utc')} to {rec.get('finished_utc')} "
           f"({rec.get('elapsed_s')} s)",
-          f"- git HEAD `{git.get('head') or 'n/a'}`"
-          + (f", {git.get('dirty_tracked_files')} modified tracked file(s)" if git.get("dirty_tracked_files") else ""),
+          f"- git HEAD `{git.get('head') or 'n/a'}`" + (f" ({git_status_note(git)})" if git.get("head") else ""),
           f"- council {rec['council']['version']}, schema `{rec['council']['schema']}`, prompts "
           f"`{rec['council']['prompts']}`, rubric sha256 `{rec['council']['rubric_sha256'][:16]}…`",
           f"- required metric checks: {', '.join(rec['bundle']['required_metrics']) or '(none)'}", ""]
     L += ["## Decision", ""] + [f"- {_cell(d, 700)}" for d in rec.get("decision", [])] + [""]
+    esc = rec.get("escalation") or {}
+    reasons = esc.get("reasons") or []
+    if reasons:     # the judge was called only if a call was made (not under --synth none or an outbound abort)
+        head = "Sent to the judge because:" if esc.get("calls") else "Escalation needed because (judge not called):"
+        L += [head, ""] + [f"- {_cell(anonymize(r), 500)}" for r in reasons] + [""]
+    if rec.get("notes"):
+        L += ["Notes:", ""] + [f"- {_cell(anonymize(n), 500)}" for n in rec["notes"]] + [""]
 
     L += ["## Stage 0 (deterministic pre-flight)", "", "| check | status | detail |", "|---|---|---|"]
     for c in (rec.get("stage0") or {}).get("checks", []):
@@ -1083,8 +1146,8 @@ def render_read_md(rec: dict) -> str:
 
     buckets = rec.get("buckets")
     if buckets is not None:
-        src = "the escalation judge" if synth else "deterministic (no judge)"
-        L += [f"## Where Reviewers Agree ({src})", ""]
+        src = "the escalation judge" if synth else "deterministic, no judge"
+        L += [f"_Three-bucket adjudication: {src}._", "", "## Where Reviewers Agree", ""]
         L += [f"- **[{i['label'].title()}]** `{i['domain']}` {_cell(i['statement'], 600)} "
               f"Evidence: {_cell(i['evidence'], 300)} Basis: {_basis_text(i['academic_basis'])}"
               for i in buckets.get("where_reviewers_agree", [])] or ["- (none)"]
@@ -1126,16 +1189,21 @@ def render_read_md(rec: dict) -> str:
         r = reviews.get(rid) or {}
         for i, c in enumerate(r.get("calls", [])):
             auth = (c.get("meta") or {}).get("auth")
+            jailed = (c.get("meta") or {}).get("confinement")
             L.append(f"- {rid} call {i + 1}: backend `{_code(c.get('backend'))}`, "
                      f"model `{_code(c.get('model') or 'default')}`, "
                      + (f"auth `{_code(auth)}`, " if auth else "")
+                     + (f"started {_code(jailed, 200)}, " if jailed else "")
                      + f"ok={c.get('ok')}, {c.get('elapsed_s', 0):.1f} s, lock wait {c.get('lock_wait_s', 0):.1f} s, "
                      f"prompt sha256 `{str(c.get('prompt_sha256'))[:16]}…`")
     if any(((reviews.get(rid) or {}).get("calls") or [{}])[0].get("backend") in ("codex", "agy")
            for rid in REVIEWERS):
         L.append("- reviewer isolation: the reviewer CLIs got an allow-listed environment (no judge key, no vault "
-                 "passphrase); codex's read-only sandbox blocks writes and network for the agent's commands but "
-                 "not reads, so the hold-out's protection is Stage 0's guard on every byte sent")
+                 "passphrase, no Colab token) and started confined (see each call); codex's read-only sandbox "
+                 "blocks writes and network for the agent's commands but not reads, so the hold-out's protection "
+                 "is Stage 0's guard on every byte sent")
+    if rec.get("process_guard"):
+        L.append(f"- process guard: {_code(rec['process_guard'], 300)}")
     esc = rec.get("escalation")
     if esc:
         L.append(f"- escalation: model for this gate `{_code(esc.get('model_for_gate'))}`, "
@@ -1299,7 +1367,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             for line in res.report.lines():
                 say(line)
         enforce(res, lambda line: print(strip_control(redact_secrets(line)), file=sys.stderr))
-        print("Stage 0 PASSED: nothing sealed was opened, no secret found, every artifact hashed.")
+        print("Stage 0 PASSED: the council opened nothing sealed, found no secret and hashed every artifact.")
         return EXIT_PASS
     if args.cmd == "seal":
         try:

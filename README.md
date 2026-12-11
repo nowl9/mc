@@ -22,7 +22,7 @@ READ      READ.md + READ.json + MANIFEST.sha256 + one ledger.jsonl line
 | exit | meaning |
 |---|---|
 | 0 | PASS (fast path, or the judge's PASS survived the guardrails) |
-| 1 | Stage 0 violation: aborted before any prompt was sent. Also used when the escalation payload would leak a secret or a sealed path: the judge is not called, although the reviewer prompts, which passed the same scan, had been sent (READ.md says so). |
+| 1 | Stage 0 violation, or a Stage 0 that could not finish (a FAIL `stage0_error`: a staged file the OS will not read, a hold-out pattern that cannot be listed, an internal error), since nothing has been shown safe: aborted before any prompt was sent. Also used when the escalation payload would leak a secret or a sealed path: the judge is not called, although the reviewer prompts, which passed the same scan, had been sent (READ.md says so). |
 | 2 | FAIL |
 | 3 | unresolved (`NEEDS_ESCALATION`): no valid adjudication, a judge PASS overruled by a guardrail, or a council error after Stage 0 (READ.md, READ.json, the manifest and the ledger line are still written, with the traceback in READ.json); fail closed |
 | 64 | usage error |
@@ -30,7 +30,8 @@ READ      READ.md + READ.json + MANIFEST.sha256 + one ledger.jsonl line
 
 Python 3.12+. Dependencies (`pyproject.toml`; `bootstrap()` installs the same floors): `duckdb`, `numpy`,
 `pydantic`, `jsonschema`, `anthropic`, `cryptography`, and `pytest`, which Stage 0 needs to run the baseline
-suite.
+suite. PyArrow, which the spec lists for the target environment, is not needed by the council: samples are DuckDB
+database files and nothing is converted to Arrow. pm-maker's own baseline suite may need it (Colab ships it).
 
 ## Quick start
 
@@ -94,13 +95,20 @@ Colab secrets (key icon, notebook access on):
   `CODEX_API_KEY`.
 - Optional `GITHUB_TOKEN`.
 
-Secrets are read in the notebook kernel, the only process where `google.colab.userdata` answers, and passed to
-the `python -m council` process in its environment (`council_env()` builds `COUNCIL_ENV`). None is exported to
-the kernel's own environment, so the self-test and other cells never see them.
+Secrets are read in the notebook kernel, the only process where `google.colab.userdata` answers (`council_env()`
+builds `COUNCIL_ENV`), and handed to each `python -m council` process through a pipe, so they never enter that
+process's environment block (see [Keys and the processes the council starts](#keys-and-the-processes-the-council-starts)).
+A Colab secret takes precedence over a variable of the same name already in the environment, which is only the
+fallback; the bootstrap says when the two differed. None is exported to the kernel's own environment, so the
+self-test and other cells never see them.
 
-Inside Colab, Reviewer_Alpha is `google.colab.ai` and needs no sign-in. The notebook also runs in plain Jupyter
-(for example on the VPS). There it uses the local checkout, skips Drive and the vault, and Alpha falls back to
-`agy -p`.
+Inside Colab, Reviewer_Alpha is `google.colab.ai`, which needs no sign-in of its own but does need its
+model-proxy token. colabtools reads that token as `MODEL_PROXY_API_KEY` from the environment, or else through
+`google.colab.userdata`, which answers only in the kernel. `council_env()` therefore reads it in the kernel and
+passes it on with the secrets; the proxy host (`MODEL_PROXY_HOST`) is inherited from the kernel's environment.
+Without the token, `review --dry-run` reports Alpha not ready, and `--alpha auto` uses `agy -p` when `agy` is on
+`PATH`. The notebook also runs in plain Jupyter (for example on the VPS). There it uses the local checkout, skips
+Drive and the vault, and Alpha falls back to `agy -p`.
 
 ## Running on a real bundle
 
@@ -114,9 +122,9 @@ targets = ["strategy/quoter.py"]                  # code under review
 diffs = ["diffs/quoter-v7.diff"]                  # optional
 prestated = ["research/PRESTATED-2026-11-09-demo-maker.md"]
 scorers = ["scorer/score_demo.py"]
-samples = ["samples/demo_sample.duckdb"]          # <= 100 rows per table; attached read-only in the sandbox
+samples = ["samples/demo_sample.duckdb"]          # synthetic, <= 100 rows in all; read-only in the sandbox
 state_md = "STATE.md"                             # <= 40,000 bytes
-graveyard_md = "GRAVEYARD.md"
+graveyard_md = "GRAVEYARD.md"                     # <= 250,000 bytes, like every other text file
 holdout = ["data/holdout/**/*.parquet"]           # the sealed 30-day window: stat only, never opened
 holdout_seal = "holdout.seal.json"
 holdout_window = { start = 2026-11-10, end = 2026-12-09 }
@@ -131,7 +139,8 @@ timeout_s = 300
 ```bash
 python -m council seal   BUNDLE                          # once, before anyone looks at hold-out results
 python -m council stage0 BUNDLE --gate prestate-freeze   # Stage 0 only; exit 1 on any violation
-python -m council review BUNDLE --gate routine --dry-run # Stage 0 + prompts + backend readiness, no model call
+python -m council review BUNDLE --gate routine --dry-run # Stage 0 + prompts + backend readiness, no model call;
+                                                         # READ says PREFLIGHT, which is not a verdict
 python -m council review BUNDLE --gate prestate-freeze   # the council
 ```
 
@@ -177,21 +186,35 @@ before anything staged is read, so a staged link into the hold-out is caught unr
 
 | check | fails when |
 |---|---|
-| `holdout_guard` | no hold-out is declared, or a pattern matches nothing (WARN at routine) |
-| `holdout_seal` | a sealed file was added, removed, resized or re-timed since `seal` (WARN without a seal record at routine) |
+| `holdout_guard` | no hold-out is declared (WARN at routine), or a pattern matches no file or something other than a regular file (FAIL at every gate) |
+| `holdout_seal` | a sealed file was added, removed, resized or re-timed since `seal`, or the patterns changed. Without a seal record: WARN at prestate-freeze and live-deploy, not checked at routine |
 | `holdout_window` | the declared window is not 30 days (WARN at routine) |
 | `staged_not_sealed` | a staged path is a sealed file, links to one (symlink target or hard-link inode), contains one, or matches a sealed pattern |
+| `council_inputs` | a file the council itself would read later in the run (a replayed reply or its prompt record) is sealed, by path, link target or inode |
 | `credential_files` | a staged filename is a key, certificate, `.env`, SSH key or trading credential (`.pem`, `.key`, `.p12`, `.env*`, `id_rsa`, `id_ed25519`, `.netrc`, `kalshi_api_key.json` ...), or a backup copy of one (`server.key~`, `id_ed25519.old`, `app.env.bak`); source files such as `kalshi_auth.py` are content-scanned instead |
-| `payload_policy` | a raw tape is staged (`.parquet`, `.jsonl`, `.gz`, `.arrow`, `.feather` ...), or `STATE.md` exceeds 40,000 bytes |
-| `sample_policy` | a sample table or view has more than 100 rows, a view reads external files, or a text file is not UTF-8 |
-| `secret_scan` | 26 credential patterns or 6 privileged-file patterns match staged text. The patterns cover private-key blocks, `sk-ant-` / `sk-proj-` keys, bearer tokens, cloud and VCS tokens, JWTs, URL credentials, Kalshi key ids and access headers, exchange account ids, wallets and mnemonics, and CLOB credentials. Findings are redacted. |
-| `holdout_references` | staged text names, opens or globs a sealed path |
-| `artifact_integrity` | a staged artifact differs from the expected manifest. At prestate-freeze and live-deploy, also when no git is present. At live-deploy, also when the manifest is missing or misses a PRESTATED spec or scorer. Every artifact's sha256 and `git rev-parse HEAD` are recorded. |
-| `baseline_pytest` | the bundle's suite is not green, or it touched the hold-out (it runs under the oven audit hook); live-deploy also fails without a `[pytest]` table. It runs without the council's credentials (`ANTHROPIC_API_KEY`, `CODEX_API_KEY`, the vault passphrase, ...) and without any variable named like a credential (`*API_KEY*`, `*TOKEN*`, `*SECRET*`, `*PASSWORD*`, ...); `COUNCIL_PYTEST_ENV=NAME,...` lets named variables other than the council's own through. The report lists the withheld names, never their values. |
+| `payload_policy` | checked by `os.stat` before anything is read: a raw tape is staged (`.parquet`, `.jsonl`, `.gz`, `.arrow`, `.feather` ...); `STATE.md` exceeds 40,000 bytes, another text file 250,000 bytes, or all text files together 1,000,000 bytes; a sample is not a DuckDB file, exceeds 64 MiB or has a write-ahead log (`.wal`) beside it that DuckDB would replay unhashed |
+| `sample_policy` | a sample holds more than 100 rows in all its tables and views together (in every schema, not only `main`), has more than 64 of them, is unreadable, or has a view or macro that reads external files (a reader such as `read_*`, `parquet_*`, `*_scan` or `glob`, a URL, or a path scanned directly); a CSV/TSV file, or a target, diff or scorer judged by content (JSON lines, a JSON list of records, delimited rows of numbers), holds more than 100 data records whatever its suffix; a text file is not UTF-8; the payload as the reviewers would see it exceeds 1,000,000 bytes. A notebook's cells, doctest lines and calls with numeric arguments are code, not records. A diff counts per file and per side (the old or the new version, whichever holds more), and its sections for STATE.md, GRAVEYARD.md and the staged PRESTATED specs are exempt, as those files are |
+| `secret_scan` | 26 credential patterns or 6 privileged-file patterns match staged text, sample cells and view definitions included. The patterns cover PEM private-key headers (any PEM label inside PEM framing: letters, digits, dots and hyphens, as in `RSA`, `X9.62 EC` or `ML-DSA-65`; and PKCS#8's unlabelled header, which the spec's `BEGIN .* PRIVATE KEY` read literally would miss: the pattern needs a space on each side of `.*`, and that header has only one, between BEGIN and PRIVATE; code that only describes a header, such as a redaction regex or a format template, does not count), `sk-ant-` / `sk-proj-` keys, bearer tokens, cloud and VCS tokens, JWTs, URL credentials, Kalshi key ids and access headers, exchange account ids (a value with at least three digits, so neither a label such as `mm-quoter-v7` nor the next column of `SELECT trader_id, markout_5s` counts), wallets (not public contracts such as `PROXY_WALLET_FACTORY`) and mnemonics, and CLOB credentials. Key and env filenames count when quoted or written as a path (`"kalshi.key"`, `./prod.env`); a bare `kalshi.key` counts in prose and config files only, since in code `obj.key` and `self.env` are attributes. Findings are redacted. |
+| `holdout_references` | staged text names, opens or globs a sealed path: a literal path, a path split across adjacent or `+`-joined string literals (also across a backslash line continuation or a comment), or a glob that matches a sealed file |
+| `artifact_integrity` | a staged artifact differs from the expected manifest. At prestate-freeze and live-deploy, also when no git is present. At live-deploy, also when the manifest is missing or misses a PRESTATED spec or scorer. Every artifact's sha256 and `git rev-parse HEAD` are recorded. WARN when staged files differ from HEAD, are not in HEAD at all (new, uncommitted) or lie outside the repository; the reviewers are told which. |
+| `baseline_pytest` | the bundle's suite is not green, ran no passing test, or touched the hold-out: it runs under the oven audit hook, and an inotify tripwire on the sealed files catches native or subprocess reads (WARN when the suite is green but the tripwire could not watch every sealed file). Live-deploy also fails without a `[pytest]` table. It runs without the council's credentials (`ANTHROPIC_API_KEY`, `CODEX_API_KEY`, the vault passphrase, ...) and without any variable named like a credential (`*API_KEY*`, `*TOKEN*`, `*SECRET*`, `*PASSWORD*`, ...); `COUNCIL_PYTEST_ENV=NAME,...` lets named variables other than the council's own through. The report lists the withheld names, never their values. Nor can the suite read the keys from the council: they are not in the council's environment block (`/proc/<pid>/environ`), the council is not dumpable, and the suite starts without `CAP_SYS_PTRACE` and, where the kernel has Landlock, in a domain of its own (see [Keys and the processes the council starts](#keys-and-the-processes-the-council-starts)). WARN when a green suite could still have read a key: a credential value left in the council's environment block, a suite that kept `CAP_SYS_PTRACE` outside any Landlock domain, or a council left dumpable. |
+| `prompt_size` | a rendered prompt exceeds 1,250,000 bytes |
 | `prompt_secret_scan`, `prompt_holdout_scan` | the rendered prompts contain a secret or a sealed path |
+| `stage0_error` | Stage 0 could not finish (a staged file the OS will not read, a sealed hold-out that cannot be listed, an internal error): nothing has been shown safe, so the run is blocked like any other violation. A file that is not UTF-8 and a sample DuckDB cannot open are `sample_policy` FAILs instead; a git that fails is an `artifact_integrity` WARN (routine) or FAIL |
 
 The escalation payload is scanned again just before it is sent. A hit aborts the run with exit 1, and nothing
-is sent.
+is sent. Every repair prompt, which quotes the reply it repairs, is scanned the same way, but a flagged one does
+not abort the run: it is not sent, so that reviewer has no valid review (see Review contract), or the judge no
+valid adjudication (exit 3).
+
+What the reviewers see of a sample is a rendering: at most 200 characters per cell, 24,000 per table and 96,000
+per sample file, with the view definitions. The sandbox attaches the whole file read-only. Samples must be
+synthetic or schema-only, as the spec requires. Stage 0 enforces the size, the row count and the secret scan, but
+it cannot tell real rows from synthetic ones: that is the operator's duty.
+
+The reference scan reads text, so it sees the paths written in it. A path assembled at run time from variables
+(`os.path.join(root, name)`) is invisible to it; the audit hook, the tripwire and the sandbox's jail cover what
+actually runs in the council's own processes.
 
 The closed oven works in three layers:
 
@@ -208,11 +231,18 @@ The closed oven works in three layers:
 Every reviewer reply must be one JSON object that passes JSON Schema (draft 2020-12, `additionalProperties:
 false`) and then strict pydantic rules. A reply is parsed as a whole when it is JSON; otherwise the objects in it
 are collected in document order, and a reply holding two different review-shaped objects (a quoted example, a
-draft, an object planted in a staged file) is rejected rather than guessed at. Replies over 2,000,000
-characters, nested deeper than 16 levels, or with more than 50 claims or whitespace-only text are rejected. A
-rejected reply gets exactly one repair round with the validator's errors. What the rejected reply said is still
-read leniently: a repair that changes the verdict, drops a FAIL or NEEDS_ESCALATION flag, or turns a check from
-false to true is reported, and keeps the run off the fast path.
+draft, an object planted in a staged file) is rejected rather than guessed at. So is a reply whose one valid
+object is contradicted by JSON-shaped text around it, such as a malformed draft (which strict parsing skips) that
+gives another verdict, a FAIL or NEEDS_ESCALATION flag the object lacks, or a check as false that the object
+reports true. Replies over 2,000,000 characters, nested deeper than 16 levels, or with more than 50 claims or
+whitespace-only text are rejected. A rejected reply gets exactly one repair round with the validator's errors,
+unless the repair prompt, which quotes the reply, would send a secret or a sealed path back out: then no repair
+is attempted and that reviewer has no valid review. What the rejected reply said is still read leniently: verdicts,
+flags and checks written as key and value in JSON, a Python dict, YAML or Markdown (bold, lists, tables),
+phrasings such as `Verdict - fail` in any case, and every upper-case `FAIL` or `NEEDS_ESCALATION` token. A repair
+that changes the verdict, drops a FAIL or NEEDS_ESCALATION flag, turns a check from false to true, or says an
+upper-case FAIL or NEEDS_ESCALATION fewer times than the rejected reply is reported, and keeps the run off the
+fast path. Lower-case prose with no verdict key (`my verdict would be fail`) is not read.
 
 - `verdict`: `PASS | FAIL | NEEDS_ESCALATION`. PASS needs every required check true and no flagged claim. A
   claim flagged FAIL forces verdict FAIL.
@@ -261,11 +291,31 @@ Only an explicit boolean decides:
   `numpy.bool_`). With no `result`, a run in which at least one `assert` executed and passed confirms, an
   `AssertionError` falsifies, and a run that checked nothing proves nothing.
 
+Some snippets never run, which proves nothing either way. Any snippet that names a sealed path is `blocked`, and
+so is Python that imports outside a short allow-list (numpy, math, statistics, json, datetime ...), or uses a
+banned name (`open`, `eval`, `exec`, `getattr`, `__import__`, `duckdb` ...) or attribute (`system`, `connect`,
+`tofile`, `sys`, `environ`, frame attributes such as `gi_frame` and `f_globals`, introspection modules such as
+`inspect`, `get_type_hints`, `as_strided`, `pickle` ...), or any attribute starting with `_`, whether it is
+read with a dot or through a class pattern (`case object(gi_frame=f)`). A dunder is refused wherever it appears:
+named, defined (`def __array_interface__`), bound by a pattern or spelled inside a string
+(`'{0.__globals__}'.format(f)`). SQL that is not exactly one SELECT is refused before it executes and ends in
+`error`. The prompts list these rules for the reviewers.
+
 Each snippet runs in its own subprocess and process group (`python -I`, scrubbed environment, rlimits, killed
 as a group after the run). The DuckDB connection is read-only, with `memory_limit='2GB'`, `threads=1`,
-external access off and configuration locked. Stdout and stderr are kept as the execution proof; output that
-matches the secret or hold-out scan is withheld, and the parent keeps at most 1 MB of each stream and accepts
-exactly one result line, tagged with a per-run nonce, from a child that exited cleanly.
+external access off and configuration locked. Stdout and stderr are kept as the execution proof, also when the
+snippet times out (the last 8,000 characters of each); output that
+matches the secret or hold-out scan is withheld, whatever status the child reported, and the parent keeps at
+most 1 MB of each stream and accepts exactly one result line, tagged with a per-run nonce, from a child that
+exited cleanly.
+
+At run time the audit hook refuses what the AST cannot see: reading a generator's, coroutine's or traceback's
+frame, and code built at run time (`eval`, `exec`, `compile`, a string annotation that `typing` evaluates, a
+namedtuple or dataclass built by the snippet). Modules that build such classes while they load still import:
+the import system is exempt unless a snippet frame sits between it and the code. These checks close the known
+routes from a snippet to the harness's own state (the nonce, the result line). They cannot make CPython a
+security boundary: a hostile snippet that corrupted the interpreter's memory could still misreport its own
+result, and every proof travels with its code for that reason.
 
 Isolation does not rest on the in-process checks (an AST policy and an audit hook): once numpy and duckdb are
 imported, `ctypes`, `socket` and `duckdb` sit in `sys.modules`, and a snippet that reaches them that way gets past
@@ -298,13 +348,27 @@ account alone:
 - no reply was replayed from a file recorded for a different or unknown prompt;
 - no reply needed a repair that changed its verdict, dropped a flag or turned a check from false to true;
 - each PASS review backs every check it reports true with a flag-`NONE` claim, in a domain that covers that
-  check, whose `file_line` resolves in the staged payload. Every one of its `file_line`s resolves, it reports
-  no automatic-FAIL check (`uses_settle_cw`, `enforces_q10_or_verified_q0`, `fail_closed_guards_intact`) false,
-  and it cites at least one work from the registry;
+  check, whose `file_line` resolves in the staged payload. Every one of its `file_line`s resolves, and it cites
+  at least one work from the registry;
 - between them, the two reviews address all five literature mandates. A claim may say a mandate does not apply,
-  and why.
+  and why;
+- Stage 0 raised no WARN: no declared hold-out, no git HEAD, a hold-out window other than 30 days, or a green
+  baseline suite that the sealed-file tripwire could not fully watch or that could have read the council's keys
+  all go to the judge. Staged files that differ from a known git HEAD, or are not in it, do not count, since the
+  per-file hashes pin the reviewed code.
 
-The decision section of `READ.md` lists every condition that sent the run to the judge.
+Three checks name defects that are an automatic FAIL wherever they are found, required or not: an unweighted
+per-fill mean in place of `settle_cw` (`uses_settle_cw`), fills booked on touch or Q=0 assumed without queue
+telemetry (`enforces_q10_or_verified_q0`), and a bypassed or weakened fail-closed guard
+(`fail_closed_guards_intact`). The prompts tell reviewers to flag the claim that shows such a defect FAIL, which
+forces their verdict to FAIL. A check reported false with no such flag means only that the bundle does not show
+the check holds, not that the defect is there. Outside the required set (`required_metrics`, routine only) it
+does not keep a PASS off the fast path, and READ.md notes that the run did not establish it.
+
+The decision section of `READ.md` lists every condition that sent the run to the judge, under "Sent to the
+judge because:", and any such notes. When the run needed the judge but none was called (`--synth none`, or an
+escalation payload withheld by the outbound scan), the same list is headed "Escalation needed because (judge not
+called):".
 
 ## Escalation and the READ report
 
@@ -342,8 +406,9 @@ the cited code itself, and reports a defect the code shows as its own SUPPORTED 
 - the independent metrics check per reviewer and judge;
 - the reviews;
 - the three adjudication buckets, **Where Reviewers Agree**, **Where Reviewers Disagree & Why** and **Unique
-  Discoveries**. Every item is labeled [Verified], [Supported], [Hypothesis] or [Unknown]. On the fast path the
-  buckets are built deterministically.
+  Discoveries**, under a line that says who built them: the escalation judge, or the council itself
+  (deterministically, no judge) on the fast path and when no judge adjudicated. Every item is labeled
+  [Verified], [Supported], [Hypothesis] or [Unknown].
 - every claim with its sandbox proof;
 - the references;
 - run provenance: models requested and served, prompt hashes, git HEAD, rubric hash;
@@ -374,15 +439,52 @@ sent: if one prompt is flagged, none is sent.
 The reviewer CLIs get an allow-listed environment: `PATH`, `HOME`, locale, terminal, temporary-directory, XDG,
 CA-bundle and proxy variables, plus the provider's own (`CODEX_HOME` and `CODEX_API_KEY` for codex; the Gemini
 and Google Cloud variables for agy). `COUNCIL_CODEX_ENV` / `COUNCIL_AGY_ENV` (comma-separated names) add more,
-but never `ANTHROPIC_API_KEY`, the vault passphrase or the other provider's credentials. In the tests, every
+but never `ANTHROPIC_API_KEY`, Colab's model-proxy token (`MODEL_PROXY_API_KEY`), the vault passphrase or the
+other provider's credentials. In the tests, every
 transport is a fake: a fake
 `google.colab` module, a fake `agy` that prints only on a TTY, a fake `codex` that checks its argv, stdin and
 working directory, and a fake Anthropic client. These paths have not been run against the live services.
 
+### Keys and the processes the council starts
+
+A scrubbed environment is not enough on Linux. A child can read `/proc/<parent pid>/environ`, which holds
+the environment its parent was started with, whatever the parent removed later. On the kernel we measured
+(Linux 6.18), root can read it even without `CAP_SYS_PTRACE`. A child of the same user can often read the
+parent's memory too. So the council keeps the keys away from the children it does not control (the baseline suite, `agy`,
+`codex`) in three ways (`council/envguard.py`, `council/jail.py`):
+
+- **No key in the environment block.** The notebook's `council(...)` hands the keys to the council through a
+  pipe (`envguard.handover`). The council reads them into `os.environ`, which lives in heap memory that
+  `/proc/<pid>/environ` does not show. Started from a terminal with the keys exported, the council first moves
+  them to the heap, then zeroes their values in its own environment block. `os.environ`, `getenv` and its
+  children keep them.
+- **Not dumpable.** The council sets `PR_SET_DUMPABLE` to 0. A process of the same user without
+  `CAP_SYS_PTRACE` can then read neither its memory nor its `/proc` entries.
+- **Confined children.** The suite and both CLIs start through `python -I -S council/jail.py --confine`. The
+  launcher takes `CAP_SYS_PTRACE` out of their bounding, inheritable and ambient sets. Where the kernel has
+  Landlock, it also puts them in a domain of their own, and the kernel then refuses them ptrace access
+  (`/proc/<pid>/mem`, `process_vm_readv`) to every process outside it, root included. That covers the council,
+  the notebook kernel (which holds `COUNCIL_ENV`) and your shell. The domain is a signal scope (Landlock ABI
+  6+), which restricts nothing else. On older ABIs, only the suite gets a domain, one that denies creating
+  block devices and so also stops `mount(2)`; the CLIs, whose own sandboxes may mount, get none. An
+  unprivileged suite gets `no_new_privs` with its domain (setuid programs then gain no privileges).
+
+`python -m council doctor` and the READ provenance report what held. The `baseline_pytest` check records it
+(`confinement`, `council_environ_exposed`, `keys_within_reach`), and each CLI reply records `confinement`. When
+the council holds keys and one of these ways to them stayed open for the suite, `baseline_pytest` is a WARN,
+which keeps the run off the fast path. What this does not cover:
+- A root child keeps its other capabilities, and `CAP_SYS_ADMIN`, `CAP_BPF` or `CAP_SYS_MODULE` reach any
+  memory through the kernel. On Colab everything runs as root, so a suite you do not trust needs a VM of its
+  own.
+- The notebook kernel's own environment block is the one Colab started it with.
+- The CLIs' OAuth state on disk (`~/.codex`, `~/.gemini`) is readable by every process of the user.
+
 ## OAuth vault (`council/colab_bootstrap.py`)
 
 `pack_oauth_vault()` and `unpack_oauth_vault()` keep `~/.codex` and `~/.gemini` on Drive at
-`MyDrive/pm-maker-council/oauth-vault.tar.gz.enc`.
+`MyDrive/pm-maker-council/oauth-vault.tar.gz.enc`. A vault path under `/content/drive` is refused, for packing
+and for reading, while Drive is not mounted there: it would be the VM's own disk, which a runtime reset wipes. A
+path outside it (on the VPS, say) is used as given.
 
 - **Encryption:** Fernet (AES-128-CBC + HMAC-SHA256) under a scrypt-derived key (n=2^15, r=8, p=1), or
   `gpg --symmetric` (AES-256). The passphrase comes from the `COUNCIL_VAULT_PASSPHRASE` secret, falling back to
@@ -398,6 +500,11 @@ working directory, and a fake Anthropic client. These paths have not been run ag
     byte order, BOM or not). Compressed files and archives, which cannot be scanned, are refused.
 
   By default the pack aborts and names them; `skip_refused=True` leaves them out instead.
+- **Left out:** bulky state that is not OAuth state (`sessions`, `log`, `logs`, `tmp`, `cache` and
+  `history.jsonl`, at any depth) is not packed, and `vault pack` lists what it left out. A file over 50 MiB is
+  refused. A vault over 200 MiB in all always aborts the pack, `skip_refused` or not, because unpacking would
+  refuse it. Before the new vault replaces the old one, its archive goes through the same checks as unpacking,
+  so a vault that could not be unpacked never overwrites one that can.
 - **Unpacking:** tries only the method the vault was packed with (`method="fernet"` by default; `"gpg"`, or
   `vault unpack --method gpg`, for a gpg vault), so a file without the council header never reaches gpg.
   A gpg vault counts only if gpg decrypted it with the passphrase and verified its integrity (MDC or AEAD).
@@ -450,6 +557,9 @@ corrected reading:
   states it; the council does not rescore the window.
 - `agy -p PROMPT` is assumed to print its answer when stdout is a terminal. `google.colab.ai` model names depend
   on the Colab plan.
+- `google.colab.ai` in the `python -m council` process relies on colabtools reading its token
+  (`MODEL_PROXY_API_KEY`) and proxy host (`MODEL_PROXY_HOST`) from the environment first, as its source does at
+  the time of writing. The tests check this path against a fake that mirrors that source, not against Colab.
 - Reviewer isolation is the providers' own. `codex exec --sandbox read-only` blocks writes and network for the
   agent's commands but not reads: they can read any file the account can, the sealed hold-out included.
   Reviewer_Alpha (`google.colab.ai`, `agy`) runs with no council sandbox. The hold-out's protection is the
@@ -474,12 +584,14 @@ council/
   bundle.py             council.toml / council.json loader and payload staging
   stage0_gates.py       closed-oven guard, secret/privilege scanner, integrity manifest, baseline pytest
   duckdb_sandbox.py     clean-room read-only DuckDB sandbox (SQL and Python snippets)
-  jail.py               Landlock + seccomp jail the sandbox child applies to itself before a snippet runs
+  jail.py               Landlock + seccomp jail of the sandbox child; launcher that confines the suite and the CLIs
   proc.py               child processes in their own process group, killed with everything they started
+  envguard.py           keys out of the council's environment block (pipe hand-over, in-place scrub), not dumpable
   providers.py          google.colab.ai / agy / codex / Anthropic backends, flock, blind parallel runner
   runner.py             pipeline, claim adjudication, fast path, escalation, guardrails, READ, CLI
   demo.py               synthetic projects, scripted reviewers and judge, network guard
   colab_bootstrap.py    Colab/VPS bootstrap and the encrypted OAuth vault
 notebooks/pm_maker_council.ipynb
 tests/test_council.py
+COUNCIL_SPEC.md           the specification, verbatim; tests read its literals and compare them with the code
 ```

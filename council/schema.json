@@ -4,7 +4,7 @@
   "properties": {
     "verdict": {
       "type": "string",
-      "description": "PASS only if every independent_metrics_check is true and no claim is flagged FAIL or NEEDS_ESCALATION.",
+      "description": "PASS only if every REQUIRED independent_metrics_check (the prompt names them; all six unless it says otherwise) is true and no claim is flagged FAIL or NEEDS_ESCALATION.",
       "enum": [
         "PASS",
         "FAIL",

@@ -29,7 +29,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Callable, Literal
 
 from jsonschema import Draft202012Validator
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, ValidationInfo, model_validator
@@ -145,9 +145,17 @@ MANDATE_DOMAINS: tuple[str, ...] = (
     "adverse_selection_inventory", "queue_priority_fill_realism", "multiple_testing_selection_bias",
     "prediction_market_microstructure", "clustered_dependent_inference")
 
-# Checks whose false value the rubric treats as an automatic FAIL whether or not the bundle requires them:
-# an unweighted per-fill mean as the edge, fill-on-touch or unverified Q=0, a fail-closed guard defaulted open.
-AUTO_FAIL_CHECKS: tuple[str, ...] = ("uses_settle_cw", "enforces_q10_or_verified_q0", "fail_closed_guards_intact")
+# Checks whose defect the rubric treats as an automatic FAIL whether or not the bundle requires the check: an
+# unweighted per-fill mean as the edge, fill-on-touch or unverified Q=0, a fail-closed guard defaulted open. The
+# defect is what fails the run, flagged FAIL in a claim; a check that is false only because the payload cannot show
+# it is not a defect, and fails a run only where the bundle requires that check.
+AUTO_FAIL_DEFECTS: dict[str, str] = {
+    "uses_settle_cw": "the edge is an unweighted per-fill mean instead of settle_cw",
+    "enforces_q10_or_verified_q0": "fills are booked on touch, or Q=0 is assumed without verified queue-position "
+                                   "telemetry",
+    "fail_closed_guards_intact": "a fail-closed guard is bypassed, weakened or defaulted open",
+}
+AUTO_FAIL_CHECKS: tuple[str, ...] = tuple(AUTO_FAIL_DEFECTS)
 
 # The claim domains whose flag-NONE claims can carry the evidence for a check reported true. The prompt asks for
 # such a claim, with a file_line pointing at the implementing code, for every true check; the fast path checks it.
@@ -229,8 +237,9 @@ def reviewer_schema() -> dict:
         "academic_basis": _basis_node(),
     })
     return _obj({
-        "verdict": _str("PASS only if every independent_metrics_check is true and no claim is flagged FAIL or "
-                        "NEEDS_ESCALATION.", VERDICTS),
+        "verdict": _str("PASS only if every REQUIRED independent_metrics_check (the prompt names them; all six "
+                        "unless it says otherwise) is true and no claim is flagged FAIL or NEEDS_ESCALATION.",
+                        VERDICTS),
         "summary": _str("Two to five sentences: what was checked and why the verdict follows."),
         "independent_metrics_check": _metrics_node("you"),
         "epistemic_claims": _arr(claim, f"One to {MAX_CLAIMS} claims; every flagged defect must appear here."),
@@ -266,8 +275,9 @@ def synthesis_schema() -> dict:
         "academic_basis": _basis_node(),
     })
     return _obj({
-        "verdict": _str("FAIL unless every independent_metrics_check below is true and nothing in the buckets "
-                        "blocks the gate.", SYNTHESIS_VERDICTS),
+        "verdict": _str("FAIL unless every REQUIRED independent_metrics_check below (the prompt names them; all six "
+                        "unless it says otherwise) is true and nothing in the buckets blocks the gate.",
+                        SYNTHESIS_VERDICTS),
         "rationale": _str("Three to eight sentences explaining the verdict."),
         "where_reviewers_agree": _arr(agree, "Where Reviewers Agree."),
         "where_reviewers_disagree": _arr(disagree, "Where Reviewers Disagree & Why."),
@@ -578,15 +588,15 @@ def json_depth(obj: Any) -> int:
     return best
 
 
-_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
+_ANSI = re.compile(r"\x1b\[[0-9;?]*+[ -/]*+[@-~]|\x1b\][^\x07\x1b]*+\x07")
 _ENVELOPE_KEYS = ("response", "result", "text", "output", "content", "message")
 REVIEW_KEYS = ("verdict", "independent_metrics_check", "epistemic_claims")
 SYNTHESIS_KEYS = ("verdict", "where_reviewers_agree", "where_reviewers_disagree", "unique_discoveries")
 
 
-def _candidates(text: str) -> list[dict]:
-    """Every top-level JSON object in ``text``, in document order (objects inside code fences included)."""
-    found: list[dict] = []
+def _candidates(text: str) -> list[tuple[dict, int, int]]:
+    """Every top-level JSON object in ``text`` with its span, in document order (code fences included)."""
+    found: list[tuple[dict, int, int]] = []
     dec = json.JSONDecoder(parse_constant=_reject_constant, object_pairs_hook=_no_duplicate_keys)
     i = text.find("{")
     while i != -1:
@@ -596,9 +606,24 @@ def _candidates(text: str) -> list[dict]:
             i = text.find("{", i + 1)
             continue
         if isinstance(obj, dict):
-            found.append(obj)
+            found.append((obj, i, end))
         i = text.find("{", end)
     return found
+
+
+def _contradicting_leftovers(outside: str, obj: dict) -> list[str]:
+    """What the text around the accepted object says against it, read leniently (``loose_review_facts``): a
+    malformed draft that strict parsing skips still counts. A verdict other than the object's, a FAIL or
+    NEEDS_ESCALATION flag the object lacks, or a check reported false that the object reports true."""
+    facts = loose_review_facts(outside)
+    out = [f"another verdict ({v})" for v in facts["verdicts"] if v != obj.get("verdict")]
+    claims = obj.get("epistemic_claims")
+    flags = {c.get("flag") for c in claims if isinstance(c, dict)} if isinstance(claims, list) else set()
+    out += [f"a {f} flag" for f, n in facts["flags"].items() if n and f not in flags]
+    checks = obj.get("independent_metrics_check")
+    checks = checks if isinstance(checks, dict) else {}
+    out += [f"{k} = false" for k in facts["false_checks"] if checks.get(k) is True]
+    return out
 
 
 def _canonical(obj: dict) -> str:
@@ -621,45 +646,130 @@ def extract_json_object(text: str, keys: tuple[str, ...] = REVIEW_KEYS, _depth: 
         whole = strict_json_loads(clean.strip())
     except ReviewParseError:
         whole = None
-    pool = [whole] if isinstance(whole, dict) else _candidates(clean)
-    hits = [o for o in pool if all(k in o for k in keys)]
+    spans = [(whole, 0, len(clean))] if isinstance(whole, dict) else _candidates(clean)
+    hits = [(o, s, e) for o, s, e in spans if all(k in o for k in keys)]
     if hits:
-        distinct = {_canonical(o) for o in hits}
+        distinct = {_canonical(o) for o, _, _ in hits}
         if len(distinct) > 1:
             raise AmbiguousReplyError(
                 f"provider output holds {len(distinct)} different JSON objects with keys {list(keys)}; the reply "
                 "must contain exactly one (no quoted examples, drafts or alternatives)")
-        obj = hits[-1]
+        obj = hits[-1][0]
         if json_depth(obj) > MAX_JSON_DEPTH:
             raise ReviewParseError(f"JSON nesting deeper than {MAX_JSON_DEPTH} levels")
+        outside = clean
+        for _, s, e in sorted(hits, key=lambda h: -h[1]):
+            outside = outside[:s] + "\n" + outside[e:]
+        against = _contradicting_leftovers(outside, obj)
+        if against:     # e.g. a draft with a trailing comma, which strict parsing skipped, said FAIL
+            raise AmbiguousReplyError(
+                "provider output holds, outside the one valid JSON object, text that contradicts it ("
+                + ", ".join(sorted(set(against))) + "); the reply must contain exactly one answer")
         return obj
-    for o in pool:  # provider envelopes such as {"response": "<json string>"}
+    # Provider envelopes such as {"response": "<json string>"}: every one is opened, and the same rules hold as for
+    # a bare reply. Two envelopes with different answers are ambiguous, and so is text around the envelopes (a
+    # malformed draft) that contradicts the answer.
+    found: list[tuple[dict, int, int]] = []
+    for o, s, e in spans:
         for key in _ENVELOPE_KEYS:
             if isinstance(o.get(key), str) and "{" in o[key]:
                 try:
-                    return extract_json_object(o[key], keys, _depth + 1)
+                    found.append((extract_json_object(o[key], keys, _depth + 1), s, e))
                 except AmbiguousReplyError:
                     raise
                 except ReviewParseError:
                     continue
+    if found:
+        distinct = {_canonical(x) for x, _, _ in found}
+        if len(distinct) > 1:
+            raise AmbiguousReplyError(
+                f"provider output holds {len(distinct)} envelopes with different JSON objects with keys "
+                f"{list(keys)}; the reply must contain exactly one")
+        obj = found[-1][0]
+        outside = clean
+        for s, e in sorted({(s, e) for _, s, e in found}, key=lambda se: -se[0]):
+            outside = outside[:s] + "\n" + outside[e:]
+        against = _contradicting_leftovers(outside, obj)
+        if against:
+            raise AmbiguousReplyError(
+                "provider output holds, outside the envelope with the one valid JSON object, text that contradicts "
+                "it (" + ", ".join(sorted(set(against))) + "); the reply must contain exactly one answer")
+        return obj
     raise ReviewParseError(f"no JSON object with keys {list(keys)} found in provider output")
 
 
-_Q = r'\\*"'  # a quote, possibly escaped (a review serialized inside an envelope string)
-_LOOSE_VERDICT = re.compile(_Q + "verdict" + _Q + r"\s*:\s*" + _Q + "(PASS|FAIL|NEEDS_ESCALATION)" + _Q)
-_LOOSE_FLAG = re.compile(_Q + "flag" + _Q + r"\s*:\s*" + _Q + "(FAIL|NEEDS_ESCALATION)" + _Q)
-_LOOSE_METRIC = re.compile(_Q + "(" + "|".join(METRIC_FIELDS) + ")" + _Q + r"\s*:\s*(true|false)\b")
+# All of these run over raw provider output (up to MAX_REPLY_CHARS) inside the council lock, so no input may make
+# them backtrack: the JSON readers' repeats are possessive, and the any-form readers run over normalized text.
+# (A pattern that opens on a run of backslashes starts only at the run's first one, or every position inside a
+# long run would rescan it.)
+_Q = r'\\*+"'  # a quote, possibly escaped, any number of times (a review serialized inside envelope strings)
+_LOOSE_VERDICT = re.compile(r"(?<!\\)" + _Q + "verdict" + _Q + r"\s*+:\s*+" + _Q + "(PASS|FAIL|NEEDS_ESCALATION)"
+                            + _Q)
+_LOOSE_FLAG = re.compile(r"(?<!\\)" + _Q + "flag" + _Q + r"\s*+:\s*+" + _Q + "(FAIL|NEEDS_ESCALATION)" + _Q)
+_LOOSE_METRIC = re.compile(r"(?<!\\)" + _Q + "(" + "|".join(METRIC_FIELDS) + ")" + _Q + r"\s*+:\s*+(true|false)\b")
+# The same facts in any form a reply may take besides JSON: a Python dict, YAML, Markdown (tables, bold, code
+# spans) or prose: "Verdict: FAIL", "| Verdict | **FAIL** |", "**Verdict:** `FAIL`", "verdict => FAIL", "Final
+# verdict (FAIL)", "flag = FAIL", "`uses_settle_cw`: `false`", "uses_settle_cw is false". They read text with
+# quotes (escaped any number of times), backticks, asterisks and table pipes taken out and blanks collapsed, so
+# between a name and its value there is at most a blank, one operator and a blank. A value must end there:
+# "fail-closed", "FAILED" and "PASSing" are words, not values.
+_NORM_ESCAPE = re.compile(r"(?<!\\)\\++[nrt]")
+_NORM_MARK = re.compile(r"""[\\"'`*|]+""")
+_NORM_BLANK = re.compile(r"\s+")
+_OP = r" ?(?:(?:=>|->|[:=\-–—(]|is) ?)?"
+_ANY_VERDICT = re.compile(r"(?<![A-Za-z0-9_])verdict" + _OP + r"(PASS|FAIL|NEEDS_ESCALATION)(?![\w\-])", re.I)
+_ANY_FLAG = re.compile(r"(?<![A-Za-z0-9_])flag" + _OP + r"(FAIL|NEEDS_ESCALATION)(?![\w\-])", re.I)
+_ANY_METRIC = re.compile(r"(?<![A-Za-z0-9_])(" + "|".join(METRIC_FIELDS) + ")" + _OP + r"(true|false)(?![\w\-])",
+                         re.I)
+# A table cell, a code span or a sentence can say FAIL without naming a verdict or a flag ("| 3 | fees | FAIL |"):
+# upper-case tokens are counted as well.
+_FAIL_TOKEN = re.compile(r"(?<![\w\-])(FAIL|NEEDS_ESCALATION)(?![\w\-])")
+_CONTEXT_CHARS = 32
 
 
-def loose_review_facts(text: str) -> dict[str, Any]:
+def normalize_reply(text: str) -> str:
+    """The words of a reply however it was serialized (JSON, JSON inside envelope strings, YAML, Markdown, prose):
+    escapes, quotes, backticks, emphasis and table pipes out, blanks collapsed."""
+    t = _NORM_ESCAPE.sub(" ", _ANSI.sub("", text[:MAX_REPLY_CHARS]))
+    return _NORM_BLANK.sub(" ", _NORM_MARK.sub(" ", t))
+
+
+def reply_occurrences(text: str) -> dict[str, list[tuple[str, str]]]:
+    """Every verdict, flag and metric reading in ``text`` (a name, at most one operator, a value), however the reply
+    was serialized, each with the words just before it (so a sentence a repair kept can be told from one it
+    dropped), and every upper-case FAIL / NEEDS_ESCALATION token. Prose that puts other words between the name and
+    the value ("my verdict would be fail") holds no reading."""
+    t = normalize_reply(text)
+
+    def occ(rx: re.Pattern, value: Callable[[re.Match], str]) -> list[tuple[str, str]]:
+        return [(value(m), t[max(0, m.start() - _CONTEXT_CHARS):m.start()].lower() + m.group(0).lower())
+                for m in rx.finditer(t)]
+
+    return {"verdict": occ(_ANY_VERDICT, lambda m: m.group(1).upper()),
+            "flag": occ(_ANY_FLAG, lambda m: m.group(1).upper()),
+            "metric": occ(_ANY_METRIC, lambda m: f"{m.group(1).lower()}={m.group(2).lower()}"),
+            "token": [(m.group(1), "") for m in _FAIL_TOKEN.finditer(t)]}
+
+
+def loose_review_facts(text: str, *, any_form: bool = False) -> dict[str, Any]:
     """What a reply said, read leniently with regexes over the raw text, so that a truncated, malformed or
     ambiguous reply still counts: every verdict it gave, how many claims it flagged FAIL / NEEDS_ESCALATION, and
-    every metric check it reported false. Used to keep a repair round from silently dropping a FAIL."""
-    clean = _ANSI.sub("", text[:MAX_REPLY_CHARS])
-    flags = _LOOSE_FLAG.findall(clean)
-    return {"verdicts": sorted(set(_LOOSE_VERDICT.findall(clean))),
+    every metric check it reported false. Used to keep a repair round from silently dropping a FAIL.
+
+    By default only JSON-shaped facts count (``"verdict": "FAIL"``). With ``any_form``, a Python dict, YAML,
+    Markdown or prose counts too (:func:`reply_occurrences`)."""
+    if any_form:
+        occ = reply_occurrences(text)
+        verdicts = [v for v, _ in occ["verdict"]]
+        flags = [v for v, _ in occ["flag"]]
+        metrics = [tuple(v.split("=")) for v, _ in occ["metric"]]
+    else:
+        clean = _ANSI.sub("", text[:MAX_REPLY_CHARS])
+        verdicts, flags, metrics = _LOOSE_VERDICT.findall(clean), _LOOSE_FLAG.findall(clean), _LOOSE_METRIC.findall(
+            clean)
+    return {"verdicts": sorted(set(verdicts)),
             "flags": {f: flags.count(f) for f in ("FAIL", "NEEDS_ESCALATION")},
-            "false_checks": sorted({k for k, v in _LOOSE_METRIC.findall(clean) if v == "false"})}
+            "false_checks": sorted({k for k, v in metrics if v == "false"})}
 
 
 # --------------------------------------------------------------------------- validation (both layers)

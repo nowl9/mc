@@ -26,18 +26,20 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import textwrap
 import unicodedata
 from dataclasses import dataclass
 from typing import Any, Iterable
 
 from .bundle import Payload
 from .citations import FAMILIES, REGISTRY
-from .duckdb_sandbox import ALLOWED_IMPORT_ROOTS, SANDBOX_MEMORY_LIMIT, SANDBOX_THREADS, SANDBOX_TIMEOUT_S
-from .schemas import (AUTO_FAIL_CHECKS, BOOTSTRAP_RESAMPLES, DOMAINS, HALF_WINDOW_DAYS, HOLDOUT_DAYS, MAX_CLAIMS,
-                      METRIC_CHECKS, METRIC_EVIDENCE_DOMAINS, METRIC_FIELDS, MOVE_G_Z_MAX, OUTCOME_CHECKS, OUTCOME_RULES,
+from .duckdb_sandbox import (ALLOWED_IMPORT_ROOTS, BANNED_ATTRS, BANNED_NAMES, SANDBOX_MEMORY_LIMIT, SANDBOX_THREADS,
+                             SANDBOX_TIMEOUT_S)
+from .schemas import (AUTO_FAIL_CHECKS, AUTO_FAIL_DEFECTS, BOOTSTRAP_RESAMPLES, DOMAINS, HALF_WINDOW_DAYS,
+                      HOLDOUT_DAYS, MAX_CLAIMS, METRIC_CHECKS, METRIC_EVIDENCE_DOMAINS, METRIC_FIELDS, MOVE_G_Z_MAX, OUTCOME_CHECKS, OUTCOME_RULES,
                       Q_CONSERVATIVE, REVIEWERS, SCHEMA_VERSION, UNKNOWN_BASIS, reviewer_schema, synthesis_schema)
 
-PROMPT_VERSION = "pm-maker-council-prompts/2.2"
+PROMPT_VERSION = "pm-maker-council-prompts/2.3"
 
 # The staged payload is written by the party under audit, and the reviews by other models: both are evidence, never
 # instructions (a planted "verdict" or "ignore the rules above" must not steer anyone).
@@ -366,7 +368,9 @@ def render_metrics(required: tuple[str, ...], gate: str = "routine") -> str:
            "(code, PRESTATED spec, scorer, samples). Unverifiable means false."]
     for k in METRIC_FIELDS:
         tag = "REQUIRED" if k in required else "reported, not required for this bundle"
-        auto = " False is an automatic FAIL, required or not." if k in AUTO_FAIL_CHECKS else ""
+        auto = (f" If it is false because {AUTO_FAIL_DEFECTS[k]}, that is an automatic FAIL, required or not: flag "
+                "the claim that shows it FAIL. False only because the payload cannot show it is no defect and fails "
+                "the run only where the check is REQUIRED." if k in AUTO_FAIL_CHECKS else "")
         out.append(f"  - {k} ({tag}): {METRIC_CHECKS[k]}{auto} Evidence domain(s): "
                    f"{', '.join(METRIC_EVIDENCE_DOMAINS[k])}.")
     out.append(f"  OUTCOME CHECKS ({', '.join(OUTCOME_CHECKS)}) at gate {gate}: {OUTCOME_RULES[gate]}")
@@ -416,6 +420,12 @@ CITATION_RULES = f"""ACADEMIC BASIS (every claim carries at least one entry):
 def snippet_rules(aliases: Iterable[str]) -> str:
     names = ", ".join(f"`{a}`" for a in aliases) or "(none: this bundle attaches no samples)"
     imports = ", ".join(sorted(ALLOWED_IMPORT_ROOTS))
+    blocked = textwrap.fill(
+        "Blocked WITHOUT RUNNING, so it proves nothing: a snippet (SQL or Python) that names a sealed hold-out "
+        "path, and Python that uses any of the names " + ", ".join(sorted(n for n in BANNED_NAMES if not
+                                                                         n.startswith("__")))
+        + ", or an attribute named " + ", ".join(sorted(BANNED_ATTRS)) + ", or one starting with \"_\".",
+        width=114, initial_indent="  - ", subsequent_indent="    ")
     return f"""REPRODUCTION SNIPPETS (reproduction_sql_or_py):
   - Leave it "" when the claim cannot be tested on the samples (then the claim cannot end VERIFIED).
   - Prefer SQL. Exactly ONE SELECT statement whose first column of the first row is a BOOLEAN: TRUE = confirmed,
@@ -424,8 +434,10 @@ def snippet_rules(aliases: Iterable[str]) -> str:
   - Python: you get `con` (a read-only DuckDB connection with the samples attached), `np` and `math`. Set
     `result` to a bool (True = confirmed, False = falsified) or assert the claim (a failed assert falsifies; at
     least one assert must actually run). Numbers, NaN, arrays and strings prove nothing. Imports only from:
-    {imports}. No files, network, subprocesses, dunders, open, eval or exec. Python runs only where the kernel
-    jail (Landlock) is available; elsewhere it is refused, so SQL is the portable choice.
+    {imports}. No files, network, subprocesses, dunders (not even spelled in a string) or code built at run time
+    (eval, exec, namedtuple or dataclass construction, string annotations: refused as they run). Python runs only
+    where the kernel jail (Landlock) is available; elsewhere it is refused, so SQL is the portable choice.
+{blocked}
   - Sandbox: read-only, SET memory_limit='{SANDBOX_MEMORY_LIMIT}', SET threads={SANDBOX_THREADS}, a {SANDBOX_TIMEOUT_S:g}-second wall
     clock, external access disabled (read_parquet, read_csv, COPY, ATTACH and HTTP all fail). Only the samples
     are reachable, never the sealed hold-out or raw tapes. Samples are attached as: {names}; query them as
@@ -475,7 +487,7 @@ class RunContext:
     gate: str
     required: tuple[str, ...]
     git_head: str | None
-    git_dirty: bool | None
+    git_status: str | None    # how the staged files stand against HEAD (stage0_gates.git_status_note)
     holdout_files: int
     holdout_bytes: int
     holdout_window: tuple[str, str] | None
@@ -483,8 +495,7 @@ class RunContext:
 
     def render(self) -> str:
         head = self.git_head or "unknown (not a git checkout)"
-        dirty = "" if self.git_dirty is None else (" (working tree has uncommitted changes)" if self.git_dirty
-                                                   else " (clean)")
+        dirty = f" ({self.git_status})" if self.git_head and self.git_status else ""
         window = (f"{self.holdout_window[0]} to {self.holdout_window[1]} inclusive"
                   if self.holdout_window else "not declared in the bundle")
         return "\n".join([

@@ -5,16 +5,57 @@ launcher (``codex``) that starts the native binary, leaves grandchildren running
 after the council gave up (and released its provider lock), or keep reading files after Stage 0 stopped watching.
 :func:`run_group` starts the child in a new session and kills the whole process group on timeout and after the
 child exits. A grandchild that starts its own session escapes the group; nothing short of a container stops that.
+
+:func:`confined` starts a child through :mod:`council.jail`'s launcher, which keeps it out of other processes'
+memory: no ``CAP_SYS_PTRACE`` and, where the kernel has Landlock, a domain of its own.
 """
 
 from __future__ import annotations
 
 import collections
+import contextlib
+import json
 import os
 import signal
 import subprocess
+import sys
+import tempfile
 import threading
-from typing import Any, Sequence
+from pathlib import Path
+from typing import Any, Callable, Iterator, Sequence
+
+
+@contextlib.contextmanager
+def confined(cmd: Sequence[str], *, landlock: str = "scope",
+             no_new_privs: bool = False) -> Iterator[tuple[list[str], Callable[[], dict]]]:
+    """Yield ``(command, status)``: ``command`` runs ``cmd`` through ``python -I -S council/jail.py --confine``,
+    which drops CAP_SYS_PTRACE and enters a Landlock domain (:func:`council.jail.confine_child`, with
+    ``landlock`` and ``no_new_privs``), then execs ``cmd`` with the same environment and process. Call
+    ``status()`` once the child has ended: it returns what the launcher applied. Off Linux, or with no launcher
+    file, ``command`` is ``cmd`` itself and ``status()`` says so."""
+    from . import jail
+
+    launcher = Path(jail.__file__)
+    if not sys.platform.startswith("linux") or not sys.executable or not launcher.is_file():
+        yield list(cmd), lambda: {"errors": ["children are not confined on this platform"]}
+        return
+    fd, path = tempfile.mkstemp(prefix="council-confine-", suffix=".json")
+    os.close(fd)
+
+    def status() -> dict:
+        try:
+            text = Path(path).read_text(encoding="utf-8")
+            st = json.loads(text) if text.strip() else None
+        except (OSError, ValueError):
+            st = None
+        return st if isinstance(st, dict) else {"errors": ["the launcher reported nothing (it did not run)"]}
+
+    cfg = json.dumps({"landlock": landlock, "no_new_privs": no_new_privs, "status": path})
+    try:
+        yield [sys.executable, "-I", "-S", str(launcher), "--confine", cfg, "--", *cmd], status
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
 
 
 def kill_group(proc: subprocess.Popen) -> None:

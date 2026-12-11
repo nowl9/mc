@@ -2,8 +2,9 @@
 
 In a notebook cell::
 
-    from council.colab_bootstrap import bootstrap, mount_drive, unpack_oauth_vault, pack_oauth_vault
-    bootstrap()                  # install missing deps, export CLI keys from Colab secrets, report tools
+    from council.colab_bootstrap import bootstrap, council_env, mount_drive, unpack_oauth_vault, pack_oauth_vault
+    bootstrap()                  # install missing deps; report secrets (never exported) and tools
+    env, _ = council_env()       # the secrets and google.colab.ai's token, for the `python -m council` process
     mount_drive()                # /content/drive
     unpack_oauth_vault()         # restore ~/.codex and ~/.gemini from Drive (if a vault exists)
     ...                          # codex login / agy login once, if needed
@@ -15,14 +16,19 @@ derived with scrypt from a passphrase read from Colab ``userdata``
 (``COUNCIL_VAULT_PASSPHRASE``, falling back to the environment), or
 ``gpg --symmetric`` (AES-256) as the alternative. It is written atomically with
 mode 0600 to ``/content/drive/MyDrive/pm-maker-council/oauth-vault.tar.gz.enc``
-by default. Packing strictly REFUSES ``.pem``, ``.key`` and ``.env`` files,
+by default; a path under ``/content/drive`` is refused while Drive is not
+mounted there (it would be the VM's disk). Bulky non-OAuth state (``sessions``,
+``log``, ``logs``, ``tmp``, ``cache``, ``history.jsonl``) is left out and
+listed. Packing strictly REFUSES ``.pem``, ``.key`` and ``.env`` files,
 other private-key containers and credential stores (Stage 0's file-name rule,
 backup copies such as ``app.env.bak`` or ``id_ed25519.old`` included), any
 path through a trading venue or wallet directory, and trading credentials by
 content: every byte of every packed file is scanned, as UTF-8 and as
 UTF-16/32 (NULs dropped), and compressed files or archives, which cannot be
 scanned, are refused. By default the pack aborts and names them;
-``skip_refused=True`` leaves them out instead. Symlinks, devices and FIFOs are
+``skip_refused=True`` leaves them out instead, but a vault over 200 MiB always
+aborts the pack, and the archive passes unpacking's checks before it replaces
+the old vault. Symlinks, devices and FIFOs are
 never archived. Unpacking tries only the method the vault was packed with
 (Fernet unless you say gpg), accepts a gpg vault only if gpg decrypted it with
 the passphrase and verified its integrity (a plaintext packet is refused),
@@ -66,12 +72,16 @@ REQUIREMENTS: dict[str, str] = {
     "pytest": "pytest>=8.0",
 }
 # Colab secrets the council process needs. google.colab.userdata answers only inside the notebook kernel, and the
-# notebook runs the council as a child process (`python -m council`), so the kernel reads them and passes them in
-# that child's environment only (council_env); nothing is exported to the kernel's own os.environ. Inside the
-# council, ANTHROPIC_API_KEY reaches only the judge (the reviewer CLIs get an allow-listed environment without it)
-# and CODEX_API_KEY only codex exec; the baseline tests get neither. OPENAI_API_KEY is not read: codex exec
-# ignores it.
-COUNCIL_SECRET_NAMES = ("ANTHROPIC_API_KEY", "CODEX_API_KEY")
+# notebook runs the council as a child process (`python -m council`), so the kernel reads them (council_env) and
+# hands them to that child through a pipe (council.envguard.handover): they never enter its environment block,
+# which /proc/<pid>/environ would show its own children. Nothing is exported to the kernel's own os.environ.
+# Inside the council, ANTHROPIC_API_KEY reaches only the judge (the reviewer CLIs get an allow-listed environment
+# without it) and CODEX_API_KEY only codex exec; the baseline tests get neither. OPENAI_API_KEY is not read:
+# codex exec ignores it. MODEL_PROXY_API_KEY is Colab's own token for google.colab.ai (Reviewer_Alpha), not a
+# secret you add: colabtools reads it from os.environ, or else from userdata, which a child process cannot reach,
+# so the kernel reads it here and google.colab.ai inside the council finds it in os.environ. No reviewer CLI or
+# test gets it in its environment, and none can read the council's memory or environment block (envguard, jail).
+COUNCIL_SECRET_NAMES = ("ANTHROPIC_API_KEY", "CODEX_API_KEY", "MODEL_PROXY_API_KEY")
 CODEX_NPM_PACKAGE = "@openai/codex"
 
 VAULT_DIRS = (".codex", ".gemini")
@@ -166,22 +176,32 @@ def council_env(names: tuple[str, ...] = COUNCIL_SECRET_NAMES,
                 base: dict[str, str] | None = None) -> tuple[dict[str, str], dict[str, str]]:
     """The environment for a ``python -m council`` child started from the notebook: ``base`` (default
     ``os.environ``) plus the named Colab secrets, read here in the kernel, where ``google.colab.userdata`` answers.
-    A name already in ``base`` keeps its value. Returns (env, status); ``os.environ`` itself is not changed."""
+    COUNCIL_SPEC section 1 reads the key from ``userdata`` with ``os.environ`` as the fallback, so a Colab secret
+    replaces a value ``base`` already holds, and ``base`` keeps a name only where the secret is absent. Returns
+    (env, status); ``os.environ`` itself is not changed."""
     env = dict(os.environ if base is None else base)
-    missing = tuple(n for n in names if not env.get(n))
-    values, status = read_colab_secrets(missing) if missing else ({}, {})
-    env.update(values)
-    return env, {n: status.get(n, "already set") for n in names}
+    values, status = read_colab_secrets(tuple(names))
+    out: dict[str, str] = {}
+    for n in names:
+        if n in values:
+            out[n] = "loaded" if not env.get(n) else (
+                "loaded (the environment held a different value; the Colab secret wins)" if env[n] != values[n]
+                else "loaded")
+            env[n] = values[n]
+        else:
+            out[n] = "already set (os.environ fallback)" if env.get(n) else status.get(n, "absent")
+    return env, out
 
 
 def tool_status(env: dict[str, str] | None = None) -> dict[str, Any]:
     """What this machine offers. ``env``: the environment the council will run with (default ``os.environ``);
     in the notebook, ``COUNCIL_ENV``. Only names and states are reported, never a secret's value."""
+    from . import envguard
     from .duckdb_sandbox import DuckDBSandbox
     from .providers import AnthropicSynthesizer, CodexBackend, ColabAIBackend, provider_lock_dir, resolve_anthropic_key
 
     env = dict(os.environ) if env is None else env
-    colab_ok, colab_why = ColabAIBackend().available()
+    colab_ok, colab_why = ColabAIBackend().available(env)     # as the council process will see it
     synth = AnthropicSynthesizer(api_key=resolve_anthropic_key(env)[0])
     synth_ok, synth_why = synth.available()
     _, key_source = resolve_anthropic_key(env)
@@ -200,7 +220,22 @@ def tool_status(env: dict[str, str] | None = None) -> dict[str, Any]:
         "gpg": shutil.which("gpg") or "not on PATH (Fernet vault still works)",
         "flock": shutil.which("flock") or "not on PATH (fcntl locks still work)",
         "sandbox jail": DuckDBSandbox.jail_status(),
+        "process guard": envguard.describe(envguard.STATUS),
+        "child launcher": _child_confinement(),
     }
+
+
+def _child_confinement() -> str:
+    """How the baseline suite and the reviewer CLIs would start here: the launcher, run once on this Python."""
+    from .jail import describe_child
+    from .proc import confined, run_group
+
+    try:
+        with confined([sys.executable, "-I", "-S", "-c", "pass"], landlock="any", no_new_privs=True) as (cmd, st):
+            run_group(cmd, timeout=30)
+            return describe_child(st())
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"launcher failed: {exc}"
 
 
 def install_codex_cli() -> str:
@@ -241,7 +276,7 @@ def bootstrap(*, install_missing: bool = True, load_secrets: bool = True, instal
         print(f"  requirements: {'all present' if not missing else 'MISSING ' + ', '.join(missing)}")
         for name, st in secrets_status.items():
             print(f"  secret {name:<18} {st}" + (" (passed to the council process only: council_env())"
-                                                  if st == "loaded" else ""))
+                                                  if st.startswith("loaded") else ""))
         if codex:
             print(f"  codex CLI install: {codex}")
         for tool, st in status["tools"].items():
@@ -402,8 +437,13 @@ def plan_vault(home: Path | str | None = None, *, dirs: tuple[str, ...] = VAULT_
                 plan.files.append((p, rel))
                 plan.total_bytes += st.st_size
     if plan.total_bytes > VAULT_TOTAL_MAX:
-        plan.refused.append(f"vault would hold {plan.total_bytes} bytes (> {VAULT_TOTAL_MAX})")
+        plan.refused.append(_too_large(plan.total_bytes))
     return plan
+
+
+def _too_large(total: int) -> str:
+    return (f"vault would hold {total} bytes (> {VAULT_TOTAL_MAX}), more than unpacking accepts; skip_refused does "
+            "not apply: leave bulky directories out with exclude=")
 
 
 # =========================================================================== OAuth vault: crypto
@@ -502,6 +542,23 @@ def decrypt_gpg(blob: bytes, passphrase: str) -> bytes:
         return dst.read_bytes()
 
 
+def _require_drive(path: Path) -> None:
+    """COUNCIL_SPEC section 1 keeps the vault on mounted Google Drive. A path under the mount point while Drive is
+    not mounted there is the VM's own disk, which a runtime reset wipes: refuse it, for packing and for reading."""
+    mount = Path(DRIVE_MOUNT)
+    if os.path.ismount(mount):
+        return
+    mounts = {mount, Path(os.path.realpath(mount))}
+    # as written and with every symlink resolved (an alias such as /mydrive -> /content/drive/MyDrive); POSIX keeps
+    # a leading '//', which names the same place as '/'
+    for text in (os.path.abspath(path), os.path.realpath(path)):
+        p = Path("/" + text.lstrip("/"))
+        if any(p == m or m in p.parents for m in mounts):
+            raise VaultError(f"Google Drive is not mounted at {mount}, so {path} would be on the VM's local disk, "
+                             f"which does not outlive the runtime: run mount_drive() first, or pass a path outside "
+                             f"{mount}")
+
+
 def _atomic_write(dest: Path, data: bytes) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
@@ -539,19 +596,30 @@ def _tar_bytes(plan: VaultPlan) -> bytes:
 def pack_oauth_vault(dest: Path | str = DEFAULT_VAULT_PATH, *, home: Path | str | None = None,
                      passphrase: str | None = None, method: str = "fernet", skip_refused: bool = False,
                      dirs: tuple[str, ...] = VAULT_DIRS, exclude: tuple[str, ...] = DEFAULT_EXCLUDES) -> dict:
-    """Encrypt ~/.codex and ~/.gemini to ``dest``. Raises VaultRefused if a refused file is present."""
+    """Encrypt ~/.codex and ~/.gemini to ``dest``. Raises VaultRefused if a refused file is present (with
+    ``skip_refused``, refused files are left out, but a vault over VAULT_TOTAL_MAX is still refused), and VaultError
+    if ``dest`` is under /content/drive (as written or through a symlink) while Google Drive is not mounted there,
+    if the archive fails the checks unpacking applies, or if ``dest`` cannot be written. The old vault is replaced
+    only by one that passed."""
     if method not in ("fernet", "gpg"):
         raise VaultError("method must be fernet or gpg")
+    dest = Path(dest).expanduser()
+    _require_drive(dest)
     plan = plan_vault(home, dirs=dirs, exclude=exclude)
+    if plan.total_bytes > VAULT_TOTAL_MAX:        # never skippable: unpacking would refuse the whole vault
+        raise VaultRefused([_too_large(plan.total_bytes)])
     if plan.refused and not skip_refused:
         raise VaultRefused(plan.refused)
     if not plan.files:
         raise VaultError("nothing to pack: no files under " + ", ".join(f"~/{d}" for d in dirs))
     pw = vault_passphrase(passphrase)
     tar = _tar_bytes(plan)
+    _tar_entries(tar, dirs)       # the checks unpacking applies: a vault it would refuse never replaces a good one
     blob = encrypt_fernet(tar, pw) if method == "fernet" else encrypt_gpg(tar, pw)
-    dest = Path(dest).expanduser()
-    _atomic_write(dest, blob)
+    try:
+        _atomic_write(dest, blob)
+    except OSError as exc:
+        raise VaultError(f"cannot write the vault to {dest}: {exc.strerror or exc}") from None
     return {"dest": str(dest), "method": method, "files": len(plan.files), "bytes": plan.total_bytes,
             "encrypted_bytes": len(blob), "refused_left_out": plan.refused, "excluded": plan.excluded,
             "missing": plan.missing}
@@ -591,9 +659,14 @@ def _vault_entries(src: Path | str, passphrase: str | None, method: str,
     links or devices, no duplicates), sizes (checked as the archive is read), and the packing refusal rules on each
     member's path AND content, so a vault cannot restore what pack_oauth_vault would have refused."""
     src = Path(src).expanduser()
+    _require_drive(src)
     if not src.is_file():
         raise VaultError(f"no vault at {src}")
-    data = _decrypt(src.read_bytes(), vault_passphrase(passphrase), method)
+    return _tar_entries(_decrypt(src.read_bytes(), vault_passphrase(passphrase), method), dirs)
+
+
+def _tar_entries(data: bytes, dirs: tuple[str, ...]) -> list[tuple[tuple[str, ...], tarfile.TarInfo, bytes | None]]:
+    """The members of a vault's (decrypted) archive, each checked; raises VaultError on the first that fails."""
     entries: list[tuple[tuple[str, ...], tarfile.TarInfo, bytes | None]] = []
     seen: set[tuple[str, ...]] = set()
     total = 0
@@ -747,6 +820,8 @@ def vault_cli(args: argparse.Namespace) -> int:
                   f"{rep['encrypted_bytes']} bytes encrypted)")
             for r in rep["refused_left_out"]:
                 print(f"  left out (refused): {r}")
+            for r in rep["excluded"]:
+                print(f"  left out (default exclude, not OAuth state): {r}")
             return 0
         if args.vault_cmd == "unpack":
             rep = unpack_oauth_vault(args.src or DEFAULT_VAULT_PATH, home=args.home, overwrite=args.overwrite,

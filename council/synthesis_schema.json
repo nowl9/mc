@@ -4,7 +4,7 @@
   "properties": {
     "verdict": {
       "type": "string",
-      "description": "FAIL unless every independent_metrics_check below is true and nothing in the buckets blocks the gate.",
+      "description": "FAIL unless every REQUIRED independent_metrics_check below (the prompt names them; all six unless it says otherwise) is true and nothing in the buckets blocks the gate.",
       "enum": [
         "PASS",
         "FAIL"

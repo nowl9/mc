@@ -7,7 +7,18 @@ against ``council/schema.json`` -> clean-room read-only DuckDB sandbox for every
 zero-API fast path or Anthropic escalation judge (claude-sonnet-4-6 routine, claude-opus-4-6 forced for
 prestate-freeze and live-deploy) -> READ report.
 
-Entry points: ``python -m council --help`` and :func:`council.runner.run_council`.
+Entry points: ``python -m council --help`` (or ``pm-council``) and :func:`council.runner.run_council`.
 """
 
 __version__ = "2.0.0"
+
+
+def cli() -> int:
+    """``python -m council`` and ``pm-council``: :func:`council.envguard.guard_process` first (credentials out of
+    this process's environment block, the process non-dumpable), then :func:`council.runner.main`."""
+    from .envguard import guard_process
+
+    guard_process()
+    from .runner import main
+
+    return main()

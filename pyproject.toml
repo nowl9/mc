@@ -24,7 +24,7 @@ dependencies = [
 dev = ["nbformat>=5.9", "ruff>=0.6"]
 
 [project.scripts]
-pm-council = "council.runner:main"
+pm-council = "council:cli"
 
 [tool.setuptools]
 packages = ["council"]

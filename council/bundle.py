@@ -8,7 +8,7 @@ allows into a prompt:
 * ``diffs``        unified diffs under review,
 * ``prestated``    PRESTATED specs (pre-registered hypotheses and pass bars),
 * ``scorers``      scorer scripts,
-* ``samples``      DuckDB sample databases, every table and view <= 100 rows,
+* ``samples``      DuckDB sample databases, <= 100 rows in all their tables and views together (every schema),
 * ``state_md``     STATE.md (<= 40,000 bytes),
 * ``graveyard_md`` GRAVEYARD.md,
 
@@ -276,6 +276,10 @@ class SampleFile:
     size: int
     tables: list[SampleTable] = field(default_factory=list)
     error: str | None = None
+    macros: list[tuple[str, str]] = field(default_factory=list)   # stored (table) macros: name, definition
+    # Every table, column and macro name, view and macro definition and cell value (as column=value), unclipped:
+    # Stage 0's secret and hold-out scanners read it in full. It is never rendered into a prompt.
+    full_text: str = ""
 
     @property
     def label(self) -> str:
@@ -295,6 +299,8 @@ class SampleFile:
                 lines.append(f"  error: {t.error}")
             elif t.rows_text:
                 lines.extend("  " + ln for ln in t.rows_text.splitlines())
+        for name, definition in self.macros:
+            lines.append(f"MACRO {self.alias}.{_clip(name)}: {_clip(definition.strip(), SAMPLE_VIEW_SQL_MAX_CHARS)}")
         text = "\n".join(lines)
         if len(text) > SAMPLE_RENDER_MAX_CHARS:
             text = (text[:SAMPLE_RENDER_MAX_CHARS]
@@ -311,6 +317,12 @@ class Payload:
         """Every text that may reach a prompt, keyed by a stable label."""
         out = {f.label: f.text for f in self.files}
         out.update({s.label: s.render() for s in self.samples})
+        return out
+
+    def scan_texts(self) -> dict[str, str]:
+        """``texts()`` plus every sample's full contents, unclipped. For Stage 0's scanners; never a prompt."""
+        out = self.texts()
+        out.update({f"{s.label} (all contents)": s.full_text for s in self.samples if s.full_text})
         return out
 
     def artifacts(self) -> list[tuple[str, str, str, int]]:
@@ -389,8 +401,15 @@ def _render_rows(cols: list[str], rows: list[tuple]) -> str:
     return "\n".join(lines)
 
 
+def _scan_value(v: Any) -> str:
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        return bytes(v).decode("utf-8", errors="replace")
+    return v if isinstance(v, str) else str(v)
+
+
 def inspect_sample(rel: str, path: Path, alias: str) -> SampleFile:
-    """Describe one sample DB through a hardened read-only connection (tables, views, <=100 rows each)."""
+    """Describe one sample DB through a hardened read-only connection: tables, views (<=100 rows rendered each,
+    within the render limits) and stored macros, plus the unclipped contents Stage 0 scans."""
     sf = SampleFile(rel=rel, path=path, alias=alias, sha256=sha256_file(path), size=path.stat().st_size)
     try:
         con = hardened_connection([(alias, path)])
@@ -398,25 +417,43 @@ def inspect_sample(rel: str, path: Path, alias: str) -> SampleFile:
         sf.error = f"{type(exc).__name__}: {str(exc).splitlines()[0][:200]}"
         return sf
     try:
+        # Every schema, not only main: a staging schema left in the file (raw.fills beside a trimmed main.fills) is
+        # attached in the sandbox with the rest, so it is counted, rendered and scanned like any other object.
         objs = con.execute(
-            "SELECT table_name, table_type FROM information_schema.tables "
-            "WHERE table_catalog = ? ORDER BY table_name", [alias]).fetchall()
-        views = dict(con.execute(
-            "SELECT view_name, sql FROM duckdb_views() WHERE database_name = ? AND NOT internal", [alias]).fetchall())
-        for name, ttype in objs:
+            "SELECT table_schema, table_name, table_type FROM information_schema.tables "
+            "WHERE table_catalog = ? ORDER BY table_schema, table_name", [alias]).fetchall()
+        views = {(s, n): sql for s, n, sql in con.execute(
+            "SELECT schema_name, view_name, sql FROM duckdb_views() WHERE database_name = ? AND NOT internal",
+            [alias]).fetchall()}
+        sf.macros = [(str(n) if s == "main" else f"{s}.{n}", str(d or "")) for s, n, d in con.execute(
+            "SELECT schema_name, function_name, macro_definition FROM duckdb_functions() WHERE database_name = ? "
+            "AND NOT internal AND function_type IN ('macro', 'table_macro') ORDER BY schema_name, function_name",
+            [alias]).fetchall()]
+        full: list[str] = [f"MACRO {n}: {d}" for n, d in sf.macros]
+        for schema, name, ttype in objs:
             kind = "VIEW" if "VIEW" in ttype.upper() else "TABLE"
             cols = con.execute(
-                "SELECT column_name, data_type FROM information_schema.columns "
-                "WHERE table_catalog = ? AND table_name = ? ORDER BY ordinal_position", [alias, name]).fetchall()
-            t = SampleTable(name=f"{alias}.{name}", kind=kind, columns=[(c, d) for c, d in cols], row_count=None,
-                            rows_text="", view_sql=views.get(name))
+                "SELECT column_name, data_type FROM information_schema.columns WHERE table_catalog = ? "
+                "AND table_schema = ? AND table_name = ? ORDER BY ordinal_position", [alias, schema, name]).fetchall()
+            label = name if schema == "main" else f"{schema}.{name}"
+            t = SampleTable(name=f"{alias}.{label}", kind=kind, columns=[(c, d) for c, d in cols], row_count=None,
+                            rows_text="", view_sql=views.get((schema, name)))
+            full.append(f"{kind} {label}: " + ", ".join(f"{c} {d}" for c, d in cols))
+            if t.view_sql:
+                full.append(f"view definition: {t.view_sql}")
+            ref = '"{}"."{}"."{}"'.format(alias, schema.replace('"', '""'), name.replace('"', '""'))
             try:
-                t.row_count = con.execute(f'SELECT count(*) FROM "{alias}"."{name}"').fetchone()[0]
-                cur = con.execute(f'SELECT * FROM "{alias}"."{name}" LIMIT {SAMPLE_RENDER_ROWS}')
-                t.rows_text = _render_rows([d[0] for d in cur.description], cur.fetchall())
+                t.row_count = con.execute(f"SELECT count(*) FROM {ref}").fetchone()[0]
+                cur = con.execute(f"SELECT * FROM {ref} LIMIT {max(SAMPLE_RENDER_ROWS, SAMPLE_MAX_ROWS)}")
+                names = [d[0] for d in cur.description]
+                rows = cur.fetchall()
+                t.rows_text = _render_rows(names, rows[:SAMPLE_RENDER_ROWS])
+                full.extend(f"{c}={_scan_value(v)}" for r in rows for c, v in zip(names, r, strict=True)
+                            if v is not None)
             except Exception as exc:
                 t.error = f"{type(exc).__name__}: {str(exc).splitlines()[0][:200]}"
             sf.tables.append(t)
+        sf.full_text = "\n".join(full)
     finally:
         con.close()
     return sf

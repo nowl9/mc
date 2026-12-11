@@ -22,11 +22,16 @@ violation (:func:`enforce`). The checks, in order:
    Staged files *named* like credentials are refused outright.
 3. **Artifact integrity.** SHA-256 of every inspected PRESTATED spec, scorer
    script, input sample and other staged artifact, written in ``sha256sum``
-   format, plus ``git rev-parse HEAD``; an expected manifest, when given, is
-   verified like ``sha256sum -c``.
-4. **Payload policy.** No raw tapes (``.parquet``, ``.jsonl.gz`` ...), STATE.md
-   <= 40,000 bytes, samples are DuckDB files whose every table/view has <= 100
-   rows and reads no external file.
+   format, plus ``git rev-parse HEAD`` and which staged files differ from it,
+   are not in it, or lie outside the repository; an expected manifest, when
+   given, is verified like ``sha256sum -c``.
+4. **Payload policy.** No raw tapes (``.parquet``, ``.jsonl.gz`` ...), and no
+   more than 100 raw data records in any code file, judged by content (a diff
+   per file and per side; STATE.md, GRAVEYARD.md and PRESTATED specs keep their
+   tables); STATE.md <= 40,000 bytes, any other text file <= 250,000, all of
+   them <= 1,000,000, one rendered prompt <= 1,250,000; samples are DuckDB
+   files with <= 100 rows in all their tables and views together, in every
+   schema, and no view or macro reads an external file.
 5. **Baseline pytest** of the project, under the hold-out audit hook.
 """
 
@@ -52,8 +57,10 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
+from . import envguard
 from .bundle import SAMPLE_MAX_ROWS, Bundle, Payload, StagedPath, load_payload, sha256_file
-from .proc import run_group
+from .jail import describe_child
+from .proc import confined, run_group
 from .schemas import HOLDOUT_DAYS
 
 PASS, FAIL, WARN, SKIP = "PASS", "FAIL", "WARN", "SKIP"
@@ -387,15 +394,26 @@ class HoldoutGuard:
 
     def scan_text(self, text: str, label: str) -> list[str]:
         """References to sealed paths inside ``text`` (a staged file, a sample rendering or a prompt): sealed paths
-        and their tails, the oven directory split across string literals, and globs (``{a,b}`` alternatives
-        expanded) that can expand to a sealed file."""
+        and their tails, the oven directory split across string literals (``"data/" + "hold" + "out"`` is read
+        joined as well), and globs (``{a,b}`` alternatives expanded) that can expand to a sealed file. A path
+        computed at run time is not text: the baseline suite's runtime layers and the reviewers are left for it."""
         if not self.patterns:
             return []
+        hits = self._scan_refs(text)
+        joined, at, shift = _join_literals(text)
+        if at:
+            for key, (pos, message) in self._scan_refs(joined).items():
+                if key not in hits:
+                    k = bisect.bisect_right(at, pos)
+                    hits[key] = (pos + (shift[k - 1] if k else 0), message + " (split across string literals)")
+        lines = {key: (text.count("\n", 0, pos) + 1, msg) for key, (pos, msg) in hits.items()}
+        return [f"{label}:{line}: {msg}" for line, msg in sorted(lines.values())]
+
+    def _scan_refs(self, text: str) -> dict[str, tuple[int, str]]:
         hits: dict[str, tuple[int, str]] = {}
 
         def hit(key: str, pos: int, message: str | None = None) -> None:
-            hits.setdefault(key, (text.count("\n", 0, pos) + 1,
-                                  message or f"references sealed hold-out path {key!r}"))
+            hits.setdefault(key, (pos, message or f"references sealed hold-out path {key!r}"))
 
         n = self._needles
         for needle in n["exact"]:
@@ -427,7 +445,7 @@ class HoldoutGuard:
             mm = rx.search(text)
             if mm:
                 hit(name, mm.start())
-        return [f"{label}:{line}: {msg}" for line, msg in sorted(hits.values())]
+        return hits
 
     # -- stat record ----------------------------------------------------------------------------
     def stat_record(self) -> dict:
@@ -599,6 +617,15 @@ def check_staged_not_sealed(staged: list[StagedPath], guard: HoldoutGuard) -> Ch
                        findings)
 
 
+def check_council_inputs(inputs: dict[str, Path], guard: HoldoutGuard) -> CheckResult:
+    """Files the council itself will read later in the run (a replayed reply and its prompt sidecar) must not be
+    sealed either. Checked here by path, link target and inode, before the run reads any of them."""
+    findings = [f"{label} ({p}) {why}" for label, p in sorted(inputs.items()) if (why := guard.is_sealed(p))]
+    return CheckResult("council_inputs", FAIL if findings else PASS,
+                       f"{len(findings)} file(s) the council would read lie inside the sealed hold-out" if findings
+                       else f"{len(inputs)} replay input(s), none sealed", findings)
+
+
 # =========================================================================== 2. secret & privilege scanner
 
 
@@ -616,11 +643,22 @@ def _p(name: str, rx: str, group: int = 0, min_entropy: float = 0.0, flags: int 
 
 _Q = r"[\"']?\s*[:=]\s*"
 # Looser separator for identifiers: ``=`` / ``:`` / a table pipe / a comma / "is" / "#" / plain spaces, quoted or not
-# (``KALSHI_MEMBER_ID=<id>``, ``| account_id | <id> |``, ``kalshi member id is <id>``); the value needs a digit.
-_SEP = r"[\"'`]?[ \t]*(?:[:=|,#]|\.(?=[ \t])|\bis\b|->)?[ \t]*[\"'`]?"
-_ID_VALUE = r"(?!\d{4}-\d{2}-\d{2}\b)((?=[A-Za-z0-9_\-]*\d)[A-Za-z0-9][A-Za-z0-9_\-]{%d,})(?![\w\-])"
+# (``KALSHI_MEMBER_ID=<id>``, ``| account_id | <id> |``, ``kalshi member id is <id>``). After a bare comma, a
+# lowercase snake_case word is the next column of a list (``SELECT trader_id, markout_5s``), not a value.
+_SEP = (r"[\"'`]?[ \t]*(?:[:=|#]|\.(?=[ \t])|\bis\b|->|,(?![ \t]*[\"'`]?(?-i:[a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b))?"
+        r"[ \t]*[\"'`]?")
+# An identifier value has at least three digits (``TR-00912345``, ``M12345AB``, a UUID), and is not a date: a label
+# such as ``mm-quoter-v7`` or a column such as ``bucket_1h`` is not an account number.
+_ID_VALUE = r"(?!\d{4}-\d{2}-\d{2}\b)((?=(?:[A-Za-z_\-]*\d){3})[A-Za-z0-9][A-Za-z0-9_\-]{%d,})(?![\w\-])"
+# A PEM label: words of letters, digits, dots and hyphens (``RSA``, ``X9.62 EC``, ``ML-DSA-65``, none for PKCS#8).
+_PEM_LABEL = r"(?:(?!PRIVATE )[A-Za-z0-9][A-Za-z0-9.\-]*+ )*+"      # (possessive: a run of words is read once)
+_PEM_HEADER = r"-{4,5} ?BEGIN " + _PEM_LABEL + r"PRIVATE KEY ?-{4,5}"
 SECRET_PATTERNS: tuple[SecretPattern, ...] = (
-    _p("private_key_block", r"BEGIN(?: [A-Z0-9]+)* PRIVATE KEY"),
+    # COUNCIL_SPEC's private-key pattern: a PEM private-key header, any PEM label inside PEM framing (letters,
+    # digits, dots, hyphens), else uppercase label words without it. Unlike the pattern taken literally, it also
+    # catches PKCS#8's unlabelled header, and it flags neither text that quotes the pattern nor code that only
+    # describes a header (a redaction regex, a format template).
+    _p("private_key_block", _PEM_HEADER + r"|BEGIN(?: (?!PRIVATE |BEGIN )[A-Z0-9]++)*+ PRIVATE KEY"),
     _p("anthropic_key", r"\bsk-ant-[A-Za-z0-9_\-]{8,}"),
     _p("openai_project_key", r"\bsk-proj-[A-Za-z0-9_\-]{8,}"),
     _p("openai_key", r"\bsk-(?:svcacct|admin|None)-[A-Za-z0-9_\-]{8,}"),
@@ -636,7 +674,8 @@ SECRET_PATTERNS: tuple[SecretPattern, ...] = (
     _p("slack_token", r"\bxox[abposr]-[A-Za-z0-9-]{10,}"),
     _p("huggingface_token", r"\bhf_[A-Za-z0-9]{30,}\b"),
     _p("jwt", r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"),
-    _p("url_credentials", r"\b[a-z][a-z0-9+.\-]*://[^/\s:@'\"]+:([^/\s:@'\"]{6,})@[^\s'\"]+", 1, 2.5),
+    _p("url_credentials", r"(?<![A-Za-z0-9+.\-])[a-z][a-z0-9+.\-]*+://[^/\s:@'\"]++:([^/\s:@'\"]{6,}+)@[^\s'\"]+",
+       1, 2.5),
     _p("generic_secret_assignment",
        r"(?i)\b(?:api[_\-]?key|apikey|secret[_\-]?key|client[_\-]?secret|access[_\-]?token|auth[_\-]?token|"
        r"refresh[_\-]?token|password|passwd|passphrase)\b" + _Q + r"[\"']([^\"'\s]{12,})[\"']", 1, 3.0),
@@ -648,16 +687,23 @@ SECRET_PATTERNS: tuple[SecretPattern, ...] = (
        r"(?i)\b(?:kalshi|polymarket|poly|pm[_\-]?us|clob|exchange|broker|venue)[_\-\s]?(?:account|acct|member|user|"
        r"trader|sub[_\-\s]?account|portfolio)[_\-\s]?(?:id|no|num|number|uuid)?\b" + _SEP + _ID_VALUE % 4, 1),
     _p("account_id_assignment",
-       r"(?i)\b(?:account|acct|member|sub[_\-\s]?account)[_\-\s]?(?:id|no|num|number)\b" + _SEP + _ID_VALUE % 5,
-       1),
+       r"(?i)\b(?:account|acct|member|trader|sub[_\-\s]?account)[_\-\s]?(?:id|no|num|number)\b" + _SEP
+       + _ID_VALUE % 5, 1),
+    # A prefix is allowed (POLYMARKET_PROXY_WALLET, PM_FUNDER, CLOB_FUNDER_ADDRESS): ``\b`` never matches after "_".
+    # A suffix only if it still names the account's address (FUNDER_ADDRESS_PROD); a public contract such as
+    # PROXY_WALLET_FACTORY or DEPOSIT_ADDRESS_REGISTRY is not an account identifier.
     _p("evm_wallet_address",
-       r"(?i)\b(?:funder|proxy[_\-]?(?:wallet|address)|wallet[_\-]?address|polymarket[_\-]?(?:wallet|address)|"
-       r"deposit[_\-]?address|signer[_\-]?address)\b" + _Q + r"[\"']?(0x[0-9a-fA-F]{40})\b", 1),
+       r"(?i)(?<![A-Za-z0-9])(?:funder|proxy[_\-]?(?:wallet|address)|wallet[_\-]?address|"
+       r"polymarket[_\-]?(?:wallet|address)|deposit[_\-]?address|signer[_\-]?address)"
+       r"(?:[_\-](?:address|addr|wallet|eoa|account|acct|main|prod|live|default|primary|\d+))*\b"
+       + _Q + r"[\"']?(0x[0-9a-fA-F]{40})\b", 1),
     _p("evm_private_key",
        r"(?i)(?<![A-Za-z0-9])(?:private[_\- ]?key|priv[_\-]?key|pk|signer[_\-]?key|wallet[_\-]?key|eth[_\-]?key)"
        r"(?:[_\-][A-Za-z0-9]+)*\b" + _Q + r"[\"']?((?:0x)?[0-9a-fA-F]{64})\b", 1),
+    # (The name is taken whole from its first character, possessively, and the keyword found by a lookahead, so a
+    # long run of name characters is scanned once, not once per position.)
     _p("hex_secret_assignment",
-       r"(?i)(?<![A-Za-z0-9])[A-Za-z0-9_\-]*(?:key|secret|seed|priv|mnemonic)[A-Za-z0-9_\-]*" + _Q
+       r"(?i)(?<![A-Za-z0-9_\-])(?=[A-Za-z0-9_\-]*?(?:key|secret|seed|priv|mnemonic))[A-Za-z0-9_\-]++" + _Q
        + r"[\"']?(0x[0-9a-fA-F]{64})\b", 1, 3.0),
     _p("mnemonic_phrase",
        r"(?i)\b(?:mnemonic|seed[_ ]?phrase|recovery[_ ]?phrase)\b" + _Q + r"[\"']?((?:[a-z]{3,8}\s+){11,23}[a-z]{3,8})", 1),
@@ -669,14 +715,14 @@ SECRET_PATTERNS: tuple[SecretPattern, ...] = (
 # References to credential files inside text. ``.pem`` is matched anywhere; ``.key`` / ``.env`` only where they
 # are plainly filenames (quoted, path-anchored or a bare dotenv token), so ``obj.key`` / ``self.env`` do not trip.
 PRIVILEGED_REF_PATTERNS: tuple[SecretPattern, ...] = (
-    _p("pem_filename", r"(?<![\w.\-])((?:~|\.{1,2})?/?(?:[\w.\-]+/)*[\w.\-]*\w\.pem)\b", flags=re.I),
+    _p("pem_filename", r"(?<![\w.\-/~])((?:~|\.{1,2})?/?(?:[\w.\-]++/)*+[\w.\-]*\w\.pem)\b", flags=re.I),
     _p("key_or_env_filename", r"[\"'`]((?:[\w.~\-]*/)*[\w.~\-]*\.(?:key|env|pem)(?:\.[\w\-]+)*)[\"'`]", flags=re.I),
     _p("key_or_env_path", r"(?:(?<=[\s=:(,\[{])|^)((?:~|\.{1,2})?/(?:[\w.\-]+/)*[\w.\-]*\.(?:key|env)(?:\.[\w\-]+)*)"
        r"(?![\w/])", flags=re.M | re.I),
     _p("key_or_env_relpath", r"(?:(?<=[\s=:(,\[{])|^)((?:[\w.~\-]+/)+[\w.~\-]*\.(?:key|env)(?:\.[\w\-]+)*)(?![\w/])",
        flags=re.M | re.I),
     _p("dotenv_filename", r"(?:(?<=[\s=:(,\[{])|^)(\.env(?:\.[\w\-]+)*)(?![\w./])", flags=re.M | re.I),
-    _p("key_filename", r"(?:(?<=\s)|^)([\w\-]*[_\-\d][\w\-]*\.key)(?=\s|$)", flags=re.M | re.I),
+    _p("key_filename", r"(?:(?<=\s)|^)((?=[\w\-]*?[_\-\d])[\w\-]++\.key)(?=\s|$)", flags=re.M | re.I),
 )
 # In prose and config files a bare ``kalshi.key`` / ``prod.env`` is a filename; in code it is usually an attribute
 # (``self.env``, ``obj.key``), so this one applies only to texts whose label names such a file.
@@ -696,8 +742,10 @@ _ADDRESS_COLUMN = re.compile(
     r"(?:[_\- ]?(?:address|addr))?$|^(?:[a-z0-9]+[_\- ])*address$")
 _ID_CELL = re.compile(r"^(?!\d{4}-\d{2}-\d{2}$)(?=[A-Za-z0-9_\-:.]*\d)[A-Za-z0-9][A-Za-z0-9_\-:.]{4,}$")
 _EVM_ADDRESS = re.compile(r"^0x[0-9a-fA-F]{40}$")
-# A secret split into adjacent string literals ("sk-ant-" "api03..." or 'sk-ant-' + 'api03...') is rejoined.
-_LITERAL_JOIN = re.compile(r"[\"']\s*\+?\s*[\"']")
+# A secret split into adjacent string literals ("sk-ant-" "api03..." or 'sk-ant-' + 'api03...') is rejoined, also
+# across a backslash line continuation or a comment between them. Possessive, so a long blank run stays linear.
+_JOIN_GAP = r"(?:\s|\\\r?\n|#[^\n]{0,200}+\n)*+"          # (a comment is bounded: no line can be rescanned per quote)
+_LITERAL_JOIN = re.compile(r"[\"']" + _JOIN_GAP + r"\+?" + _JOIN_GAP + r"[\"']")
 
 # Credential-file names: dotenv files (``.env``, ``.env.production``, ``prod.env``, ``prod.env.local``, ``.envrc``),
 # credential stores, SSH identities and private-key containers. Matched against each of filename_variants(), so a
@@ -709,7 +757,7 @@ SECRET_FILENAMES = re.compile(
     r"[^/]*\.(pem|key|p12|pfx|p8|ppk|keystore|jks|kdbx|asc|gpg|pgp))$")
 # Suffixes that do not change what a file holds: backups, editor swap files, rotations, dotenv layers.
 _INERT_SUFFIX = re.compile(r"(?i)(?:~|\.(?:bak|backup|old|orig|save|saved|swp|swo|tmp|temp|prev|copy|local|\d+))$")
-TRADING_CREDENTIAL_NAMES = re.compile(
+TRADING_CREDENTIAL_NAMES = re.compile(       # (matched against file names and paths only, at most 4,096 characters)
     r"(?i)(kalshi|polymarket|poly|pm[_\-]?us|clob|exchange|broker|trading|wallet)[\w.\-]*"
     r"(key|secret|cred|token|auth|passphrase|mnemonic|seed)")
 # Source and prose files may be NAMED after credentials without holding one (kalshi_auth.py implements auth); their
@@ -718,7 +766,8 @@ TRADING_CREDENTIAL_NAMES = re.compile(
 CODE_SUFFIXES = (".py", ".md", ".sql", ".diff", ".patch", ".rst", ".ipynb", ".sh")
 
 _PLACEHOLDER = re.compile(
-    r"(?i)(x{6,}|\*{4,}|<[^>]*>|\$\{[^}]*\}|\{\{[^}]*\}\}|your[_\-]?|example|placeholder|changeme|dummy|"
+    r"(?i)(x{6,}|\*{4,}|<[^>]{0,200}>|\$\{[^}]{0,200}\}|\{\{[^}]{0,200}\}\}|your[_\-]?|example|placeholder|"
+    r"changeme|dummy|"
     r"redacted|replace[_\-]?me|\.\.\.|0{16,}|path/to)")
 _ALLOWLISTED_VALUES = frozenset({"AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"})
 
@@ -811,11 +860,25 @@ def _join_literals(text: str) -> tuple[str, list[int], list[int]]:
     return "".join(pieces), at, shift
 
 
+_VENDOR_PREFIX = re.compile(r"^(?:sk-(?:ant-(?:[a-z]+\d+-)?|proj-|svcacct-|admin-|None-)|gh[pousr]_|github_pat_|"
+                            r"xox[abposr]-|hf_|AIza|ya29\.)")
+
+
+def _random_token(value: str) -> bool:
+    """A long, high-entropy body mixing upper case, lower case and digits, with no template punctuation, is a real
+    token even if a placeholder word (``your``, ``Example``, ``dummy``) happens to occur inside it: about 1 real
+    ``sk-ant-`` key in 12,500 would otherwise be skipped. The vendor prefix is not part of the body."""
+    body = _VENDOR_PREFIX.sub("", value)
+    return (len(body) >= 32 and shannon_entropy(body) >= 4.0 and not re.search(r"[<>{}$*]|\.\.\.", body)
+            and any(c.isupper() for c in body) and any(c.islower() for c in body)
+            and any(c.isdigit() for c in body))
+
+
 def _secret_matches(text: str) -> Iterator[tuple[SecretPattern, re.Match, str]]:
     for pat in SECRET_PATTERNS:
         for m in pat.regex.finditer(text):
             value = _value(m, pat.group)
-            if not value or value in _ALLOWLISTED_VALUES or _PLACEHOLDER.search(value):
+            if not value or value in _ALLOWLISTED_VALUES or (_PLACEHOLDER.search(value) and not _random_token(value)):
                 continue
             if pat.min_entropy and shannon_entropy(value) < pat.min_entropy:
                 continue
@@ -851,7 +914,10 @@ def scan_text(text: str, label: str = "<text>") -> list[SecretFinding]:
     return sorted(uniq.values(), key=lambda f: (f.line, f.pattern))
 
 
-_PEM_BLOCK = re.compile(r"-----BEGIN[A-Z0-9 ]* PRIVATE KEY-----.*?(?:-----END[A-Z0-9 ]* PRIVATE KEY-----|\Z)", re.S)
+# A whole block to its END line; without one, the rest of the text only if a key body follows the header (a
+# truncated key), else the header alone, so a finding that quotes a header keeps the words after it.
+_PEM_BLOCK = re.compile(_PEM_HEADER + r"(?:.*?-{4,5} ?END " + _PEM_LABEL + r"PRIVATE KEY ?-{4,5}"
+                        r"|(?=\s*(?:[\w\-]+:[^\n]*\n\s*)*[A-Za-z0-9+/]{16,}).*\Z|)", re.S)
 
 
 def redact_secrets(text: str) -> str:
@@ -1013,14 +1079,175 @@ def sample_sidecar(path: str | Path) -> str | None:
     return None
 
 
+_DATA_NUMBER = re.compile(r"[+\-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+\-]?\d+)?|\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}"
+                          r"(?::\d{2}(?:\.\d+)?)?(?:Z|[+\-]\d{2}:?\d{2})?)?")
+
+
+def _json_records(value: object) -> int:
+    """The longest list of objects or arrays inside a parsed JSON value (to depth 3): its record count."""
+    best, stack = 0, [(value, 0)]
+    while stack:
+        v, depth = stack.pop()
+        if isinstance(v, list):
+            if v and all(isinstance(x, (dict, list)) for x in v):
+                best = max(best, len(v))
+            if depth < 3:
+                stack.extend((x, depth + 1) for x in v[:1000] if isinstance(x, (dict, list)))
+        elif isinstance(v, dict) and depth < 3:
+            stack.extend((x, depth + 1) for x in v.values() if isinstance(x, (dict, list)))
+    return best
+
+
+# A line that calls something before its first delimiter (``np.insert(a, 1, 6)``, ``array([1, 2, 3])``,
+# ``pytest.param(1, 0.07, id="x")``) is code, and so is a doctest prompt; a row literal starts with a bracket.
+_CALL_LINE = re.compile(r"^[+\-]?+(?![(\[])[^,\t|;(]*+(?<=\w)\(")
+_DOCTEST_PROMPT = re.compile(r"^(?:>>>|\.\.\.)(?:\s|$)")
+
+
+def _notebook_records(nb: dict) -> int:
+    """An nbformat notebook's cells are code, not records: count only record lists inside its outputs' data."""
+    best = 0
+    for cell in nb.get("cells") or []:
+        for out in (cell.get("outputs") or []) if isinstance(cell, dict) else []:
+            if isinstance(out, dict):
+                best = max(best, _json_records(out.get("data")))
+    return best
+
+
+def data_records(text: str) -> int:
+    """How many raw data records ``text`` holds, judged by content, not by file suffix: a line that is a JSON object
+    or array (JSONL, also as a diff's added or removed line), a line of mostly numbers or timestamps split by
+    commas, tabs, pipes or semicolons (CSV/TSV), or a JSON document's longest list of records. A tape excerpt
+    renamed to ``.txt`` or ``.py`` is still a tape excerpt. A notebook's cells, doctest prompts and lines that call
+    something with numeric arguments are code, not records."""
+    whole = 0
+    stripped = text.lstrip("﻿").strip()                  # a BOM (Windows tools) must not hide a JSON dump
+    if stripped[:1] in "[{":
+        try:
+            doc = json.loads(stripped)
+        except ValueError:
+            doc = None
+        if isinstance(doc, dict) and "cells" in doc and "nbformat" in doc:
+            whole = _notebook_records(doc)
+        elif doc is not None:
+            whole = _json_records(doc)
+    lines = 0
+    for ln in text.splitlines():
+        t = ln.strip().lstrip("﻿")
+        if t[:1] in "+-" and t[1:2] in "{[":
+            t = t[1:]
+        t = t[:-1].rstrip() if t.endswith(",") else t
+        if _DOCTEST_PROMPT.match(t):
+            continue
+        if t[:1] in "{[" and t[-1:] in "}]":
+            try:
+                v = json.loads(t)
+            except ValueError:
+                v = None
+            if isinstance(v, dict):
+                lines += 1
+                continue
+            if isinstance(v, list) and len(v) >= 2:
+                lines += _json_records(v) or 1
+                continue
+        if _CALL_LINE.match(t):
+            continue
+        for sep in (",", "\t", "|", ";"):
+            fields = [f.strip().strip("\"'") for f in t.split(sep)]
+            filled = [f for f in fields if f]
+            if len(fields) >= 3 and len(filled) >= 2:
+                nums = sum(1 for f in filled if _DATA_NUMBER.fullmatch(f))
+                if nums >= 2 and 2 * nums >= len(filled):
+                    lines += 1
+                    break
+    return max(whole, lines)
+
+
+_HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+_DIFF_HEADER = re.compile(r"^(?:diff |index |old mode |new mode |deleted file mode |new file mode |similarity index |"
+                          r"dissimilarity index |rename from |rename to |copy from |copy to |Binary files )")
+LINEAGE_NAMES = ("STATE.md", "GRAVEYARD.md")
+
+
+def diff_sides(text: str) -> list[tuple[str, str, str]] | None:
+    """Split a unified diff per file into ``(path, old version's lines, new version's lines)``, context on both
+    sides; text outside the hunks (a commit message, anything appended) is its own section, on both sides.
+    ``None`` when ``text`` holds no hunk at all."""
+    sections: list[tuple[str, list[str], list[str]]] = []
+    other: list[str] = []
+    path, cur, old_left, new_left = "", None, 0, 0
+    for ln in text.splitlines():
+        if old_left > 0 or new_left > 0:
+            tag, body = ln[:1], ln[1:]
+            if tag == "\\":                                        # "\ No newline at end of file"
+                continue
+            if tag == "-":
+                cur[1].append(body)
+                old_left -= 1
+            elif tag == "+":
+                cur[2].append(body)
+                new_left -= 1
+            else:                                                  # context (or a blank context line)
+                cur[1].append(body)
+                cur[2].append(body)
+                old_left, new_left = old_left - 1, new_left - 1
+            continue
+        if ln.startswith(("--- ", "+++ ")):
+            p = ln[4:].split("\t")[0].strip()
+            if p != "/dev/null" or ln.startswith("--- "):
+                path = p[2:] if p[:2] in ("a/", "b/") else p
+            cur = None
+            continue
+        m = _HUNK.match(ln)
+        if m:
+            old_left = int(m.group(1)) if m.group(1) is not None else 1
+            new_left = int(m.group(2)) if m.group(2) is not None else 1
+            if cur is None:
+                cur = (path, [], [])
+                sections.append(cur)
+            continue
+        if not _DIFF_HEADER.match(ln):
+            other.append(ln)
+    if not sections:
+        return None
+    out = [(p, "\n".join(o), "\n".join(n)) for p, o, n in sections]
+    if any(ln.strip() for ln in other):
+        out.append(("", "\n".join(other), "\n".join(other)))
+    return out
+
+
+def is_lineage_doc(rel: str, staged: frozenset[str] = frozenset()) -> bool:
+    """STATE.md, GRAVEYARD.md and the staged PRESTATED specs go to the reviewers as they are, tables included."""
+    rel = rel.replace("\\", "/")
+    return (rel.rsplit("/", 1)[-1] in LINEAGE_NAMES
+            or any(rel == s or rel.endswith("/" + s) or s.endswith("/" + rel) for s in staged if rel))
+
+
+def diff_records(text: str, staged: frozenset[str] = frozenset()) -> int:
+    """A diff's raw data records, judged per file and per side (the old or the new version, whichever holds more)
+    so a table whose every row changed is not counted twice; sections of STATE.md, GRAVEYARD.md and the staged
+    PRESTATED specs are exempt, as those files are."""
+    sides = diff_sides(text)
+    if sides is None:
+        return data_records(text)
+    return max((max(data_records(o), data_records(n)) for p, o, n in sides if not is_lineage_doc(p, staged)),
+               default=0)
+
+
+# What a view or macro may not do: call a file or database reader (read_*, parquet_*, *_scan, glob ...), name a
+# URL, or scan a path directly (``FROM 'x.parquet'``, which DuckDB stores in a macro as ``FROM "x.parquet"``; it
+# quotes a keyword-like function name the same way: ``"glob"(...)``).
 _EXTERNAL_READ = re.compile(
-    r"(?i)\b(read_(?:parquet|csv|csv_auto|json|json_auto|ndjson|text|blob|xlsx)|parquet_scan|glob|sniff_csv|"
-    r"iceberg_scan|delta_scan)\s*\(|'(?:s3|gs|gcs|az|azure|https?|hf)://")
+    r"(?i)\b(?:read_\w+|parquet_\w+|iceberg_\w+|delta_\w+|sqlite_\w+|postgres_\w+|mysql_\w+|\w+_scan|glob|"
+    r"sniff_csv)[\"`]?\s*\(|[\"'](?:s3a?|gs|gcs|az|azure|abfss?|https?|hf|r2|file)://|"
+    r"\b(?:FROM|JOIN)\s+(?:'[^'\n]*'|\"[^\"\n]*(?:/|\\|\.(?:parquet|csv|tsv|json|jsonl|ndjson|gz|zst|txt|duckdb|"
+    r"db|sqlite|xlsx|arrow|feather))[^\"\n]*\")")
 
 
 def check_payload_content(payload: Payload) -> CheckResult:
     """After reading: binary files, CSV row counts, sample table sizes and external reads in views."""
     findings: list[str] = []
+    lineage = frozenset(f.rel for f in payload.files if f.kind in ("state", "graveyard", "prestated"))
     for f in payload.files:
         if f.binary:
             findings.append(f"{f.label}: binary or non-UTF-8 content cannot enter a prompt")
@@ -1028,12 +1255,20 @@ def check_payload_content(payload: Payload) -> CheckResult:
             rows = max(0, len([ln for ln in f.text.splitlines() if ln.strip()]) - 1)
             if rows > CSV_MAX_DATA_ROWS:
                 findings.append(f"{f.label}: {rows} data rows (raw data limit {CSV_MAX_DATA_ROWS})")
+        elif f.kind in ("target", "diff", "scorer") and not f.binary and not is_lineage_doc(f.rel, lineage):
+            # code goes in as code; data only as a <=100-row DuckDB sample (STATE.md, GRAVEYARD.md and PRESTATED
+            # specs are passed as they are, tables included, also as a diff's sections)
+            rows = diff_records(f.text, lineage) if f.kind == "diff" else data_records(f.text)
+            if rows > CSV_MAX_DATA_ROWS:
+                findings.append(f"{f.label}: {rows} raw data records by content (JSON or delimited rows; raw data "
+                                f"limit {CSV_MAX_DATA_ROWS}: stage data as a DuckDB sample)")
     tables = 0
     for s in payload.samples:
         if s.error:
             findings.append(f"{s.label}: not a readable DuckDB database ({s.error})")
         if len(s.tables) > SAMPLE_MAX_TABLES:
             findings.append(f"{s.label}: {len(s.tables)} tables/views (limit {SAMPLE_MAX_TABLES})")
+        n_before = len(findings)
         for t in s.tables:
             tables += 1
             if t.view_sql and _EXTERNAL_READ.search(t.view_sql):
@@ -1042,17 +1277,24 @@ def check_payload_content(payload: Payload) -> CheckResult:
                 findings.append(f"{s.label}: {t.kind.lower()} {t.name} unreadable read-only ({t.error})")
             elif t.row_count is not None and t.row_count > SAMPLE_MAX_ROWS:
                 findings.append(f"{s.label}: {t.name} has {t.row_count:,} rows (limit {SAMPLE_MAX_ROWS})")
+        for name, definition in s.macros:
+            if _EXTERNAL_READ.search(definition):
+                findings.append(f"{s.label}: macro {name} reads external files")
+        total = sum(t.row_count or 0 for t in s.tables)
+        if total > SAMPLE_MAX_ROWS and len(findings) == n_before:     # COUNCIL_SPEC: <=100-row samples
+            findings.append(f"{s.label}: {total:,} rows across its {len(s.tables)} tables/views (limit "
+                            f"{SAMPLE_MAX_ROWS} per sample)")
     rendered = {label: len(text.encode("utf-8")) for label, text in payload.texts().items()}
-    total = sum(rendered.values())
-    if total > PAYLOAD_MAX_BYTES:
+    size = sum(rendered.values())
+    if size > PAYLOAD_MAX_BYTES:
         biggest = sorted(rendered.items(), key=lambda kv: -kv[1])[:3]
-        findings.append(f"the payload as the reviewers would see it totals {total:,} bytes (limit "
+        findings.append(f"the payload as the reviewers would see it totals {size:,} bytes (limit "
                         f"{PAYLOAD_MAX_BYTES:,}; largest: " + ", ".join(f"{k} {v:,} B" for k, v in biggest) + ")")
     return CheckResult("sample_policy", FAIL if findings else PASS,
                        f"{len(findings)} content violation(s)" if findings
-                       else f"{len(payload.samples)} sample DB(s), {tables} table(s)/view(s), each <= "
-                            f"{SAMPLE_MAX_ROWS} rows, no external reads; all text files UTF-8; payload as rendered "
-                            f"{total:,} B", findings, {"rendered_bytes": total})
+                       else f"{len(payload.samples)} sample DB(s), {tables} table(s)/view(s), <= "
+                            f"{SAMPLE_MAX_ROWS} rows per sample, no external reads; all text files UTF-8; payload as "
+                            f"rendered {size:,} B", findings, {"rendered_bytes": size})
 
 
 def check_prompt_sizes(prompts: dict[str, str]) -> CheckResult:
@@ -1088,19 +1330,87 @@ def parse_sha256sum(text: str) -> list[tuple[str, str]]:
     return out
 
 
-def git_state(project_dir: Path) -> dict:
-    def git(*args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(["git", "-C", str(project_dir), *args], capture_output=True, text=True, timeout=30)
+def git_state(project_dir: Path, paths: Iterable[Path] = ()) -> dict:
+    """git HEAD, which of ``paths`` (the staged files) differ from it, which are not in it at all (new, never
+    committed) and how many lie outside the repository.
+
+    ``git status`` is not used: it refreshes the whole index, and to do that git re-reads (hashes) every tracked
+    file whose stat data is racily clean or has changed. In a project that commits its hold-out, that includes the
+    sealed files, and the armed audit hook cannot see a git child. So only ``rev-parse`` and a ``diff-index``
+    limited to the staged paths run. The paths are taken literally (no pathspec globs or magic), and Stage 0 has
+    already checked that none of them is sealed. ``--no-optional-locks`` keeps git from rewriting the index.
+    ``diff-index`` does not refresh stat data, so a file it lists is compared by content before it counts."""
+    def git(*args: str, cwd: Path = project_dir) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "--no-optional-locks", "--literal-pathspecs", "-C", str(cwd), *args],
+                              capture_output=True, text=True, timeout=30)
     try:
         head = git("rev-parse", "HEAD")
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"head": None, "error": f"git unavailable: {exc}"}
     if head.returncode != 0:
         return {"head": None, "error": (head.stderr.strip().splitlines() or ["not a git repository"])[-1][:200]}
-    status = git("status", "--porcelain", "--untracked-files=no")
-    top = git("rev-parse", "--show-toplevel")
-    return {"head": head.stdout.strip(), "toplevel": top.stdout.strip(),
-            "dirty_tracked_files": len([ln for ln in status.stdout.splitlines() if ln.strip()])}
+    top = git("rev-parse", "--show-toplevel").stdout.strip()
+    state: dict = {"head": head.stdout.strip(), "toplevel": top, "dirty_tracked_files": 0, "dirty": []}
+    if not top:
+        return state
+    root = Path(os.path.realpath(top))
+    rels: list[str] = []
+    outside = 0
+    for p in paths:
+        p = Path(os.path.abspath(p))
+        try:            # resolve the directory, not the file: a staged link stays the link git tracks
+            rels.append((Path(os.path.realpath(p.parent)) / p.name).relative_to(root).as_posix())
+        except ValueError:
+            outside += 1    # outside this repository: git has no record of it
+    state.update(outside_repo=outside, not_in_head_files=0, not_in_head=[])
+    if not rels:
+        return state
+    rels = sorted(set(rels))
+    try:
+        # ls-tree reads tree objects only, never a working file. diff-index skips a path HEAD lacks (a new file
+        # nobody committed yet), so those are listed here, or a reviewer would be told the code is HEAD's.
+        tree = git("ls-tree", "-r", "-z", "--name-only", "HEAD", "--", *rels, cwd=root)
+        if tree.returncode != 0:
+            state["dirty_error"] = (tree.stderr.strip().splitlines() or ["git ls-tree failed"])[-1][:200]
+            return state
+        in_head = {c for c in tree.stdout.split("\0") if c}
+        absent = [r for r in rels if r not in in_head]
+        state.update(not_in_head_files=len(absent), not_in_head=absent[:50])
+        tracked = [r for r in rels if r in in_head]
+        diff = git("diff-index", "--name-only", "-z", "HEAD", "--", *tracked, cwd=root) if tracked else None
+        if diff is not None and diff.returncode != 0:
+            state["dirty_error"] = (diff.stderr.strip().splitlines() or ["git diff-index failed"])[-1][:200]
+            return state
+        dirty = []
+        for rel in (c for c in (diff.stdout if diff is not None else "").split("\0") if c):
+            f = root / rel
+            if f.is_file() and not f.is_symlink():
+                blob = git("rev-parse", "--verify", "--quiet", f"HEAD:{rel}", cwd=root).stdout.strip()
+                now = git("hash-object", "--", rel, cwd=root)
+                if blob and now.returncode == 0 and now.stdout.strip() == blob:
+                    continue                                    # only touched: same content as HEAD
+            dirty.append(rel)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        state["dirty_error"] = f"git unavailable: {exc}"
+        return state
+    state.update(dirty_tracked_files=len(dirty), dirty=dirty[:50])
+    return state
+
+
+def git_status_note(git: dict) -> str | None:
+    """How the staged files stand against git HEAD, in words for the prompts and READ (None without a HEAD)."""
+    if not git.get("head"):
+        return None
+    if git.get("dirty_error"):
+        return "the staged files could not be compared with it"
+    parts = []
+    if git.get("dirty_tracked_files"):
+        parts.append(f"{git['dirty_tracked_files']} staged file(s) differ from it")
+    if git.get("not_in_head_files"):
+        parts.append(f"{git['not_in_head_files']} staged file(s) are not in it")
+    if git.get("outside_repo"):
+        parts.append(f"{git['outside_repo']} staged file(s) lie outside its repository")
+    return "; ".join(parts) or "the staged files match it"
 
 
 def check_integrity(payload: Payload, bundle: Bundle, guard: HoldoutGuard, *, gate: str) -> tuple[CheckResult, dict]:
@@ -1108,16 +1418,27 @@ def check_integrity(payload: Payload, bundle: Bundle, guard: HoldoutGuard, *, ga
     t0 = time.monotonic()
     findings: list[str] = []
     artifacts = [{"kind": k, "path": rel, "sha256": sha, "bytes": size} for k, rel, sha, size in payload.artifacts()]
-    git = git_state(bundle.project_dir)
+    git = git_state(bundle.project_dir, [s.path for s in bundle.staged])
     status = PASS
     if not git.get("head"):
         findings.append(f"git rev-parse HEAD failed: {git.get('error')}"
                         + ("" if gate == "routine" else f" (gate {gate} requires a commit to pin the reviewed code)"))
         status = WARN if gate == "routine" else FAIL
-    elif git.get("dirty_tracked_files"):
-        findings.append(f"working tree has {git['dirty_tracked_files']} modified tracked file(s): HEAD alone does "
-                        "not identify the reviewed code (the per-file hashes do)")
+    elif git.get("dirty_error"):
+        findings.append(f"could not compare the staged files with git HEAD: {git['dirty_error']}")
         status = WARN
+    else:
+        pinned = "HEAD alone does not identify the reviewed code (the per-file hashes do)"
+        if git.get("dirty_tracked_files"):
+            findings.append(f"{git['dirty_tracked_files']} staged file(s) differ from git HEAD "
+                            f"({', '.join(git['dirty'][:5])}): {pinned}")
+        if git.get("not_in_head_files"):
+            findings.append(f"{git['not_in_head_files']} staged file(s) are not in git HEAD "
+                            f"({', '.join(git['not_in_head'][:5])}): {pinned}")
+        if git.get("outside_repo"):
+            findings.append(f"{git['outside_repo']} staged file(s) lie outside the git repository: {pinned}")
+        if findings:
+            status = WARN
     verified = 0
     if bundle.manifest is not None:
         try:
@@ -1170,8 +1491,8 @@ def check_integrity(payload: Payload, bundle: Bundle, guard: HoldoutGuard, *, ga
 # =========================================================================== 5. baseline pytest
 
 
-_PYTEST_SUMMARY = re.compile(r"(\d+ (?:passed|failed|errors?|skipped|xfailed|xpassed|warnings?|deselected)"
-                             r"(?:, \d+ \w+)*) in [\d.]+s")
+_PYTEST_SUMMARY = re.compile(r"(?<!\d)(\d++ (?:passed|failed|errors?|skipped|xfailed|xpassed|warnings?|deselected)"
+                             r"(?:, \d++ \w++)*+) in [\d.]++s")
 
 _PYTEST_BOOT = r'''
 import json, os, re, sys
@@ -1311,15 +1632,14 @@ class OvenTripwire:
             self.fd = -1
 
 
-# The project's own test suite runs without the council's credentials (the judge's key, the reviewers' keys, the
-# vault passphrase) and without anything else named like a credential: code under review should not be able to
-# read them. COUNCIL_PYTEST_ENV (comma-separated names) lets a named non-council variable through.
-COUNCIL_CREDENTIALS: tuple[str, ...] = (
-    "ANTHROPIC_API_KEY", "CODEX_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
-    "GOOGLE_APPLICATION_CREDENTIALS", "COUNCIL_VAULT_PASSPHRASE",
-)
-_CREDENTIAL_NAME = re.compile(r"API_?KEY|ACCESS_?KEY|TOKEN|SECRET|PASSW(?:OR)?D|PASSPHRASE|PRIVATE_?KEY|CREDENTIAL|"
-                              r"AUTH", re.I)
+# The project's own test suite runs without the council's credentials (the judge's key, the reviewers' keys,
+# Colab's google.colab.ai token, the vault passphrase) and without anything else named like a credential: code
+# under review should not be able to read them. COUNCIL_PYTEST_ENV (comma-separated names) lets a named
+# non-council variable through. Nor can the suite read them from the council itself: envguard keeps them out of
+# the council's environment block and makes it non-dumpable, and the suite starts without CAP_SYS_PTRACE, in a
+# Landlock domain where the kernel has one (council.proc.confined), so the council's memory is out of its reach.
+COUNCIL_CREDENTIALS: tuple[str, ...] = envguard.CREDENTIAL_NAMES
+_CREDENTIAL_NAME = envguard.CREDENTIAL_NAME
 
 
 def baseline_env(environ: dict[str, str] | None = None) -> tuple[dict[str, str], list[str]]:
@@ -1351,12 +1671,14 @@ def run_baseline_pytest(project_dir: Path, args: list[str], guard: HoldoutGuard,
                                    "patterns": [r.pattern for r in guard.regexes],
                                    "events": sorted(_GUARDED_EVENTS), "args": full_args}), encoding="utf-8")
         log.write_text("", encoding="utf-8")
+        exposed = envguard.guard_process()["exposed"]     # the council's own environment block, as /proc shows it
         env, withheld = baseline_env()
         env.update({"PYTHONDONTWRITEBYTECODE": "1", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "NO_COLOR": "1",
                     "COUNCIL_SEALED_FILE": str(cfg), "COUNCIL_BLOCKED_LOG": str(log),
                     "COUNCIL_TALLY_FILE": str(tally)})
-        cmd = [python or sys.executable, "-c", _PYTEST_BOOT]
-        with OvenTripwire(guard._real) as wire:
+        with OvenTripwire(guard._real) as wire, \
+                confined([python or sys.executable, "-c", _PYTEST_BOOT], landlock="any",
+                         no_new_privs=True) as (cmd, confinement):
             try:
                 proc = run_group(cmd, cwd=project_dir, env=env, timeout=timeout_s)
             except subprocess.TimeoutExpired:
@@ -1364,6 +1686,9 @@ def run_baseline_pytest(project_dir: Path, args: list[str], guard: HoldoutGuard,
                                    elapsed_s=time.monotonic() - t0)
             touched, overflow = wire.events()
             tripwire = wire.status()
+            partial = bool(guard._real) and (wire.error is not None or bool(wire.unwatched))
+            confinement_status = confinement()
+        reach = envguard.keys_within_reach(confinement_status)
         blocked = [ln for ln in log.read_text(encoding="utf-8").splitlines() if ln.strip()]
         try:
             passed = int(json.loads(tally.read_text(encoding="utf-8"))["passed"])
@@ -1373,7 +1698,9 @@ def run_baseline_pytest(project_dir: Path, args: list[str], guard: HoldoutGuard,
     matches = list(_PYTEST_SUMMARY.finditer(out))
     summary = matches[-1].group(1) if matches else (out.strip().splitlines()[-1] if out.strip() else "no output")
     data = {"returncode": proc.returncode, "summary": summary, "args": full_args, "passed_tests": passed,
-            "tripwire": tripwire, "env_withheld": withheld}
+            "tripwire": tripwire, "env_withheld": withheld, "confinement": confinement_status,
+            "council_environ_exposed": exposed, "keys_within_reach": reach}
+    jailed = describe_child(confinement_status)
     elapsed = time.monotonic() - t0
     tail = out.strip().splitlines()[-12:]
     if blocked:
@@ -1389,10 +1716,17 @@ def run_baseline_pytest(project_dir: Path, args: list[str], guard: HoldoutGuard,
     if proc.returncode == 0 and not passed:     # e.g. --collect-only, or every test skipped: nothing was checked
         return CheckResult(name, FAIL, f"baseline suite ran no passing test (pytest exit 0: {summary}); a green "
                            "baseline needs at least one test that ran and passed", tail, data, elapsed)
+    if proc.returncode == 0 and partial:        # green, but a native or subprocess read could have gone unseen
+        return CheckResult(name, WARN, f"baseline suite green: {summary}; but the sealed-file tripwire is {tripwire}, "
+                           "so a read by native code or a subprocess may have gone unrecorded (on Linux, raise "
+                           "fs.inotify.max_user_watches)", [], data, elapsed)
+    if proc.returncode == 0 and reach:          # green, but the suite could read the council's keys through /proc
+        return CheckResult(name, WARN, f"baseline suite green: {summary}; but the suite could read the council's "
+                           f"credentials through /proc/<pid> ({len(reach)} way(s))", reach, data, elapsed)
     if proc.returncode == 0:
         return CheckResult(name, PASS, f"baseline suite green: {summary}; sealed-file tripwire {tripwire}"
-                           + (f"; {len(withheld)} credential variable(s) withheld from it" if withheld else ""), [],
-                           data, elapsed)
+                           + (f"; {len(withheld)} credential variable(s) withheld from it" if withheld else "")
+                           + f"; test process {jailed}", [], data, elapsed)
     return CheckResult(name, FAIL, f"baseline suite not green (exit {proc.returncode}): {summary}", tail, data, elapsed)
 
 
@@ -1426,11 +1760,43 @@ def check_holdout_window(bundle: Bundle, *, gate: str) -> CheckResult:
 
 def run_stage0(bundle: Bundle, *, gate: str,
                render_prompts: Callable[[Payload, dict], dict[str, str]] | None = None,
-               run_pytest: bool = True, seal_tolerance_ns: int = 0, python: str | None = None) -> Stage0Result:
-    """All Stage 0 checks. Never calls a model. Stops reading files as soon as a path-level check fails."""
+               run_pytest: bool = True, seal_tolerance_ns: int = 0, python: str | None = None,
+               council_inputs: dict[str, Path] | None = None) -> Stage0Result:
+    """All Stage 0 checks. Never calls a model. Stops reading files as soon as a path-level check fails.
+
+    A pre-flight that cannot complete (a staged file the OS will not read, a sealed hold-out that cannot be listed,
+    a bug) has not shown that the run is safe, so it is a violation too: a FAIL ``stage0_error`` check, which ends
+    the run like any other, with a BLOCKED READ and ``sys.exit(1)``. Nothing it loaded is kept. (A file that is not
+    UTF-8 and a sample DuckDB cannot open fail ``sample_policy``; a failing git is an ``artifact_integrity`` WARN or
+    FAIL.)"""
     report = Stage0Report(gate)
-    guard = HoldoutGuard(bundle.holdout, bundle.project_dir)
+    try:
+        guard = HoldoutGuard(bundle.holdout, bundle.project_dir)
+    except Exception as exc:                                    # noqa: BLE001 - any failure is a violation
+        res = Stage0Result(report, HoldoutGuard([], bundle.project_dir))
+        report.add(_stage0_error(exc, "while enumerating the sealed hold-out"))
+        return res
     res = Stage0Result(report, guard)
+    try:
+        _stage0_checks(bundle, res, gate=gate, render_prompts=render_prompts, run_pytest=run_pytest,
+                       seal_tolerance_ns=seal_tolerance_ns, python=python, council_inputs=council_inputs or {})
+    except Exception as exc:                                    # noqa: BLE001 - any failure is a violation
+        res.payload, res.prompts = None, {}
+        report.add(_stage0_error(exc, f"after {len(report.checks)} check(s)"))
+    return res
+
+
+def _stage0_error(exc: BaseException, where: str) -> CheckResult:
+    import traceback
+    return CheckResult("stage0_error", FAIL, f"Stage 0 could not complete {where}: {type(exc).__name__}: "
+                       f"{str(exc)[:300]} (fail closed: nothing was sent)",
+                       traceback.format_exception_only(type(exc), exc)[-1:])
+
+
+def _stage0_checks(bundle: Bundle, res: Stage0Result, *, gate: str,
+                   render_prompts: Callable[[Payload, dict], dict[str, str]] | None, run_pytest: bool,
+                   seal_tolerance_ns: int, python: str | None, council_inputs: dict[str, Path]) -> None:
+    report, guard = res.report, res.guard
 
     # A. paths only (nothing staged is opened yet)
     for c in check_holdout(guard, gate=gate, seal_file=bundle.holdout_seal, mtime_tolerance_ns=seal_tolerance_ns):
@@ -1439,14 +1805,16 @@ def run_stage0(bundle: Bundle, *, gate: str,
     report.add(check_staged_not_sealed(bundle.staged, guard))
     report.add(check_credential_filenames(bundle.staged))
     report.add(check_payload_paths(bundle.staged, bundle.project_dir))
+    if council_inputs:
+        report.add(check_council_inputs(council_inputs, guard))
     if not report.passed:
-        return res
+        return
 
     # B. contents (under the armed guard, so even an unforeseen path cannot open a sealed file)
     with guard.armed():
         payload = load_payload(bundle)
         res.payload = payload
-        texts = payload.texts()
+        texts = payload.scan_texts()            # samples in full, not only their (clipped) prompt rendering
         report.add(check_payload_content(payload))
         report.add(check_secrets(texts))
         report.add(check_holdout_references(texts, guard))
@@ -1465,14 +1833,13 @@ def run_stage0(bundle: Bundle, *, gate: str,
             report.add(CheckResult("baseline_pytest", SKIP, "no [pytest] table in the bundle" if bundle.pytest_args
                                    is None else "skipped on request"))
         if not report.passed or render_prompts is None:
-            return res
+            return
 
         # C. the exact prompt payloads that would leave this machine
         res.prompts = render_prompts(payload, res.manifest)
         report.add(check_prompt_sizes(res.prompts))
         report.add(check_secrets(res.prompts, "prompt_secret_scan"))
         report.add(check_holdout_references(res.prompts, guard, "prompt_holdout_scan"))
-    return res
 
 
 def enforce(result: Stage0Result, say: Callable[[str], None] = print) -> None:

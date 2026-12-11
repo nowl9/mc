@@ -23,13 +23,16 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import json
 import os
 import platform
 import re
 import stat
 import struct
+import sys
 
-__all__ = ["JailError", "apply", "describe", "landlock_abi", "plan_read_rules", "runtime_read_roots"]
+__all__ = ["JailError", "apply", "confine_child", "describe", "describe_child", "landlock_abi", "plan_read_rules",
+           "runtime_read_roots"]
 
 
 class JailError(OSError):
@@ -92,7 +95,7 @@ _NR = {  # name: (x86_64, aarch64 / asm-generic)
     "pivot_root": (155, 41), "chroot": (161, 51), "setrlimit": (160, 164), "prlimit64": (302, 261),
     "kcmp": (312, 272), "open_tree": (428, 428), "move_mount": (429, 429), "fsopen": (430, 430),
     "fsconfig": (431, 431), "fsmount": (432, 432), "fspick": (433, 433), "mount_setattr": (442, 442),
-    "seccomp": (317, 277), "capset": (126, 91),
+    "seccomp": (317, 277), "capset": (126, 91), "capget": (125, 90),
 }
 _DENIED_CALLS = (
     "socket", "socketpair", "setsid", "setpgid", "ptrace", "process_vm_readv", "process_vm_writev", "tkill",
@@ -441,6 +444,184 @@ def apply(*, read=(), read_files=(), write=(), sealed=(), sealed_roots=(), seale
     return st
 
 
+# --------------------------------------------------------------------------- a trusted child, lightly confined
+
+# The project's test suite and the reviewer CLIs cannot run in the sandbox's jail (they need the network, the
+# project tree, their own sandboxes). What they must not do is read the memory of the council, of the notebook
+# kernel or of the shell, which hold the keys. Run as ``python -I -S jail.py --confine CONFIG -- COMMAND...``
+# (see council.proc.confined), this module takes CAP_SYS_PTRACE out of what COMMAND will hold and, where the
+# kernel has Landlock, puts it in a domain of its own: the kernel then refuses it ptrace access (/proc/<pid>/mem,
+# process_vm_readv) to every process outside the domain, whatever its user and capabilities.
+CAP_SETPCAP, CAP_SYS_PTRACE, CAP_SYS_ADMIN = 8, 19, 21
+_FS_MAKE_BLOCK = 1 << 11
+_SCOPE_SIGNAL = 1 << 1
+
+
+def _capget():
+    hdr = _CapHeader(0x20080522, 0)
+    data = (_CapData * 2)()
+    _syscall(_nr("capget"), ctypes.addressof(hdr), ctypes.addressof(data))
+    return data
+
+
+def _held(data, cap: int, field: str) -> bool:
+    idx, bit = divmod(cap, 32)
+    return bool(getattr(data[idx], field) >> bit & 1)
+
+
+def _lower_ptrace() -> str:
+    """Take CAP_SYS_PTRACE out of the bounding, inheritable and ambient sets: what this process execs next does
+    not hold it (root included: root's programs get the bounding set). Returns 'dropped' or 'not held'."""
+    try:
+        in_bset = _prctl(23, CAP_SYS_PTRACE) == 1          # PR_CAPBSET_READ
+    except JailError:
+        in_bset = False
+    if in_bset:
+        try:
+            _prctl(24, CAP_SYS_PTRACE)                      # PR_CAPBSET_DROP, needs CAP_SETPCAP
+            in_bset = False
+        except JailError as exc:
+            if exc.errno != errno.EPERM:
+                raise
+    try:
+        _prctl(47, 3, CAP_SYS_PTRACE)                       # PR_CAP_AMBIENT, PR_CAP_AMBIENT_LOWER
+    except JailError:
+        pass
+    data = _capget()
+    idx, bit = divmod(CAP_SYS_PTRACE, 32)
+    if _held(data, CAP_SYS_PTRACE, "inheritable"):
+        data[idx].inheritable &= ~(1 << bit) & 0xFFFFFFFF
+        hdr = _CapHeader(0x20080522, 0)
+        _syscall(_nr("capset"), ctypes.addressof(hdr), ctypes.addressof(data))
+    if not in_bset:
+        return "dropped"
+    if os.geteuid() != 0 and not _held(data, CAP_SYS_PTRACE, "permitted"):
+        return "not held"            # an unprivileged process: its programs gain it only through file capabilities
+    raise JailError(errno.EPERM, "CAP_SYS_PTRACE stays in the bounding set (no CAP_SETPCAP)")
+
+
+def _child_domain(abi: int, landlock: str) -> str:
+    """Enter a Landlock domain that restricts nothing a test suite or a CLI needs: with ABI 6+, only signals to
+    processes outside it; before that (``landlock='any'``), only the creation of block devices, which also
+    stops mount(2) inside it. Either way the kernel refuses ptrace access to processes outside the domain."""
+    if abi >= 6:
+        attr, kind = struct.pack("=QQQ", 0, 0, _SCOPE_SIGNAL), f"Landlock signal scope (ABI {abi})"
+    elif landlock == "any":
+        attr, kind = struct.pack("=Q", _FS_MAKE_BLOCK), f"Landlock domain (ABI {abi})"
+    else:
+        return ""
+    buf = ctypes.create_string_buffer(attr, len(attr))
+    ruleset = _syscall(_LL_CREATE, ctypes.addressof(buf), len(attr), 0)
+    try:
+        _syscall(_LL_RESTRICT, ruleset, 0)
+    finally:
+        os.close(ruleset)
+    return kind
+
+
+def confine_child(*, landlock: str = "scope", no_new_privs: bool = False) -> dict:
+    """Confine the calling process before it execs a trusted child. Never raises.
+
+    ``landlock``: ``'scope'`` enters a domain only on ABI 6+ (signal scope, which leaves mount(2) alone, as a
+    CLI that builds its own sandbox may need); ``'any'`` also uses a block-device domain on older ABIs; ``'none'``
+    skips Landlock. Entering a domain needs CAP_SYS_ADMIN or ``no_new_privs``, which is set only when
+    ``no_new_privs`` allows it (it stops setuid programs from gaining privileges)."""
+    st: dict = {"ptrace": "unchanged", "landlock": "", "no_new_privs": False, "errors": []}
+    if platform.system() != "Linux":
+        st["errors"].append(f"no confinement on {platform.system()}")
+        return st
+    try:
+        st["ptrace"] = _lower_ptrace()
+    except (JailError, AttributeError, OSError) as exc:
+        st["errors"].append(f"CAP_SYS_PTRACE: {exc}")
+    if landlock == "none":
+        return st
+    abi = landlock_abi()
+    if not abi:
+        st["errors"].append("this kernel has no Landlock")
+        return st
+    if abi < 6 and landlock != "any":
+        st["errors"].append(f"Landlock ABI {abi} has no signal scope; no domain entered")
+        return st
+    try:
+        admin = _held(_capget(), CAP_SYS_ADMIN, "effective")
+    except (JailError, AttributeError, OSError):
+        admin = False
+    if not admin:
+        if not no_new_privs:
+            st["errors"].append("a Landlock domain needs no_new_privs here; none entered")
+            return st
+        try:
+            _prctl(38, 1)                                   # PR_SET_NO_NEW_PRIVS
+            st["no_new_privs"] = True
+        except (JailError, AttributeError) as exc:
+            st["errors"].append(f"no_new_privs: {exc}")
+            return st
+    try:
+        st["landlock"] = _child_domain(abi, landlock)
+    except (JailError, OSError) as exc:
+        st["errors"].append(f"Landlock: {exc}")
+    return st
+
+
+def describe_child(st: dict | None) -> str:
+    if not st:
+        return "not confined"
+    parts = []
+    if st.get("ptrace") == "dropped":
+        parts.append("without CAP_SYS_PTRACE")
+    elif st.get("ptrace") == "not held":
+        parts.append("unprivileged")
+    if st.get("landlock"):
+        parts.append(f"in a {st['landlock']}")
+    if st.get("errors"):
+        parts.append("; ".join(st["errors"]))
+    return ", ".join(parts) or "not confined"
+
+
+def _start_environ() -> dict:
+    """The environment this process was started with (Python's start-up may have added LC_CTYPE since)."""
+    try:
+        with open("/proc/self/environ", "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return dict(os.environ)
+    env = {}
+    for raw in data.split(b"\0"):
+        key, eq, value = raw.partition(b"=")
+        if eq and key:
+            env[key] = value
+    return env
+
+
+def _launch(argv: list[str]) -> int:
+    """``python -I -S jail.py --confine CONFIG -- COMMAND...``: :func:`confine_child`, record what holds in
+    CONFIG's ``status`` file, then exec COMMAND (searched on its own PATH) with the environment this process was
+    started with."""
+    if len(argv) < 4 or argv[0] != "--confine" or argv[2] != "--":
+        print("usage: jail.py --confine CONFIG -- COMMAND...", file=sys.stderr)
+        return 64
+    try:
+        cfg = json.loads(argv[1])
+    except ValueError:
+        print("jail.py: CONFIG is not JSON", file=sys.stderr)
+        return 64
+    st = confine_child(landlock=str(cfg.get("landlock", "scope")), no_new_privs=bool(cfg.get("no_new_privs")))
+    if cfg.get("status"):
+        try:
+            with open(cfg["status"], "w", encoding="utf-8") as fh:
+                json.dump(st, fh)
+        except OSError:
+            pass
+    cmd = argv[3:]
+    try:
+        os.execvpe(cmd[0], cmd, _start_environ())
+    except OSError as exc:
+        print(f"jail.py: cannot run {cmd[0]}: {exc.strerror}", file=sys.stderr)
+        return 127
+    return 127                                              # pragma: no cover - execvpe does not return
+
+
 def describe(st: dict) -> str:
     parts = [f"Landlock ABI {st['landlock']} ({st['landlock_rules']} rules)" if st.get("landlock")
              else "no Landlock"]
@@ -451,3 +632,7 @@ def describe(st: dict) -> str:
     if st.get("errors"):
         parts.append("; ".join(st["errors"]))
     return ", ".join(parts)
+
+
+if __name__ == "__main__":
+    raise SystemExit(_launch(sys.argv[1:]))

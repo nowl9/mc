@@ -8,6 +8,7 @@ demo bundle written to a temporary directory.
 from __future__ import annotations
 
 import ast
+import contextlib
 import dataclasses
 import hashlib
 import importlib
@@ -34,12 +35,13 @@ from pathlib import Path
 import pytest
 
 import council
-from council import citations, demo, jail, prompts, providers, runner, schemas
+from council import citations, demo, envguard, jail, prompts, providers, runner, schemas
+from council import proc as council_proc
 from council import colab_bootstrap as cb
 from council import stage0_gates as s0
 from council.bundle import BundleError, load_bundle, load_payload
-from council.duckdb_sandbox import (DuckDBSandbox, SandboxConfig, SandboxPolicyError, SnippetResult,
-                                    check_python_policy, detect_language)
+from council.duckdb_sandbox import (RESULT_SENTINEL, DuckDBSandbox, SandboxConfig, SandboxPolicyError,
+                                    SnippetResult, check_python_policy, detect_language)
 
 REPO = Path(__file__).resolve().parents[1]
 METRICS = schemas.METRIC_FIELDS
@@ -303,7 +305,8 @@ def clean_payload(clean_project):
 def clean_prompts(clean_project, clean_payload):
     b = load_bundle(clean_project.bundle)
     ctx = prompts.RunContext(title=b.title, gate="routine", required=b.required_for("routine"),
-                             git_head=clean_project.git_head, git_dirty=False, holdout_files=30, holdout_bytes=2685,
+                             git_head=clean_project.git_head, git_status="the staged files match it",
+                             holdout_files=30, holdout_bytes=2685,
                              holdout_window=b.holdout_window, manifest_sha256sum="")
     return {rid: prompts.build_review_prompt(rid, clean_payload, ctx) for rid in schemas.REVIEWERS}, ctx
 
@@ -311,6 +314,9 @@ def clean_prompts(clean_project, clean_payload):
 @pytest.fixture(scope="session")
 def sandbox(clean_project) -> DuckDBSandbox:
     return DuckDBSandbox(SandboxConfig(samples=[("demo_sample", clean_project.root / demo.SAMPLE_REL)]))
+
+
+needs_landlock = pytest.mark.skipif(not jail.landlock_abi(), reason="this kernel has no Landlock")
 
 
 # =========================================================================== 1. schemas
@@ -461,14 +467,126 @@ def test_a_rejected_reply_is_read_leniently_for_what_it_said():
                      "false_checks": ["both_15d_halves_positive"]}
     wrapped = json.dumps({"response": json.dumps(review("NEEDS_ESCALATION", [claim(flag="NEEDS_ESCALATION")]))})
     assert schemas.loose_review_facts(wrapped)["verdicts"] == ["NEEDS_ESCALATION"]
-    repaired = schemas.validate_review(review()).model
-    assert runner.repair_changes(first, repaired) == [
+    fixed = json.dumps(review())
+    repaired = schemas.validate_review(fixed).model
+    assert runner.repair_changes(first, repaired, fixed) == [
         "the repair changed the verdict (FAIL -> PASS)", "the repair dropped 1 FAIL flag(s)",
         "the repair dropped 1 NEEDS_ESCALATION flag(s)",
         "the repair turned both_15d_halves_positive from false to true"]
     same = json.dumps({**review(), "epistemic_claims": [claim(basis=[{"citation": "made_up", "application": "x"}])]})
-    assert runner.repair_changes(same, repaired) == []
-    assert runner.repair_changes("I could not finish.", repaired) == []
+    assert runner.repair_changes(same, repaired, fixed) == []
+    assert runner.repair_changes("I could not finish.", repaired, fixed) == []
+    # a FAIL inside two envelopes, escaped twice, is still read (the JSON reader takes any number of backslashes)
+    doubly = json.dumps({"response": json.dumps({"result": json.dumps(review("FAIL", [claim(flag="FAIL")]))})})
+    assert "the repair changed the verdict (FAIL -> PASS)" in runner.repair_changes(doubly, repaired, fixed)
+    assert schemas.loose_review_facts(doubly)["verdicts"] == ["FAIL"]
+
+
+@pytest.mark.parametrize("first", [
+    "Verdict: FAIL. The fee floor is wrong (flag: FAIL); uses_settle_cw: false.",
+    "verdict: FAIL\nepistemic_claims:\n  - flag: FAIL\nindependent_metrics_check:\n  uses_settle_cw: false\n",
+    "{'verdict': 'FAIL', 'epistemic_claims': [{'flag': 'FAIL'}], 'independent_metrics_check': {'uses_settle_cw': False}}",
+    "**Verdict:** FAIL — one claim (flag = FAIL), and uses_settle_cw = false.",
+    "\x1b[1mThe verdict is fail\x1b[0m: one claim carries flag: fail, and USES_SETTLE_CW: FALSE.",
+    "| Verdict | **FAIL** |\n|---|---|\n| flag | `FAIL` |\n| uses_settle_cw | false |\n",
+    "**Verdict:** `FAIL`; flag => FAIL; `uses_settle_cw`: `false`",
+    "Final verdict (FAIL): flag - FAIL, and uses_settle_cw is false.",
+], ids=["prose", "yaml", "python-dict", "markdown", "lower-case", "md-table", "code-spans", "parenthesised"])
+def test_a_rejected_reply_in_any_form_still_counts_against_its_repair(first):
+    """A repair may fix form, never findings: a FAIL said as a name and value in prose, YAML, Markdown or a Python
+    dict counts like JSON."""
+    fixed = json.dumps(review())
+    repaired = schemas.validate_review(fixed).model
+    assert runner.repair_changes(first, repaired, fixed) == [
+        "the repair changed the verdict (FAIL -> PASS)", "the repair dropped 1 FAIL flag(s)",
+        "the repair turned uses_settle_cw from false to true"]
+    assert schemas.loose_review_facts(first)["verdicts"] == []                  # the JSON-only reading ignores it
+    assert schemas.loose_review_facts(first, any_form=True)["verdicts"] == ["FAIL"]
+    # words that only resemble the facts do not count
+    assert runner.repair_changes("verdicts differ; red_flag: fail-safe is no key; a FAILED import; a PASSing test; "
+                                 "the guard is flag: fail-closed", repaired, fixed) == []
+
+
+def test_the_lenient_reading_stops_where_the_readme_says():
+    """README (Reviewers): lower-case prose with no verdict key is not read, and an upper-case FAIL in prose counts
+    only as a token. If the reader learns more shapes, this test and that sentence change together."""
+    fixed = json.dumps(review())
+    repaired = schemas.validate_review(fixed).model
+    for text in ("my verdict would be fail: claim 1 fails", "I'd say this needs escalation."):
+        assert runner.repair_changes(text, repaired, fixed) == [], text
+    assert runner.repair_changes("My verdict would be FAIL.", repaired, fixed) == [
+        "the rejected reply said FAIL 1 more time(s) than its repair (a table cell, a code span or prose the council "
+        "reads as no verdict or flag)"]
+    assert runner.repair_changes("Verdict - fail", repaired, fixed) == ["the repair changed the verdict (FAIL -> PASS)"]
+
+
+def test_a_repair_that_keeps_a_quoted_fail_is_not_a_change_but_one_that_drops_a_fail_cell_is():
+    """A finding that quotes an earlier council's 'Verdict: FAIL' (STATE.md lineage) is kept by a form-only repair
+    and cancels out; a claims-table FAIL cell that names no flag still counts when the repair drops it."""
+    lineage = "STATE.md:40 records the 2026-11-02 council run (Verdict: FAIL, flag: FAIL, fee floor)."
+    rejected = json.dumps(review(claims=[claim(finding=lineage, basis=[{"citation": "glosten_milgrom_1986",
+                                                                        "application": "x"}])]))
+    fixed = json.dumps(review(claims=[claim(finding=lineage)]))
+    repaired = schemas.validate_review(fixed).model
+    assert repaired.verdict == "PASS" and runner.repair_changes(rejected, repaired, fixed) == []
+    narrated = json.dumps(review(claims=[claim(finding="On reflection the earlier Verdict: FAIL was wrong.")]))
+    assert runner.repair_changes("Verdict: FAIL", schemas.validate_review(narrated).model, narrated) == [
+        "the repair changed the verdict (FAIL -> PASS)"]
+    table = "| # | domain | flag | file |\n|---|---|---|---|\n| 1 | fail_closed_execution | FAIL | strategy/x.py:12 |\n"
+    clean = json.dumps(review())
+    assert runner.repair_changes(table, schemas.validate_review(clean).model, clean) == [
+        "the rejected reply said FAIL 1 more time(s) than its repair (a table cell, a code span or prose the council "
+        "reads as no verdict or flag)"]
+
+
+def test_reading_a_reply_takes_linear_time_on_degenerate_output():
+    """The readers run inside the council lock with no provider timeout: a whitespace or backslash run must not
+    make them backtrack (it once took minutes at 100k characters)."""
+    import time
+
+    n = 200_000
+    for text in ("Verdict" + " " * n + "x", '{"verdict":' + "\n" * n, "\\" * n + '"', "uses_settle_cw" + " *|" * n,
+                 "\x1b]" * n):
+        t0 = time.perf_counter()
+        schemas.loose_review_facts(text, any_form=True)
+        schemas.loose_review_facts(text)
+        runner.repair_changes(text, schemas.validate_review(review()).model, text)
+        assert time.perf_counter() - t0 < 2.0, text[:20]
+
+
+def test_a_malformed_draft_next_to_a_valid_reply_makes_it_ambiguous():
+    """Strict parsing skips a draft with a trailing comma; read leniently, it still contradicts the answer."""
+    good = json.dumps(review(), indent=1)
+    bad = json.dumps(review("FAIL", [claim(flag="FAIL")], false={"uses_settle_cw"}), indent=1)
+    bad = bad[:-2] + ",\n}"                                               # a trailing comma: not JSON
+    for text in ("Draft:\n" + bad + "\nFinal:\n" + good, good + "\nOn reflection:\n" + bad):
+        with pytest.raises(schemas.AmbiguousReplyError, match="contradicts it"):
+            schemas.extract_json_object(text)
+        out = schemas.validate_review(text)
+        assert not out.ok and "another verdict (FAIL)" in out.errors[0] and "uses_settle_cw = false" in out.errors[0]
+    quoting = review(claims=[claim(finding='the scorer prints {"verdict": "FAIL", "flag": "FAIL"} on a red run')])
+    for text in (json.dumps(quoting), "Here is my review.\n```json\n" + json.dumps(quoting) + "\n```\nVerdict: PASS"):
+        assert schemas.validate_review(text).ok                       # quotes inside the answer do not count
+    # prose around a valid answer is not a draft: only a JSON-shaped verdict, flag or check can contradict it
+    prose = good + "\nNothing here needs flag: FAIL, and uses_settle_cw: false would be wrong.\n"
+    out = schemas.validate_review(prose)
+    assert out.ok and out.model.verdict == "PASS", out.errors
+    assert not schemas.validate_review(good + '\n"verdict": "FAIL"\n').ok   # a JSON-shaped one does
+
+
+def test_an_envelope_is_held_to_the_same_rules_as_a_bare_reply():
+    """Two envelopes with different answers, or a draft next to the envelope, make the reply ambiguous."""
+    good, fail = json.dumps(review()), json.dumps(review("FAIL", [claim(flag="FAIL")]))
+    bad = json.dumps(review("FAIL", [claim(flag="FAIL")]), indent=1)[:-2] + ",\n}"     # a malformed draft
+    for text in (json.dumps({"message": good}) + "\n" + json.dumps({"result": fail}),          # two answers
+                 json.dumps({"response": good, "text": fail}),                                 # in one envelope
+                 bad + "\n" + json.dumps({"response": good})):                                 # a draft beside it
+        with pytest.raises(schemas.AmbiguousReplyError):
+            schemas.extract_json_object(text)
+        assert not schemas.validate_review(text).ok
+    for text in (json.dumps({"response": good}), json.dumps({"response": good}) + "\n" + json.dumps({"result": good}),
+                 "codex says:\n" + json.dumps({"response": json.dumps({"result": good})})):
+        assert schemas.validate_review(text).ok, text                  # one answer, or the same one repeated
 
 
 @pytest.mark.parametrize("text", ['{"a": NaN}', '{"a": Infinity}', '{"a": 1, "a": 2}'])
@@ -826,6 +944,54 @@ def test_stage0_only_stats_the_sealed_holdout(clean_project):
     assert len(files) == 30 and all(set(v) == {"mtime_ns", "size"} for v in files.values())
 
 
+def test_stage0_git_checks_never_read_a_committed_holdout(make_project):
+    # The demo commits its hold-out, so git tracks all 30 sealed files, racily clean. `git status` refreshed the
+    # whole index and re-hashed every one of them in a git child the audit hook cannot see.
+    p = make_project()
+    if not p.git_head:
+        pytest.skip("git unavailable")
+    guard = s0.HoldoutGuard([demo.HOLDOUT_GLOB], p.root)
+    tracked = subprocess.run(["git", "-C", str(p.root), "ls-files", "data/holdout"], capture_output=True,
+                             text=True, check=True).stdout.split()
+    assert len(tracked) == 30
+    state = p.root / "STATE.md"
+    state.write_text(state.read_text(encoding="utf-8") + "\nedited after the commit\n", encoding="utf-8")
+    old = (p.root / "GRAVEYARD.md").stat().st_mtime - 3600     # touched only: same content as HEAD, but an mtime
+    os.utime(p.root / "GRAVEYARD.md", (old, old))             # an hour off, so git's stat check sees a change
+    with s0.OvenTripwire(guard._real) as wire:
+        if wire.error:
+            pytest.skip(wire.error)
+        res = s0.run_stage0(load_bundle(p.bundle), gate="routine", run_pytest=False)
+        touched, overflow = wire.events()
+    assert touched == {} and not overflow
+    chk = res.report.by_name("artifact_integrity")
+    assert res.manifest["git"]["dirty"] == ["STATE.md"] and chk.status == "WARN"
+    assert "1 staged file(s) differ from git HEAD (STATE.md)" in chk.findings[0]
+
+
+def test_a_staged_file_git_has_never_seen_is_not_called_head_code(make_project, tmp_path):
+    """A new, uncommitted strategy file is not in HEAD: the reviewers must not be told the staged files match it."""
+    p = make_project()
+    if not p.git_head:
+        pytest.skip("git unavailable")
+    (p.root / "strategy" / "new_quoter.py").write_text("def quote():\n    return None\n", encoding="utf-8")
+    outside = tmp_path / "elsewhere" / "helper.py"
+    outside.parent.mkdir()
+    outside.write_text("X = 1\n", encoding="utf-8")
+    git = s0.git_state(p.root, [p.root / "strategy" / "new_quoter.py", p.root / demo.QUOTER, outside])
+    assert (git["not_in_head"], git["dirty"], git["outside_repo"]) == (["strategy/new_quoter.py"], [], 1)
+    assert s0.git_status_note(git) == "1 staged file(s) are not in it; 1 staged file(s) lie outside its repository"
+    b = load_bundle(bundle_json(p, targets=[demo.QUOTER, "strategy/new_quoter.py"]))
+    res = s0.run_stage0(b, gate="prestate-freeze", run_pytest=False)
+    chk = res.report.by_name("artifact_integrity")
+    assert chk.status == "WARN" and "1 staged file(s) are not in git HEAD (strategy/new_quoter.py)" in chk.findings[0]
+    ctx = runner._context(b, "prestate-freeze", b.required_for("prestate-freeze"), res.manifest)
+    assert f"GIT HEAD: {p.git_head} (1 staged file(s) are not in it)" in ctx.render()
+    clean = s0.run_stage0(load_bundle(p.bundle), gate="routine", run_pytest=False)
+    assert "(the staged files match it)" in runner._context(b, "routine", (), clean.manifest).render()
+    assert s0.git_status_note({"head": "abc", "dirty_error": "boom"}) == "the staged files could not be compared with it"
+
+
 def test_armed_guard_blocks_every_audited_touch_of_the_oven(make_project):
     p = make_project()
     guard = s0.HoldoutGuard([demo.HOLDOUT_GLOB], p.root)
@@ -1106,6 +1272,233 @@ def test_baseline_pytest_never_sees_the_councils_credentials(make_project, monke
     assert "PROJECT_FIXTURE_TOKEN" not in chk.data["env_withheld"] and "withheld from it" in chk.detail
 
 
+# A scrubbed environment is not enough: a child can read /proc/<parent>/environ, the environment its parent was
+# started with, and as root (or the same user) often the parent's memory. The keys must be in neither.
+needs_proc = pytest.mark.skipif(not Path("/proc/self/environ").exists(), reason="needs /proc")
+
+GUARD_PROBE = r'''
+import ctypes, json, os, subprocess, sys
+from council import envguard
+value = sys.argv[1]
+before = open("/proc/self/environ", "rb").read()
+st = envguard.guard_process()
+libc = ctypes.CDLL(None)
+libc.getenv.restype = ctypes.c_char_p
+inherited = subprocess.run([sys.executable, "-c", "import os, sys; print(os.environ.get('ANTHROPIC_API_KEY') == sys.argv[1])",
+                            value], capture_output=True, text=True).stdout.strip()
+print(json.dumps({"status": st, "in_block_before": value.encode() in before,
+                  "in_block_after": value.encode() in open("/proc/self/environ", "rb").read(),
+                  "os_environ": os.environ.get("ANTHROPIC_API_KEY") == value,
+                  "getenv": libc.getenv(b"ANTHROPIC_API_KEY") == value.encode(), "inherited": inherited == "True",
+                  "fd_var": envguard.FD_VAR in os.environ, "dumpable": libc.prctl(3, 0, 0, 0, 0)}))
+'''
+
+
+@needs_proc
+@pytest.mark.parametrize("route", ["environment", "pipe"])
+def test_the_guard_keeps_keys_out_of_the_environment_block_and_usable(route):
+    value = j("probe-", "judge-", os.urandom(12).hex())
+    env, fds = dict(os.environ, ANTHROPIC_API_KEY=value), ()
+    if route == "pipe":                         # the notebook's council(...): the keys never enter the block
+        env, fd = envguard.handover(env)
+        assert "ANTHROPIC_API_KEY" not in env and env[envguard.FD_VAR] == str(fd)
+        fds = (fd,)
+    try:
+        out = subprocess.run([sys.executable, "-c", GUARD_PROBE, value], cwd=REPO, env=env, pass_fds=fds,
+                             capture_output=True, text=True, timeout=120)
+    finally:
+        for fd in fds:
+            os.close(fd)
+    got = json.loads(out.stdout)
+    assert got["in_block_before"] is (route == "environment"), got
+    assert not got["in_block_after"] and got["status"]["exposed"] == [], got
+    assert got["os_environ"] and got["getenv"] and got["inherited"], got      # still usable, by the council and libc
+    assert not got["fd_var"] and got["dumpable"] == 0 and not got["status"]["errors"], got
+    assert "ANTHROPIC_API_KEY" in got["status"]["scrubbed" if route == "environment" else "restored"]
+
+
+def test_a_hand_over_that_is_not_one_changes_nothing(tmp_path, monkeypatch):
+    plain = {"PATH": "/bin", "LANG": "C.UTF-8"}
+    assert envguard.handover(plain) == (plain, None)
+    big = dict(plain, ANTHROPIC_API_KEY="x" * (70 * 1024))                # past a pipe's buffer: left to the scrub
+    assert envguard.handover(big) == (big, None)
+    assert envguard._restore("0") == ([], f"{envguard.FD_VAR}=0 names a standard stream; ignored")
+    assert "not a file descriptor" in envguard._restore("three")[1]
+    with open(tmp_path / "plain-file", "wb") as fh:
+        assert "does not name a pipe" in envguard._restore(str(fh.fileno()))[1]
+    r, w = os.pipe()
+    os.write(w, b"some other writer")
+    os.close(w)
+    assert envguard._restore(str(r)) == ([], f"{envguard.FD_VAR}: not a council hand-over")
+    # a well-formed hand-over still sets only credential-named variables (never LD_PRELOAD or PATH)
+    monkeypatch.setenv("PROBE_SERVICE_TOKEN", "before")
+    monkeypatch.setenv("PATH", os.environ["PATH"])
+    body = json.dumps({"PROBE_SERVICE_TOKEN": "after", "LD_PRELOAD": "/tmp/x.so", "PATH": "/nowhere"}).encode()
+    r, w = os.pipe()
+    os.write(w, envguard._MAGIC + struct.pack(">I", len(body)) + body)
+    os.close(w)
+    assert envguard._restore(str(r)) == (["PROBE_SERVICE_TOKEN"], None)
+    assert os.environ["PROBE_SERVICE_TOKEN"] == "after" and "LD_PRELOAD" not in os.environ
+    assert os.environ["PATH"] != "/nowhere"
+
+
+PROC_PROBE_TEST = '''
+    import hashlib, json, os
+
+    def test_probe_the_council_from_inside_the_suite():
+        ppid, want = os.getppid(), os.environ["PROBE_NEEDLE_SHA256"]
+        found = {"own_env_has_needle": any(hashlib.sha256(v.encode()).hexdigest() == want
+                                           for v in os.environ.values())}
+        try:
+            block = open(f"/proc/{ppid}/environ", "rb").read()
+            found["environ"] = "read"
+            found["needle_in_environ"] = any(hashlib.sha256(e.partition(b"=")[2]).hexdigest() == want
+                                             for e in block.split(b"\\0"))
+        except OSError as exc:
+            found["environ"], found["needle_in_environ"] = type(exc).__name__, False
+        try:
+            open(f"/proc/{ppid}/mem", "rb").close()
+            found["mem"] = "open"
+        except OSError as exc:
+            found["mem"] = type(exc).__name__
+        with open(os.environ["PROBE_OUT"], "w", encoding="utf-8") as fh:
+            json.dump(found, fh)
+'''
+
+
+@needs_proc
+@pytest.mark.parametrize("route", ["environment", "pipe"])
+def test_the_baseline_suite_cannot_read_the_councils_keys_through_proc(make_project, tmp_path, route):
+    p = make_project()
+    (p.root / "tests" / "test_zz_probe.py").write_text(textwrap.dedent(PROC_PROBE_TEST), encoding="utf-8")
+    value = j("probe-", "judge-", os.urandom(12).hex())       # the council holds it as its judge key
+    found_file = tmp_path / "found.json"
+    env = dict(os.environ, ANTHROPIC_API_KEY=value, PROBE_OUT=str(found_file),
+               PROBE_NEEDLE_SHA256=hashlib.sha256(value.encode()).hexdigest())
+    fds: tuple[int, ...] = ()
+    if route == "pipe":
+        env, fd = envguard.handover(env)
+        fds = (fd,)
+    try:
+        r = subprocess.run([sys.executable, "-m", "council", "stage0", str(p.bundle), "--json"], cwd=REPO, env=env,
+                           pass_fds=fds, capture_output=True, text=True, timeout=600)
+    finally:
+        for fd in fds:
+            os.close(fd)
+    assert r.returncode == 0, (r.stdout[-3000:], r.stderr[-3000:])
+    found = json.loads(found_file.read_text(encoding="utf-8"))
+    assert found["environ"] in ("read", "PermissionError") and found["needle_in_environ"] is False, found
+    assert found["own_env_has_needle"] is False, found
+    report = json.loads(r.stdout[: r.stdout.rindex("Stage 0 PASSED")])["report"]
+    chk = next(c for c in report["checks"] if c["name"] == "baseline_pytest")
+    assert chk["status"] == "PASS" and chk["data"]["council_environ_exposed"] == [], chk
+    assert chk["data"]["keys_within_reach"] == [], chk
+    confinement = chk["data"]["confinement"]
+    assert not confinement["errors"] or jail.landlock_abi() == 0, confinement
+    if os.geteuid() != 0 or jail.landlock_abi() or confinement["ptrace"] == "dropped":
+        assert found["mem"] == "PermissionError", (found, confinement)    # the council's memory is out of reach
+    if jail.landlock_abi():
+        assert confinement["landlock"].startswith("Landlock"), confinement
+    assert "test process " in chk["detail"]
+
+
+def test_a_key_left_in_the_councils_environment_block_makes_the_baseline_a_warning(make_project, monkeypatch):
+    monkeypatch.setattr(envguard, "STATUS", dict(envguard.guard_process(), exposed=["SOME_SERVICE_TOKEN"]))
+    chk = s0.run_stage0(load_bundle(make_project().bundle), gate="routine").report.by_name("baseline_pytest")
+    assert chk.status == "WARN" and "could read the council's credentials through /proc/<pid>" in chk.detail
+    assert chk.findings == ["environment block (/proc/<pid>/environ): SOME_SERVICE_TOKEN"]
+    assert chk.data["council_environ_exposed"] == ["SOME_SERVICE_TOKEN"]
+    assert runner.stage0_fast_path_warnings(s0.Stage0Report("routine", [chk]))   # it keeps the run off the fast path
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc exists only on Linux")
+def test_a_suite_left_able_to_read_the_councils_memory_makes_the_baseline_a_warning(make_project, monkeypatch):
+    """Keys are in the council's memory (os.environ) for its whole run: a suite that keeps CAP_SYS_PTRACE outside
+    any Landlock domain, or a council that stayed dumpable, could read them from /proc/<pid>/mem."""
+    monkeypatch.setenv("SOME_SERVICE_TOKEN", "x" * 12)
+    guarded = dict(envguard.guard_process(), exposed=[])
+    monkeypatch.setattr(envguard, "STATUS", guarded)
+    unconfined = {"ptrace": "unchanged", "landlock": "", "no_new_privs": False,
+                  "errors": ["CAP_SYS_PTRACE: CAP_SYS_PTRACE stays in the bounding set (no CAP_SETPCAP)"]}
+    assert envguard.keys_within_reach(unconfined) == [
+        "memory (/proc/<pid>/mem): the child may hold CAP_SYS_PTRACE and is in no Landlock domain "
+        f"({sum(1 for n, v in os.environ.items() if v and envguard.is_credential_name(n))} credential(s) in memory)"]
+    assert envguard.keys_within_reach(dict(unconfined, landlock="Landlock domain (ABI 3)")) == []
+    dropped = dict(unconfined, ptrace="dropped", errors=[])
+    assert envguard.keys_within_reach(dropped) == []
+    monkeypatch.setattr(envguard, "STATUS", dict(guarded, dumpable=None))
+    assert envguard.keys_within_reach(dropped)[0].startswith("memory (/proc/<pid>/mem): this process is dumpable")
+    monkeypatch.setattr(envguard, "STATUS", guarded)
+
+    @contextlib.contextmanager
+    def launcher_failed(cmd, **kw):
+        yield cmd, lambda: dict(unconfined)
+
+    monkeypatch.setattr(s0, "confined", launcher_failed)
+    chk = s0.run_stage0(load_bundle(make_project().bundle), gate="routine").report.by_name("baseline_pytest")
+    assert chk.status == "WARN" and chk.findings[0].startswith("memory (/proc/<pid>/mem): the child may hold")
+    assert chk.data["keys_within_reach"] == chk.findings
+
+
+CONFINED_PROBE = r'''
+import json, os
+ppid = os.getppid()
+out = {"environ": sorted(e.partition(b"=")[0].decode() for e in open("/proc/self/environ", "rb").read().split(b"\0") if e),
+       "cap_eff": int([l.split()[1] for l in open("/proc/self/status") if l.startswith("CapEff")][0], 16)}
+try:
+    open(f"/proc/{ppid}/mem", "rb").close()
+    out["mem"] = "open"
+except OSError as exc:
+    out["mem"] = type(exc).__name__
+try:
+    os.kill(ppid, 0)
+    out["signal"] = "sent"
+except OSError as exc:
+    out["signal"] = type(exc).__name__
+print(json.dumps(out))
+'''
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the launcher confines only on Linux")
+@pytest.mark.parametrize("landlock", ["any", "scope", "none"])
+def test_confined_children_keep_their_environment_but_lose_ptrace_access(landlock):
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "ONLY_THIS": "1"}
+    with council_proc.confined([sys.executable, "-c", CONFINED_PROBE], landlock=landlock,
+                               no_new_privs=True) as (cmd, status):
+        assert cmd[1:5] == ["-I", "-S", str(Path(jail.__file__)), "--confine"]
+        r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
+        st = status()
+    got = json.loads(r.stdout)
+    assert got["environ"] == ["ONLY_THIS", "PATH"]                    # exactly the environment it was given
+    if st["ptrace"] == "dropped":
+        assert not got["cap_eff"] & (1 << jail.CAP_SYS_PTRACE)
+    abi = jail.landlock_abi()
+    if landlock != "none" and abi >= 6:
+        assert st["landlock"] == f"Landlock signal scope (ABI {abi})" and got["signal"] == "PermissionError"
+    if landlock == "none":
+        assert st["landlock"] == "" and got["signal"] == "sent"
+    if (landlock != "none" and abi) or (os.geteuid() == 0 and st["ptrace"] == "dropped"):
+        assert got["mem"] == "PermissionError", (got, st)
+    assert jail.describe_child(st) != "not confined" or os.geteuid() != 0
+
+
+@needs_landlock
+def test_the_older_landlock_domain_also_keeps_a_child_out_of_other_processes():
+    code = textwrap.dedent(f"""
+        import os, sys
+        sys.path.insert(0, {str(REPO / "council")!r})
+        import jail
+        print(jail._child_domain(3, "any"))
+        try:
+            open(f"/proc/{{os.getppid()}}/mem", "rb").close()
+            print("mem open")
+        except OSError as exc:
+            print("mem", type(exc).__name__)
+    """)
+    out = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=60)
+    assert out.stdout.splitlines()[:2] == ["Landlock domain (ABI 3)", "mem PermissionError"], out
+
+
 @pytest.mark.parametrize("args", [["--collect-only", "-q", "tests"], ["-q", "-k", "skip_me_not", "tests"]])
 def test_a_baseline_that_runs_no_test_is_not_green(make_project, args):
     p = make_project()
@@ -1246,8 +1639,12 @@ def test_a_sample_cannot_carry_a_tape_into_the_prompts(make_project):
 
     p = make_project()
     con = duckdb.connect(str(p.root / demo.SAMPLE_REL))
-    con.execute("""CREATE TABLE raw_tape AS SELECT repeat('{"t":1,"px":0.42,"side":"bid"}', 1500) AS chunk
-                   FROM range(100)""")
+    room = bmod.SAMPLE_MAX_ROWS - sum(con.execute(f'SELECT count(*) FROM "{t}"').fetchone()[0]
+                                      for (t,) in con.execute("SELECT table_name FROM information_schema.tables")
+                                      .fetchall())
+    assert room >= 30                                   # the sample stays within its 100 rows in total
+    con.execute(f"""CREATE TABLE raw_tape AS SELECT repeat('{{"t":1,"px":0.42,"side":"bid"}}', 1500) AS chunk
+                    FROM range({room})""")
     con.close()
     seen = {}
 
@@ -1258,10 +1655,213 @@ def test_a_sample_cannot_carry_a_tape_into_the_prompts(make_project):
     res = s0.run_stage0(load_bundle(p.bundle), gate="routine", run_pytest=False, render_prompts=render)
     sample = seen[f"sample:{demo.SAMPLE_REL}"]
     assert res.passed and len(sample) <= bmod.SAMPLE_RENDER_MAX_CHARS + 200
-    assert sample.count('"t":1') < 100 * 10 and "...(+" in sample        # 150,000 records cut to cell stubs
+    assert sample.count('"t":1') < room * 10 and "...(+" in sample       # 1,500 records a cell, cut to stubs
     assert res.report.by_name("prompt_size").status == "PASS"
     too_big = s0.check_prompt_sizes({"prompt:x": "x" * (s0.PROMPT_MAX_BYTES + 1)})
     assert too_big.status == "FAIL" and "limit" in too_big.findings[0]
+
+
+def _notebook(n: int, data: dict | None = None) -> dict:
+    """An nbformat 4 notebook of ``n`` code cells; the first one's output carries ``data`` if given."""
+    out = [{"output_type": "execute_result", "execution_count": 1, "metadata": {}, "data": data}] if data else []
+    return {"cells": [{"cell_type": "code", "execution_count": None, "id": f"c{i}", "metadata": {},
+                       "outputs": out if i == 0 else [], "source": [f"x{i} = {i}\n"]} for i in range(n)],
+            "metadata": {}, "nbformat": 4, "nbformat_minor": 5}
+
+
+@pytest.mark.parametrize("name, body, expect", [
+    ("notes/tape_excerpt.txt", "\n".join(json.dumps({"t": i, "px": 0.42, "side": "bid"}) for i in range(150)), 150),
+    ("strategy/tape_rows.py", "\n".join(f"{1700000000 + i}\t0.53\t10" for i in range(120)), 120),
+    ("notes/dump.json", json.dumps({"fills": [{"t": i, "px": 0.5} for i in range(101)]}, indent=2), 101),
+    ("notes/ok.txt", "\n".join(json.dumps({"t": i}) for i in range(100)), None),
+    # a BOM (Windows tools write one) must not hide a pretty-printed dump
+    ("notes/dump_bom.json", "﻿" + json.dumps([{"t": i, "px": 0.5} for i in range(150)], indent=2), 150),
+    # a notebook's cells are code; a record list in an output's data is data
+    ("research/fee_study.ipynb", json.dumps(_notebook(120), indent=1), None),
+    ("research/tape_peek.ipynb", json.dumps(_notebook(3, {"application/json": {"fills": [
+        {"t": i, "px": 0.5} for i in range(150)]}}), indent=1), 150),
+    # doctests and calls with numeric arguments are code; row literals are rows
+    ("strategy/doc_heavy.py", "\n".join(
+        ['def f():', '    """'] + [f"    >>> np.insert(a, {i}, 6, axis=1)" for i in range(60)]
+        + [f"    array([{i}, 2, 3, 4])" for i in range(60)] + ['    """']
+        + [f"r{i} = np.insert(a, {i}, 6, axis=1)" for i in range(60)]
+        + [f'    pytest.param({i}, 0.07, 0.0175, id="t{i}"),' for i in range(60)]), None),
+    ("strategy/rows.py", "ROWS = [\n" + "\n".join(f"    ({1700000000 + i}, 45, 46, 100, 'KX')," for i in range(120))
+     + "\n]", 120),
+])
+def test_raw_data_in_a_target_is_judged_by_content_not_suffix(make_project, name, body, expect):
+    p = make_project()
+    (p.root / name).parent.mkdir(parents=True, exist_ok=True)
+    (p.root / name).write_text(body, encoding="utf-8")
+    b = load_bundle(bundle_json(p, targets=[demo.QUOTER, name]))
+    chk = s0.run_stage0(b, gate="routine", run_pytest=False).report.by_name("sample_policy")
+    if expect is None:
+        assert chk.status == "PASS"
+    else:
+        assert chk.status == "FAIL" and chk.findings == [
+            f"target:{name}: {expect} raw data records by content (JSON or delimited rows; raw data limit 100: "
+            "stage data as a DuckDB sample)"]
+
+
+def _diff(path: str, old: list[str], new: list[str], context: str = "# header") -> str:
+    return (f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+            f"@@ -1,{len(old) + 1} +1,{len(new) + 1} @@\n {context}\n"
+            + "".join(f"-{x}\n" for x in old) + "".join(f"+{x}\n" for x in new))
+
+
+@pytest.mark.parametrize("body, expect", [
+    # 110 rows added to GRAVEYARD.md: exempt as the file itself is (mandate 3 audits exactly this)
+    (_diff("GRAVEYARD.md", [], [f"| c{i} | 0.{i % 10} | {i} | 2026-11-01 |" for i in range(110)]), None),
+    # every row of a 60-row fee table changed: 60 records a side, not 120
+    (_diff("strategy/fees.py", [f"    ({i}, 0.07, 0.0175, 0.02)," for i in range(60)],
+           [f"    ({i}, 0.07, 0.0180, 0.02)," for i in range(60)]), None),
+    # tape rows added to code still count, per file
+    (_diff("strategy/quoter.py", [], [f"{1700000000 + i},0.53,10,KX" for i in range(150)]), 150),
+    # rows appended after the hunks are no hiding place
+    (_diff("strategy/quoter.py", ["x = 1"], ["x = 2"]) + "".join(f"{1700000000 + i},0.53,10\n" for i in range(130)),
+     130),
+])
+def test_a_diff_is_judged_per_file_and_per_side(make_project, body, expect):
+    p = make_project()
+    (p.root / "diffs").mkdir(exist_ok=True)
+    (p.root / "diffs" / "change.diff").write_text(body, encoding="utf-8")
+    b = load_bundle(bundle_json(p, diffs=["diffs/change.diff"]))
+    chk = s0.run_stage0(b, gate="routine", run_pytest=False).report.by_name("sample_policy")
+    assert s0.data_records(body) > 100                     # judged as one plain text, every case would be blocked
+    if expect is None:
+        assert chk.status == "PASS", chk.findings
+    else:
+        assert chk.status == "FAIL" and chk.findings[0].startswith(f"diff:diffs/change.diff: {expect} raw data")
+
+
+@pytest.mark.parametrize("rel, staged, exempt", [
+    (demo.STATE, True, True), (demo.GRAVEYARD, True, True), (demo.PRESTATED, True, True),
+    (demo.STATE, False, True), (demo.GRAVEYARD, False, True),     # by name, staged or not
+    (demo.PRESTATED, False, False),                               # a spec is one when it is staged as one
+    ("research/NOTES.md", True, False),
+], ids=["state", "graveyard", "prestated", "state-unstaged", "graveyard-unstaged", "spec-unstaged", "other"])
+def test_state_graveyard_and_prestated_specs_keep_their_tables(make_project, rel, staged, exempt):
+    """Lineage documents reach the reviewers whole: a 150-row table in STATE.md, GRAVEYARD.md or a staged PRESTATED
+    spec is not raw data, in the file or in a diff that adds it. In a diff of any other file it is."""
+    p = make_project()
+    rows = [f"| c{i} | 0.{i % 10} | {i} |" for i in range(150)]
+    if staged and exempt:
+        doc = p.root / rel
+        doc.write_text(doc.read_text(encoding="utf-8") + "\n| candidate | sharpe | trials |\n|---|---|---|\n"
+                       + "\n".join(rows) + "\n", encoding="utf-8")
+        assert s0.data_records(doc.read_text(encoding="utf-8")) >= 150
+    (p.root / "diffs").mkdir(exist_ok=True)
+    (p.root / "diffs" / "change.diff").write_text(_diff(rel, [], rows), encoding="utf-8")
+    drop = {} if staged else {"state_md": None, "graveyard_md": None, "prestated": None}
+    b = load_bundle(bundle_json(p, diffs=["diffs/change.diff"], **drop))
+    assert (rel in {s.rel for s in b.staged}) == (staged and rel != "research/NOTES.md")
+    chk = s0.run_stage0(b, gate="routine", run_pytest=False).report.by_name("sample_policy")
+    if exempt:
+        assert chk.status == "PASS", chk.findings
+    else:
+        assert chk.status == "FAIL" and chk.findings[0].startswith("diff:diffs/change.diff: 150 raw data"), chk
+
+
+def test_a_sample_holds_at_most_100_rows_in_total(make_project):
+    import duckdb
+
+    p = make_project()
+    con = duckdb.connect(str(p.root / demo.SAMPLE_REL))
+    con.execute("CREATE TABLE extra AS SELECT range AS i FROM range(39)")       # 62 demo rows + 39 = 101
+    con.close()
+    chk = s0.run_stage0(load_bundle(p.bundle), gate="routine", run_pytest=False).report.by_name("sample_policy")
+    assert chk.status == "FAIL"
+    assert chk.findings == [f"sample:{demo.SAMPLE_REL}: 101 rows across its 3 tables/views (limit 100 per sample)"]
+
+
+def test_samples_are_scanned_in_full_and_macros_cannot_read_files(make_project):
+    """A secret past the 200-character render clip, in a long view, or in a macro; a macro that reads a file."""
+    import duckdb
+
+    p = make_project()
+    leak = demo.fake_api_key(7)
+    con = duckdb.connect(str(p.root / demo.SAMPLE_REL))
+    con.execute("CREATE TABLE notes AS SELECT repeat('x', 250) || ' ' || ? AS note", [leak])   # past the clip
+    con.execute(f"CREATE VIEW v_long AS SELECT '{'y' * 4100}' AS pad, '{leak}' AS k")
+    con.execute(f"CREATE MACRO creds() AS '{leak}'")
+    con.close()
+    rep = s0.run_stage0(load_bundle(p.bundle), gate="routine", run_pytest=False).report
+    found = rep.by_name("secret_scan").findings
+    assert rep.by_name("secret_scan").status == "FAIL"
+    # in full: the macro, the note row, the view's definition and its value
+    full = f"sample:{demo.SAMPLE_REL} (all contents)"
+    assert sum(f.startswith(full + ":") for f in found) == 4, found
+    text = load_payload(load_bundle(p.bundle)).scan_texts()[full]
+    note = next(i for i, ln in enumerate(text.splitlines(), 1) if ln.startswith("note=" + "x" * 250 + " "))
+    assert any(f.startswith(f"{full}:{note}: ") for f in found), (note, found)    # the key 250 characters in
+    assert all(leak not in f for f in found)                                 # previews stay redacted
+
+    q = make_project()
+    sealed = sorted(s0.HoldoutGuard([demo.HOLDOUT_GLOB], q.root).files)[0]
+    con = duckdb.connect(str(q.root / demo.SAMPLE_REL))
+    con.execute(f"CREATE MACRO peek() AS TABLE SELECT * FROM read_blob('{sealed}')")
+    con.close()
+    res = s0.run_stage0(load_bundle(q.bundle), gate="routine", run_pytest=False)
+    assert "macro peek reads external files" in " ".join(res.report.by_name("sample_policy").findings)
+    assert res.report.by_name("holdout_references").status == "FAIL"        # the macro names a sealed file
+    assert "MACRO demo_sample.peek: SELECT * FROM read_blob(" in res.payload.texts()[f"sample:{demo.SAMPLE_REL}"]
+
+
+def test_every_schema_of_a_sample_is_counted_scanned_and_rendered(make_project):
+    """A staging schema left in the file (raw.fills beside a trimmed main.fills) is attached with the rest."""
+    import duckdb
+
+    p = make_project()
+    con = duckdb.connect(str(p.root / demo.SAMPLE_REL))
+    con.execute("CREATE SCHEMA raw")
+    con.execute("CREATE TABLE raw.fills AS SELECT range AS fill_id FROM range(5000)")
+    con.close()
+    res = s0.run_stage0(load_bundle(p.bundle), gate="routine", run_pytest=False)
+    chk = res.report.by_name("sample_policy")
+    assert chk.status == "FAIL" and "demo_sample.raw.fills has 5,000 rows (limit 100)" in " ".join(chk.findings)
+    sample = res.payload.samples[0]
+    assert {"demo_sample.raw.fills", "demo_sample.fills"} <= {t.name for t in sample.tables}
+
+    q = make_project()
+    leak = demo.fake_api_key(11)
+    con = duckdb.connect(str(q.root / demo.SAMPLE_REL))
+    con.execute("CREATE SCHEMA raw")
+    con.execute("CREATE TABLE raw.creds AS SELECT ? AS k", [leak])
+    con.execute(f"CREATE MACRO raw.peek() AS TABLE SELECT * FROM read_text('{demo.HOLDOUT_GLOB}')")
+    con.close()
+    res = s0.run_stage0(load_bundle(q.bundle), gate="routine", run_pytest=False)
+    assert res.report.by_name("secret_scan").status == "FAIL"
+    assert "macro raw.peek reads external files" in " ".join(res.report.by_name("sample_policy").findings)
+    text = res.payload.texts()[f"sample:{demo.SAMPLE_REL}"]
+    assert "demo_sample.raw.creds" in text and leak not in " ".join(res.report.by_name("secret_scan").findings)
+
+
+def test_no_macro_reads_a_file_whatever_reader_it_names(make_project, tmp_path):
+    import duckdb
+
+    import gzip
+
+    p = make_project()
+    (tmp_path / "tapes").mkdir()
+    tape = (tmp_path / "tapes" / "2026-11-03").as_posix()           # DuckDB binds a table macro when it is made
+    with gzip.open(f"{tape}.jsonl.gz", "wt") as fh:
+        fh.write('{"t": 1, "px": 0.5}\n')
+    Path(f"{tape}.json").write_text('{"t": 1}\n', encoding="utf-8")
+    con = duckdb.connect(str(p.root / demo.SAMPLE_REL))
+    con.execute(f"COPY (SELECT 1 AS t) TO '{tape}.parquet' (FORMAT parquet)")
+    for name, body in [("m_ndjson", f"SELECT * FROM read_ndjson_auto('{tape}.jsonl.gz')"),
+                       ("m_objects", f"SELECT * FROM read_json_objects('{tape}.json')"),
+                       ("m_meta", f"SELECT * FROM parquet_metadata('{tape}.parquet')"),
+                       ("m_replace", f"SELECT * FROM '{tape}.parquet'"),
+                       ("m_glob", f"SELECT * FROM glob('{tape}*')")]:
+        con.execute(f"CREATE MACRO {name}() AS TABLE {body}")
+    con.execute("CREATE MACRO m_ok(x) AS TABLE SELECT * FROM fills WHERE fill_id = x")
+    con.close()
+    chk = s0.run_stage0(load_bundle(p.bundle), gate="routine", run_pytest=False).report.by_name("sample_policy")
+    flagged = {m.group(1) for m in re.finditer(r"macro (\w+) reads external files", " ".join(chk.findings))}
+    assert flagged == {"m_ndjson", "m_objects", "m_meta", "m_replace", "m_glob"}, chk.findings
+    for quiet in ('SELECT * FROM "fills"', "SELECT 'x/y' AS label FROM fills", "SELECT * FROM fills JOIN quotes USING (t)"):
+        assert not s0._EXTERNAL_READ.search(quiet), quiet
 
 
 def test_samples_with_too_many_tables_and_any_staged_state_md_are_capped(make_project):
@@ -1283,7 +1883,15 @@ def test_samples_with_too_many_tables_and_any_staged_state_md_are_capped(make_pr
 
 
 HEX64 = j("4f3c2a1b9e8d7c6b5a493827", "16f5e4d3c2b1a09f8e7d6c5b4a3928170f6e5d4c")
+WALLET40 = j("5290840009852788", "6E0F7030069857D2E4169EE7")
 MORE_SECRETS = [
+    ("prefixed-proxy-wallet", lambda: j("POLYMARKET_PROXY_WAL", "LET=0x", WALLET40), "evm_wallet_address"),
+    ("prefixed-funder", lambda: j("PM_FUN", "DER=0x", WALLET40), "evm_wallet_address"),
+    ("funder-address", lambda: j("CLOB_FUNDER_ADD", "RESS = '0x", WALLET40, "'"), "evm_wallet_address"),
+    ("my-wallet-address", lambda: j("MY_WALLET_ADD", "RESS: 0x", WALLET40), "evm_wallet_address"),
+    ("trader-id", lambda: j("trader", "_id: TR-0091", "2345"), "account_id_assignment"),
+    ("comma-kv", lambda: j("account", "_id, ACC-482", "13"), "account_id_assignment"),
+    ("suffixed-funder", lambda: j("FUNDER_ADD", "RESS_PROD = '0x", WALLET40, "'"), "evm_wallet_address"),
     ("prefixed-wallet-key", lambda: j("POLYMARKET_PRIV", "ATE_KEY = ", '"0x', HEX64, '"'), "evm_private_key"),
     ("suffixed-wallet-key", lambda: j("PRIVATE_KEY", "_HEX=0x", HEX64), "evm_private_key"),
     ("hex-seed", lambda: j("signing_se", "ed = 0x", HEX64), "hex_secret_assignment"),
@@ -1297,6 +1905,9 @@ MORE_SECRETS = [
      "account_id_column"),
     ("split-literals", lambda: j('k = "sk', '-ant-" "api03-', "AbCdEfGhIjKlMnOp", '"'), "anthropic_key"),
     ("plus-literals", lambda: j("k = 'sk-' + 'pro", "j-", "AbCdEfGhIjKlMnOpQr'"), "openai_project_key"),
+    ("continued-literals", lambda: j('k = "sk', '-ant-" \\\n    "api03-', "AbCdEfGhIjKlMnOp", '"'), "anthropic_key"),
+    ("commented-literals", lambda: j('k = ("sk', '-ant-"  # prefix\n    "api03-', "AbCdEfGhIjKlMnOp", '")'),
+     "anthropic_key"),
     ("upper-pem", lambda: j("C:/certs/KALSHI", ".PEM"), "pem_filename"),
     ("relpath-env", lambda: j("source config/prod", ".env"), "key_or_env_relpath"),
 ]
@@ -1308,15 +1919,58 @@ def test_secret_scanner_covers_prefixed_names_tables_prose_and_split_literals(bu
     findings = s0.scan_text(text, "file.py")
     assert any(f.pattern.startswith(pattern) for f in findings), findings
     for value in re.findall(r"0x[0-9a-fA-F]{40,64}|M12345AB|8f14e45f|87654321|12345678|A1234567|99887766|"
-                            r"AbCdEfGhIjKlMnOp", text):
+                            r"AbCdEfGhIjKlMnOp|TR-00912345", text):
         assert all(value not in str(f) for f in findings)
 
 
 def test_secret_scanner_stays_quiet_on_lookalikes():
     for text in ["exchange_account_id, 2026-11-03", "member_id.v2_field = 1", "account_id = row['account_id']",
                  "self.pk = pk", "x = self.env\ny = obj.key", "user_id,px\n1,0.5\n2,0.4\n",
-                 j('cache_key = "', HEX64, '"'), "store it in prod.env"]:
+                 j('cache_key = "', HEX64, '"'), "store it in prod.env", j("refunder = 0x", WALLET40),
+                 j("token_address = 0x", WALLET40), "funder = get_funder()",
+                 # column lists and labels next to an id-like name (mandate 1 counterparty-toxicity scorers)
+                 "SELECT trader_id, markout_5s, markout_60s FROM fills", "GROUP BY trader_id, bucket_1h",
+                 'fills.groupby(["trader_id", "bucket_5m"])', 'TRADER_ID = "mm-quoter-v7"',
+                 "SELECT account_id, markout_300s FROM fills",
+                 # public contracts named after a wallet word
+                 j('PROXY_WALLET_FACTORY = "0x', WALLET40, '"'), j("DEPOSIT_ADDRESS_REGISTRY = 0x", WALLET40),
+                 j("SIGNER_ADDRESS_ZERO_CHECK = '0x", WALLET40, "'"),
+                 # code that only describes a PEM header: a redaction regex, a format template, a leak assertion
+                 j('re.compile(r"-----BEG', 'IN [A-Z ]*PRIV', 'ATE KEY-----.*?-----END [A-Z ]*PRIV',
+                   'ATE KEY-----", re.S)'),
+                 j('"-----BEG', "IN {} PRIV", 'ATE KEY-----".format(kind)'),
+                 j('assert not re.search(r"-----BEG', "IN (.*) PRIV", 'ATE KEY-----", log_line)')]:
         assert s0.scan_text(text, "target:strategy/quoter.py") == [], text
+
+
+def test_redaction_of_a_quoted_pem_header_keeps_the_rest_of_the_finding():
+    header = j("-----BEG", "IN RSA PRIV", "ATE KEY-----")
+    finding = f'Reviewer_Beta: the log scrubber matches only "{header}" and leaves the body; fix the scrubber.'
+    assert s0.redact_secrets(finding) == ('Reviewer_Beta: the log scrubber matches only "<private key block redacted>"'
+                                          " and leaves the body; fix the scrubber.")
+    body = j("MIIEowIBAAKCAQEAu1SU1LfVLPHC", "ozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun")
+    assert s0.redact_secrets(f"key:\n{header}\n{body}\nmore") == "key:\n<private key block redacted>"   # truncated
+    footer = j("-----END", " RSA PRIV", "ATE KEY-----")
+    assert s0.redact_secrets(f"a {header}\n{body}\n{footer} b") == "a <private key block redacted> b"
+
+
+def test_a_real_key_is_caught_even_when_its_random_body_spells_a_placeholder_word():
+    import random
+    import string
+
+    rng = random.Random(3)
+    alphabet = string.ascii_letters + string.digits
+    for prefix, n, word, name in ((j("sk-", "ant-api03-"), 93, "YoUr", "anthropic_key"),
+                                  (j("sk-", "proj-"), 156, "Example", "openai_project_key"),
+                                  (j("sk-", "ant-api03-"), 93, "dummy", "anthropic_key")):
+        body = "".join(rng.choice(alphabet) for _ in range(n))
+        key = prefix + body[:40] + word + body[40 + len(word):]
+        assert [f.pattern for f in s0.scan_text(j('ANTHROPIC_API_KEY="', key, '"'), "target:cfg.py")] == [name]
+    for placeholder in (j("sk-", "ant-your-key-here"), j("sk-", "proj-REDACTED"), j("sk-", "ant-api03-..."),
+                        j("sk-", "ant-") + "x" * 24, j("sk-", "ant-api03-<your key>"),
+                        j("sk-", "ant-api03-your-real-key-goes-here-please-replace-this-with-yours"),
+                        j("sk-", "proj-EXAMPLE-KEY-1234567890-EXAMPLE-KEY-1234567890-EXAMPLE")):
+        assert s0.scan_text(j('key = "', placeholder, '"'), "target:cfg.py") == [], placeholder
 
 
 def test_bare_credential_filenames_count_in_prose_and_config_only():
@@ -1469,11 +2123,53 @@ def test_python_snippet_stdout_is_captured(sandbox):
     "result = getattr(con, 'close')",
     "import typing\nresult = typing.sys.modules['ctypes']",
     "import operator, typing\nresult = operator.attrgetter('sys')(typing)",
+    # a generator's frame leads to the harness's globals (the nonce, the result line)
+    "def g():\n    yield gen.gi_frame.f_back.f_back\ngen = g()\nG = next(gen).f_globals\nresult = False",
+    "try:\n    1 / 0\nexcept ZeroDivisionError as e:\n    t = e.with_traceback(None)\nresult = t.tb_frame is None",
+    # a class pattern reads attributes too
+    "import statistics\nmatch statistics.mean:\n    case object(__globals__=g):\n        result = True",
+    "import typing\nmatch typing:\n    case object(sys=s):\n        result = True",
+    "match 1:\n    case _ as __builtins__:\n        result = True",
+    # strings that are code to typing, and the introspection modules other modules carry
+    "import typing\ndef f(x: 'int'): pass\nresult = bool(typing.get_type_hints(f))",
+    "import functools\n@functools.singledispatch\ndef f(x): return x\nresult = True",
+    "import dataclasses\nresult = bool(dataclasses.inspect.getmembers(dataclasses))",
+    # dunders spelled in strings or defined: format() walks attributes; __array_interface__ hands numpy an address
+    "import statistics\nresult = '{0.__globals__}'.format(statistics.mean) != ''",
+    "E = type('E', (), {'__array_interface__': property(lambda s: {})})\nresult = True",
+    "class E:\n    @property\n    def __array_interface__(self):\n        return {}\nresult = np.asarray(E()).size == 0",
+    # raw memory and deserializers
+    "result = np.lib.stride_tricks.as_strided(np.zeros(1), shape=(8,), strides=(0,)).size == 8",
+    "result = np.zeros(1).ctypes.data > 0",
+    "import json\nresult = json.pickle is None",
 ])
 def test_python_policy_blocks_escape_hatches(sandbox, code):
     with pytest.raises(SandboxPolicyError):
         check_python_policy(code)
     assert sandbox.run(code).status == "blocked"
+
+
+def test_a_sealed_path_split_across_string_literals_is_still_a_reference(clean_project):
+    guard = s0.HoldoutGuard([demo.HOLDOUT_GLOB], clean_project.root)
+    for text in ('root = "data/" + "hold" + "out"', 'root = "data/hold" + "out"', "root = 'da' + 'ta/holdout'",
+                 'root = "data/" \\\n    "holdout"', 'root = ("data/"  # train root\n        "holdout")',
+                 'root = ("data/"  # train\n        # root\n        + "holdout")'):
+        ns: dict = {}
+        exec(text, ns)                                          # each one is valid Python naming the sealed root
+        assert ns["root"] == "data/holdout"
+        found = guard.scan_text("import os\n" + text + "\n", "target:quoter.py")
+        assert found == ["target:quoter.py:2: references sealed hold-out path 'data/holdout' (split across string "
+                         "literals)"], text
+    assert guard.scan_text('a = "data/" + "samples"\nb = "" + "x"', "target:quoter.py") == []
+
+
+def test_an_unmatched_holdout_pattern_fails_at_every_gate(clean_project):
+    missing = "data/holdout/**/missing-*.parquet"
+    guard = s0.HoldoutGuard([demo.HOLDOUT_GLOB, missing], clean_project.root)
+    for gate in schemas.GATES:
+        res = s0.check_holdout(guard, gate=gate, seal_file=None)[0]
+        assert (res.name, res.status) == ("holdout_guard", s0.FAIL), gate
+        assert res.findings == [f"pattern matched no files: {clean_project.root / missing}"], gate
 
 
 def test_snippet_naming_the_oven_is_blocked(clean_project, clean_payload):
@@ -1501,6 +2197,29 @@ def test_runaway_snippet_is_killed_at_the_timeout(clean_project):
     assert r.status == "timeout" and time.monotonic() - t0 < 8
 
 
+@needs_landlock
+def test_a_timed_out_snippet_keeps_what_it_printed_for_the_judge(clean_project):
+    """Spec section 3: the snippet's stdout/stderr go to the escalation payload, also when the time limit kills it."""
+    sb = DuckDBSandbox(SandboxConfig(samples=[("demo_sample", clean_project.root / demo.SAMPLE_REL)], timeout_s=3.0))
+    r = sb.run("print('PROGRESS-MARKER', con.execute('SELECT count(*) FROM demo_sample.fills').fetchone()[0])\n"
+               "x = np.array([1.0]) / np.array([0.0])\n"
+               "while True:\n    pass")
+    assert r.status == "timeout"
+    assert "PROGRESS-MARKER 60" in r.stdout and RESULT_SENTINEL not in r.stdout
+    assert "divide by zero" in r.stderr
+    rec = runner.adjudicate_claim("Reviewer_Beta", 0, mk_claim(level="VERIFIED", snippet="# python\n..."), r, None)
+    proof = rec.for_judge()["sandbox"]
+    assert rec.level_effective == "SUPPORTED" and proof["status"] == "timeout"
+    assert "PROGRESS-MARKER 60" in proof["stdout"] and "divide by zero" in proof["stderr"]
+
+
+@needs_landlock
+def test_a_finished_snippet_reports_its_stderr_once(sandbox):
+    r = sandbox.run("x = np.array([1.0]) / np.array([0.0])\nprint('done')\nresult = True")
+    assert r.status == "confirmed" and r.stdout.strip() == "done"
+    assert r.stderr.count("divide by zero") == 1
+
+
 def test_spec_timeout_is_15_seconds_and_empty_snippets_are_skipped(sandbox):
     assert SandboxConfig().timeout_s == 15.0 and SandboxConfig().memory_limit == "2GB" and SandboxConfig().threads == 1
     assert sandbox.run("").status == "skipped" and sandbox.run("   \n").status == "skipped"
@@ -1522,8 +2241,6 @@ def test_sandbox_refuses_a_sealed_sample(clean_project):
 
 
 # --------------------------------------------------------------------------- 6b. the kernel jail
-
-needs_landlock = pytest.mark.skipif(not jail.landlock_abi(), reason="this kernel has no Landlock")
 
 
 def _policy_bypassed(clean_project, clean_payload):
@@ -1612,6 +2329,59 @@ def test_a_snippet_cannot_forge_the_result_line(clean_project):
     assert r.status == "error" and "2 result lines" in r.detail, (r.status, r.detail)
 
 
+@needs_landlock
+def test_the_audit_hook_holds_where_the_static_policy_is_bypassed(clean_project):
+    """With the AST policy off, frames and dynamic code are still refused at run time: the generator-frame forge
+    (print the nonce's result line, then silence the harness's own) fails, and so does Python hidden in a string."""
+    sb = DuckDBSandbox(SandboxConfig(samples=[("demo_sample", clean_project.root / demo.SAMPLE_REL)],
+                                     static_policy=False))
+    forge = ("import json\n"
+             "def g():\n    yield gen.gi_frame.f_back.f_back\n"
+             "gen = g()\nG = next(gen).f_globals\n"
+             "print('\\n' + G['P']['sentinel'] + json.dumps({'status': 'confirmed', 'detail': 'forged'}))\n"
+             "G['_emit'] = lambda s: None\nresult = False\n")
+    cases = [(forge, "frame access denied (gi_frame)"),
+             ("try:\n    1 / 0\nexcept ZeroDivisionError as e:\n    f = e.__traceback__.tb_frame\nresult = True",
+              "frame access denied (tb_frame)"),
+             ("import typing\ndef f(x: '(1).bit_length()'): pass\ntyping.get_type_hints(f)\nresult = True",
+              "dynamic code denied"),
+             ("import collections\nP = collections.namedtuple('P', 'a b')\nresult = P(1, 2).a == 1",
+              "dynamic code denied")]
+    for code, why in cases:
+        r = sb.run(code)
+        assert r.status == "error" and why in r.detail, (code, r.status, r.detail)
+        assert "forged" not in json.dumps(r.to_dict())
+
+
+@needs_landlock
+def test_modules_that_build_classes_as_they_load_still_import(sandbox):
+    """The dynamic-code rule exempts the import system: statistics, numpy.ma and the rest build namedtuples and
+    enums while they load."""
+    code = ("import statistics, fractions, decimal, json, datetime, collections.abc\n"
+            "import numpy.ma\n"
+            "rng = np.random.default_rng(0)\n"
+            "result = bool(statistics.mean([1, 2, 3]) == 2 and fractions.Fraction(1, 3) * 3 == 1\n"
+            "              and numpy.ma.masked_array([1, 2], mask=[0, 1]).sum() == 1 and rng.normal(size=3).size == 3\n"
+            "              and isinstance([], collections.abc.Sequence))\n")
+    r = sandbox.run(code)
+    assert r.status == "confirmed", (r.status, r.detail)
+
+
+def test_every_result_the_child_reports_is_screened_whatever_its_status(clean_project, clean_payload):
+    """A child cannot skip the outbound scan by reporting 'blocked' or 'skipped'; only the results the parent
+    made itself, before any child ran, pass unscreened."""
+    flagged = ("holdout", "'open'", "reproduction")      # the last two only to show what the parent's own results skip
+    sb = DuckDBSandbox(SandboxConfig(samples=[("demo_sample", clean_project.root / demo.SAMPLE_REL)],
+                                     output_check=lambda blob: ["hit"] if any(f in blob for f in flagged) else []))
+    for status in ("blocked", "skipped", "confirmed"):
+        r = sb._screen(SnippetResult(status, "python", "see stdout", stdout="data/holdout/2026-11-10/fills.parquet"))
+        assert r.status == "error" and "output withheld" in r.detail and r.stdout == "", status
+    skipped = sb.run("")
+    assert (skipped.status, skipped.detail) == ("skipped", "no reproduction supplied")
+    blocked = sb.run("result = open('x').read() == ''")
+    assert (blocked.status, blocked.detail) == ("blocked", "policy: name 'open' is not allowed")
+
+
 def test_raw_output_cannot_crash_or_flood_the_parent(clean_project):
     sb = DuckDBSandbox(SandboxConfig(samples=[("demo_sample", clean_project.root / demo.SAMPLE_REL)],
                                      static_policy=False))
@@ -1651,8 +2421,9 @@ def test_python_snippets_need_the_kernel_jail_and_sql_does_not(clean_project):
 @needs_landlock
 def test_the_audit_hook_blocks_frame_access_but_not_library_internals(clean_project, clean_payload):
     _, sb = _policy_bypassed(clean_project, clean_payload)
-    # collections.namedtuple raises the sys._getframemodulename audit event; numpy and pandas-style code does this
-    r = sb.run("from collections import namedtuple\nP = namedtuple('P', 'a b')\nresult = P(1, 2).a == 1")
+    # library code asks for its caller's module name (sys._getframemodulename) as it runs: typing.NewType does,
+    # with no code built at run time, so it is not refused (a namedtuple the snippet builds is: dynamic code)
+    r = sb.run("import typing\nU = typing.NewType('U', int)\nresult = U(5) == 5")
     assert r.status == "confirmed", r.detail
     r = sb.run("import collections\nf = collections._sys._getframe(0)\nresult = f is not None")   # sys, unimported
     assert r.status == "error" and "sys._getframe denied" in r.detail, r.detail
@@ -1829,37 +2600,82 @@ def get(name):
 '''
 
 
+CHILD_COLAB_AI = '''
+import os
+from google.colab import userdata
+
+
+def _token():
+    # as colabtools' google.colab.ai: MODEL_PROXY_API_KEY from the environment, else from userdata
+    if "MODEL_PROXY_API_KEY" in os.environ:
+        return os.environ["MODEL_PROXY_API_KEY"]
+    return userdata.get("MODEL_PROXY_API_KEY")
+
+
+def list_models():
+    _token()
+    return ["google/gemini-2.5-pro"]
+
+
+def generate_text(prompt, model_name="google/gemini-2.5-flash", stream=False):
+    _token()
+    return "{}"
+'''
+
+
 def test_colab_secrets_reach_the_council_process_and_nothing_else(tmp_path, monkeypatch, clean_project):
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    monkeypatch.delenv("CODEX_API_KEY", raising=False)
-    fake_colab(monkeypatch, secrets={"ANTHROPIC_API_KEY": "placeholder-judge-value"})    # in the kernel: answers
+    for name in cb.COUNCIL_SECRET_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    fake_colab(monkeypatch, secrets={"ANTHROPIC_API_KEY": "placeholder-judge-value",    # in the kernel: answers
+                                     "MODEL_PROXY_API_KEY": "placeholder-proxy-value"},
+               ai=types.ModuleType("google.colab.ai"))
     env, status = cb.council_env()
-    assert status == {"ANTHROPIC_API_KEY": "loaded", "CODEX_API_KEY": "absent (SecretNotFoundError)"}
+    assert status == {"ANTHROPIC_API_KEY": "loaded", "CODEX_API_KEY": "absent (SecretNotFoundError)",
+                      "MODEL_PROXY_API_KEY": "loaded"}
     assert env["ANTHROPIC_API_KEY"] == "placeholder-judge-value" and "ANTHROPIC_API_KEY" not in os.environ
-    assert cb.council_env(base={"ANTHROPIC_API_KEY": "mine"}) == ({"ANTHROPIC_API_KEY": "mine"},
-                                                                   {"ANTHROPIC_API_KEY": "already set",
-                                                                    "CODEX_API_KEY": "absent (SecretNotFoundError)"})
+    assert env["MODEL_PROXY_API_KEY"] == "placeholder-proxy-value" and "MODEL_PROXY_API_KEY" not in os.environ
+    # Spec section 1: userdata first, os.environ only as the fallback, so the Colab secret replaces an inherited value
+    names = ("ANTHROPIC_API_KEY", "CODEX_API_KEY")
+    assert cb.council_env(names, base={"ANTHROPIC_API_KEY": "mine"}) == (
+        {"ANTHROPIC_API_KEY": "placeholder-judge-value"},
+        {"ANTHROPIC_API_KEY": "loaded (the environment held a different value; the Colab secret wins)",
+         "CODEX_API_KEY": "absent (SecretNotFoundError)"})
+    assert cb.council_env(names, base={"CODEX_API_KEY": "mine"}) == (
+        {"CODEX_API_KEY": "mine", "ANTHROPIC_API_KEY": "placeholder-judge-value"},
+        {"ANTHROPIC_API_KEY": "loaded", "CODEX_API_KEY": "already set (os.environ fallback)"})
+    env_key, src = providers.resolve_anthropic_key({"ANTHROPIC_API_KEY": "mine"})    # in the kernel: same order
+    assert (env_key, src) == ("placeholder-judge-value", "google.colab.userdata")
     report = cb.bootstrap(install_missing=False, quiet=True)
     assert report["secrets"]["ANTHROPIC_API_KEY"] == "loaded" and "ANTHROPIC_API_KEY" not in os.environ
+    # Colab's own google.colab.ai token reaches the council, never a reviewer CLI or the project's tests
+    assert all(providers.COLAB_AI_TOKEN not in providers.child_env(p, env) for p in ("codex", "agy"))
+    assert providers.COLAB_AI_TOKEN in s0.baseline_env(env)[1]
     # The notebook runs the council as a child process, where google.colab.userdata cannot answer.
     child = tmp_path / "child-colab" / "google" / "colab"
     child.mkdir(parents=True)
     for init in (child.parent / "__init__.py", child / "__init__.py"):
         init.write_text("", encoding="utf-8")
     (child / "userdata.py").write_text(CHILD_COLAB_USERDATA, encoding="utf-8")
+    (child / "ai.py").write_text(CHILD_COLAB_AI, encoding="utf-8")
 
-    def judge_line(environ: dict, out: str) -> str:
+    def preflight(environ: dict, out: str) -> dict[str, str]:
         cmd = [sys.executable, "-m", "council", "review", str(clean_project.bundle), "--gate", "prestate-freeze",
-               "--out", str(tmp_path / out), "--dry-run", "--skip-pytest"]
+               "--out", str(tmp_path / out), "--dry-run", "--skip-pytest", "--alpha", "colab"]
         proc = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, timeout=300,
                               env=dict(environ, PYTHONPATH=str(tmp_path / "child-colab")))
-        lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip().startswith("Synthesizer")]
-        assert lines, proc.stdout[-3000:] + proc.stderr[-2000:]
-        return lines[0]
+        lines = {ln.split()[0]: ln.strip() for ln in proc.stdout.splitlines()
+                 if ln.strip().startswith(("Synthesizer", "Reviewer_Alpha"))}
+        assert len(lines) == 2, proc.stdout[-3000:] + proc.stderr[-2000:]
+        return lines
 
-    plain = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
-    assert "NOT READY: ANTHROPIC_API_KEY not found" in judge_line(plain, "runs-plain")     # what S5-04 found
-    assert judge_line(env, "runs-council-env").endswith(" ready")                         # what the notebook does
+    plain = {k: v for k, v in os.environ.items() if k not in cb.COUNCIL_SECRET_NAMES}
+    bare = preflight(plain, "runs-plain")
+    assert "NOT READY: ANTHROPIC_API_KEY not found" in bare["Synthesizer"]                # what S5-04 found
+    assert "NOT READY: google.colab.ai imports, but its token is out of reach" in bare["Reviewer_Alpha"]
+    ready = preflight(env, "runs-council-env")                                           # what the notebook does
+    assert ready["Synthesizer"].endswith(" ready") and ready["Reviewer_Alpha"].endswith(" ready")
+    assert cb.tool_status(plain)["google.colab.ai"].startswith("google.colab.ai imports, but its token")
+    assert cb.tool_status(env)["google.colab.ai"] == "available"
 
 
 def test_alpha_prefers_colab_ai_inside_colab(monkeypatch):
@@ -1873,10 +2689,25 @@ def test_alpha_prefers_colab_ai_inside_colab(monkeypatch):
     ai.generate_text = generate_text
     ai.list_models = lambda: ["google/gemini-2.5-pro"]
     fake_colab(monkeypatch, ai=ai)
+    monkeypatch.setenv(providers.COLAB_AI_TOKEN, "placeholder-proxy-value")     # what council_env() passes on
     backend = providers.make_alpha_backend("auto", model="google/gemini-2.5-pro")
     assert isinstance(backend, providers.ColabAIBackend) and backend.available() == (True, "")
     reply = backend.complete(prompts.ReviewPrompt("S", "U"), schema={}, timeout_s=10)
     assert reply.text == '{"verdict": "PASS"}' and seen == {"prompt": "S\n\nU", "model": "google/gemini-2.5-pro"}
+    # Without the token, outside the notebook kernel, google.colab.ai cannot authenticate: auto takes agy if agy is
+    # installed, and otherwise keeps google.colab.ai so that the readiness check names the missing token.
+    monkeypatch.delenv(providers.COLAB_AI_TOKEN)
+    ok, why = providers.ColabAIBackend().available()
+    assert not ok and why.startswith("google.colab.ai imports, but its token is out of reach")
+    monkeypatch.setattr(providers.shutil, "which", lambda name, *a, **k: f"/usr/local/bin/{name}")
+    assert isinstance(providers.make_alpha_backend("auto"), providers.AgyBackend)
+    monkeypatch.setattr(providers.shutil, "which", lambda name, *a, **k: None)
+    assert isinstance(providers.make_alpha_backend("auto"), providers.ColabAIBackend)
+    # inside the notebook kernel, userdata answers, so the token needs no environment variable
+    kernel_shell = types.SimpleNamespace(kernel=object())
+    monkeypatch.setitem(sys.modules, "IPython", types.SimpleNamespace(get_ipython=lambda: kernel_shell))
+    assert providers.ColabAIBackend().available() == (True, "")
+    assert not providers.ColabAIBackend().available({})[0]        # but a child started with env {} still cannot
 
 
 def test_alpha_falls_back_to_agy_outside_colab(monkeypatch):
@@ -1903,7 +2734,12 @@ FAKE_AGY = """
     prompt = sys.argv[2]
     if prompt.startswith("Read the file"):
         prompt = open("REVIEW_PROMPT.md", encoding="utf-8").read()
-    sys.stdout.write("\\x1b[2mthinking\\x1b[0m\\r\\n" + json.dumps({"chars": len(prompt)}) + "\\n")
+    try:                                # does this CLI hold CAP_SYS_PTRACE (bit 19)?
+        cap = [ln.split()[1] for ln in open("/proc/self/status") if ln.startswith("CapEff")][0]
+        ptrace = bool(int(cap, 16) >> 19 & 1)
+    except OSError:
+        ptrace = None
+    sys.stdout.write("\\x1b[2mthinking\\x1b[0m\\r\\n" + json.dumps({"chars": len(prompt), "ptrace": ptrace}) + "\\n")
 """
 
 
@@ -1912,8 +2748,14 @@ def test_agy_runs_under_a_pty_and_output_is_cleaned(tmp_path):
     prompt = prompts.ReviewPrompt("S" * 10, "U" * 10)
     reply = providers.AgyBackend(str(exe)).complete(prompt, schema={}, timeout_s=30)
     assert "\x1b" not in reply.text and "\r" not in reply.text
-    assert json.loads(reply.text.strip().splitlines()[-1]) == {"chars": len(prompt.combined())}
+    out = json.loads(reply.text.strip().splitlines()[-1])
+    assert out["chars"] == len(prompt.combined())
     assert reply.meta["transport"] == "pty+arg"
+    if sys.platform.startswith("linux"):                # started through the launcher, which reports what held
+        assert out["ptrace"] is False, out              # agy cannot read the council's memory
+        assert reply.meta["confinement"] and "reported nothing" not in reply.meta["confinement"]
+        if os.geteuid() == 0 and jail.landlock_abi() >= 6:
+            assert "Landlock signal scope" in reply.meta["confinement"], reply.meta
     with pytest.raises(providers.ProviderError, match="no output"):
         providers.AgyBackend(str(exe), use_pty=False).complete(prompt, schema={}, timeout_s=30)
 
@@ -1958,6 +2800,10 @@ def test_codex_exec_gets_the_prompt_on_stdin_in_an_empty_read_only_sandbox(tmp_p
     assert "PATH" in got["env_keys"] and "CODEX_HOME" in got["env_keys"]
     assert reply.text == '{"verdict": "PASS"}' and reply.meta["source"] == "output-last-message"
     assert reply.meta["auth"] == "api-key"
+    if sys.platform.startswith("linux"):                # started through the launcher, which reports what held
+        assert reply.meta["confinement"] and "reported nothing" not in reply.meta["confinement"]
+        if os.geteuid() == 0 and jail.landlock_abi() >= 6:
+            assert "Landlock signal scope" in reply.meta["confinement"], reply.meta
     (exe.parent / "FAIL").write_text("", encoding="utf-8")
     with pytest.raises(providers.ProviderError, match="codex login"):
         providers.CodexBackend(str(exe)).complete(prompt, schema={}, timeout_s=30)
@@ -2021,8 +2867,11 @@ def test_reviewer_clis_get_an_allow_listed_environment():
     assert set(providers.child_env("codex", env)) == base | {"CODEX_API_KEY", "CODEX_HOME"}
     assert set(providers.child_env("agy", env)) == base | {"GEMINI_API_KEY", "GOOGLE_API_KEY"}
     assert providers.child_env("codex", env)["HTTPS_PROXY"] == "http://proxy:3128"
-    # more names on request, but never the judge's key, the vault passphrase or another provider's credential
-    env.update(COUNCIL_CODEX_ENV="MY_FLAG, ANTHROPIC_API_KEY,GEMINI_API_KEY ,COUNCIL_VAULT_PASSPHRASE", MY_FLAG="1")
+    # more names on request, but never the judge's key, the vault passphrase, Colab's google.colab.ai token or
+    # another provider's credential
+    env.update(COUNCIL_CODEX_ENV="MY_FLAG, ANTHROPIC_API_KEY,GEMINI_API_KEY ,COUNCIL_VAULT_PASSPHRASE,"
+                                 "MODEL_PROXY_API_KEY", MY_FLAG="1", MODEL_PROXY_API_KEY="colab-token")
+    env["COUNCIL_AGY_ENV"] = "MODEL_PROXY_API_KEY,ANTHROPIC_API_KEY"
     assert set(providers.child_env("codex", env)) == base | {"CODEX_API_KEY", "CODEX_HOME", "MY_FLAG"}
     assert set(providers.child_env("agy", env)) == base | {"GEMINI_API_KEY", "GOOGLE_API_KEY"}
 
@@ -2065,6 +2914,7 @@ def test_a_timed_out_call_keeps_its_provider_lock_until_it_really_ends(tmp_path,
     ai.generate_text = lambda prompt, **kw: (release.wait(30), '{"verdict": "PASS"}')[1]   # cannot be cancelled
     ai.list_models = lambda: []
     fake_colab(monkeypatch, ai=ai)
+    monkeypatch.setenv(providers.COLAB_AI_TOKEN, "placeholder-proxy-value")    # what council_env() passes on
     backend = providers.ColabAIBackend()
     r = providers.invoke(backend, prompts.ReviewPrompt("s", "u"), reviewer_id="Reviewer_Alpha", schema={},
                          timeout_s=0.3, lock_dir=tmp_path)
@@ -2317,13 +3167,53 @@ def test_the_fast_path_needs_evidence_for_every_true_check():
     assert gaps[-1] == "no claim addresses literature mandate(s) 2 (queue_priority_fill_realism)"
     assert ("Reviewer_Alpha reports true, without a flag-NONE claim whose file_line resolves in a domain that "
             "covers the check: enforces_q10_or_verified_q0") in gaps
-    # an automatic-FAIL check reported false blocks even when the bundle does not require it
+    # an automatic-FAIL check the bundle does not require, reported false with no FAIL flag, is unverified, not a
+    # defect: section 4 looks at the required checks only, so it is a READ note and never blocks the fast path
     req = ("move_g_z_lte_neg_1_645",)
     auto = {rid: outcome(rid, review(claims=evidenced_claims(), false={"fail_closed_guards_intact"}), req)
             for rid in schemas.REVIEWERS}
-    assert runner.fast_path_blockers("routine", auto, records(auto), req) == [
-        f"{rid} passes although it reports fail_closed_guards_intact false (an automatic FAIL in the rubric, "
-        "required by the bundle or not)" for rid in schemas.REVIEWERS]
+    assert runner.fast_path_blockers("routine", auto, records(auto), req) == []
+    assert runner.unrequired_false_notes(auto, req) == [
+        f"{rid} reports fail_closed_guards_intact false and flags no defect: this bundle does not require that "
+        "check, so the PASS does not rest on it, but this run does not establish it either"
+        for rid in schemas.REVIEWERS]
+    assert runner.unrequired_false_notes(auto, req + ("fail_closed_guards_intact",)) == []
+
+
+@needs_landlock   # the demo reviewers' VERIFIED Python proofs must run for the fast path
+def test_an_unrequired_check_left_unverified_takes_the_fast_path_with_a_note(make_project):
+    """Spec section 4 asks agreement on the REQUIRED checks only, and mandate 2 asks a flag, not an automatic FAIL,
+    for a check no fill model in the payload can show: both PASS with it false and unflagged is a zero-API PASS."""
+    p = make_project()
+    required = [k for k in METRICS if k != "enforces_q10_or_verified_q0"]
+    seen: list[str] = []
+
+    def unverified(rid):
+        base = demo.reviewer_responder(rid)
+
+        def reply(prompt):
+            seen.append(prompt.combined())
+            doc = schemas.extract_json_object(base(prompt))
+            doc["independent_metrics_check"]["enforces_q10_or_verified_q0"] = False
+            return json.dumps(doc)
+        return reply
+
+    cfg = runner.CouncilConfig(bundle=bundle_json(p, required_metrics=required), run_id="t-unreq",
+                               skip_pytest=True, allow_test_backends=True)
+    backends = stub_backends(unverified("Reviewer_Alpha"), unverified("Reviewer_Beta"), ForbiddenJudge())
+    res = runner.run_council(cfg, backends=backends, quiet=True)
+    assert (res.path, res.exit_code, res.verdict) == ("fast-path", 0, "PASS")
+    assert len(seen) == 2 and all(
+        "enforces_q10_or_verified_q0 (reported, not required for this bundle)" in s and
+        "If it is false because fills are booked on touch, or Q=0 is assumed without verified queue-position "
+        "telemetry, that is an automatic FAIL, required or not" in s for s in seen)
+    note = ("{} reports enforces_q10_or_verified_q0 false and flags no defect: this bundle does not require that "
+            "check, so the PASS does not rest on it, but this run does not establish it either")
+    assert res.record["notes"] == [note.format(rid) for rid in schemas.REVIEWERS]
+    md = (res.run_dir / "READ.md").read_text(encoding="utf-8")
+    decision = md.split("## Decision", 1)[1].split("## Stage 0", 1)[0]
+    assert "Notes:" in decision and note.format("Reviewer_Beta") in decision
+    assert "Sent to the judge because:" not in decision
 
 
 def test_an_evidence_free_pass_escalates_instead_of_passing(make_project):
@@ -2335,6 +3225,11 @@ def test_an_evidence_free_pass_escalates_instead_of_passing(make_project):
     reasons = res.record["escalation"]["reasons"]
     assert "Reviewer_Alpha: the PASS cites no work from the citation registry (UNKNOWN only)" in reasons
     assert any(r.startswith("no claim addresses literature mandate(s)") for r in reasons)
+    # READ.md says why the run went to the judge, not only READ.json and the console
+    decision = (res.run_dir / "READ.md").read_text(encoding="utf-8").split("## Decision", 1)[1].split("## Stage 0")[0]
+    assert "Escalation needed because (judge not called):" in decision         # no judge here (backend None)
+    assert "Sent to the judge because:" not in decision
+    assert all(f"- {r}" in decision for r in reasons if len(r) < 400 and "|" not in r)
 
 
 def test_a_repair_that_drops_a_fail_cannot_take_the_fast_path(make_project):
@@ -2488,7 +3383,8 @@ def test_live_deploy_always_escalates_to_opus_with_anonymized_evidence(make_proj
     assert rec["stage0"]["checks"][-1]["name"] == "prompt_holdout_scan"
     assert "baseline_pytest" in {c["name"] for c in rec["stage0"]["checks"]}
     read = res.read_md.read_text(encoding="utf-8")
-    assert "served model `claude-opus-4-6`" in read and "(the escalation judge)" in read
+    assert "served model `claude-opus-4-6`" in read and "_Three-bucket adjudication: the escalation judge._" in read
+    assert "Sent to the judge because:" in read and "judge not called" not in read
 
 
 def test_routine_disagreement_ends_in_fail_exit_2(make_project):
@@ -2619,6 +3515,142 @@ def test_stage0_violation_hard_aborts_before_any_model_call(make_project):
     assert (rec["verdict"], rec["path"], rec["exit_code"]) == ("BLOCKED", "stage0-abort", 1)
     assert not (run_dir / "prompts").exists()
     assert demo.fake_api_key() not in (run_dir / "READ.md").read_text(encoding="utf-8")
+
+
+def test_a_stage0_check_that_cannot_complete_is_a_violation(make_project, monkeypatch, capsys):
+    p = make_project()
+
+    def boom(payload):
+        raise OSError("disk vanished")
+
+    monkeypatch.setattr(s0, "check_payload_content", boom)
+    alpha, beta = demo.reviewer_responder("Reviewer_Alpha"), demo.reviewer_responder("Reviewer_Beta")
+    judge = ForbiddenJudge()
+    with pytest.raises(SystemExit) as exc:
+        runner.run_council(council_cfg(p, "t-s0err"), backends=stub_backends(alpha, beta, judge), quiet=True)
+    assert exc.value.code == 1 and alpha.state["calls"] == beta.state["calls"] == judge.calls == 0
+    rec = json.loads((p.root / "council-runs" / "t-s0err" / "READ.json").read_text(encoding="utf-8"))
+    assert (rec["verdict"], rec["path"], rec["exit_code"]) == ("BLOCKED", "stage0-abort", 1)
+    err = {c["name"]: c for c in rec["stage0"]["checks"]}["stage0_error"]
+    assert err["status"] == "FAIL" and "OSError: disk vanished" in err["detail"]
+    with pytest.raises(SystemExit) as exc:                     # the stage0 subcommand aborts the same way
+        runner.main(["stage0", str(p.bundle), "--skip-pytest"])
+    assert exc.value.code == 1 and "stage0_error" in capsys.readouterr().err
+
+
+def test_what_stops_stage0_and_what_only_fails_a_check(make_project, monkeypatch):
+    """README (Stage 0 table): a file that is not UTF-8 and a sample DuckDB cannot open fail sample_policy and
+    Stage 0 still finishes; a staged file the OS will not read stops it (stage0_error)."""
+    p = make_project()
+    (p.root / demo.QUOTER).write_bytes(b"\xff\xfe not utf-8 \x00")
+    (p.root / demo.SAMPLE_REL).write_bytes(b"this is not a DuckDB file " * 20)
+    rep = s0.run_stage0(load_bundle(p.bundle), gate="routine", run_pytest=False).report
+    policy = rep.by_name("sample_policy")
+    text = " | ".join(policy.findings)
+    assert policy.status == "FAIL" and "binary or non-UTF-8" in text and "not a readable DuckDB database" in text
+    assert "stage0_error" not in [c.name for c in rep.checks] and rep.by_name("artifact_integrity")
+    q = make_project()
+    target, real = (q.root / demo.QUOTER).resolve(), Path.read_bytes
+
+    def unreadable(self):
+        if self.resolve() == target:
+            raise OSError(5, "Input/output error")
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", unreadable)
+    rep = s0.run_stage0(load_bundle(q.bundle), gate="routine", run_pytest=False).report
+    err = rep.by_name("stage0_error")
+    assert err.status == "FAIL" and "OSError" in err.detail and "Input/output error" in err.detail
+    assert not rep.passed
+
+
+@pytest.mark.parametrize("which", ["reply", "sidecar"])
+def test_a_replay_from_inside_the_oven_is_refused_unread(make_project, which):
+    p = make_project()
+    guard = s0.HoldoutGuard([demo.HOLDOUT_GLOB], p.root)
+    sealed = Path(sorted(guard.files)[0])
+    reply = sealed
+    if which == "sidecar":                  # a reply outside the oven whose sidecar is a link to a sealed file
+        reply = p.root / "replies" / "alpha.txt"
+        reply.parent.mkdir()
+        reply.write_text("{}", encoding="utf-8")
+        os.symlink(sealed, reply.with_name(reply.name + ".prompt.sha256"))
+    with s0.OvenTripwire(guard._real) as wire:
+        with pytest.raises(SystemExit) as exc:
+            runner.run_council(council_cfg(p, f"t-replay-{which}", alpha=f"replay:{reply}", synth="none"),
+                               quiet=True)
+        touched, _ = wire.events()
+    assert exc.value.code == 1 and touched == {}
+    rec = json.loads((p.root / "council-runs" / f"t-replay-{which}" / "READ.json").read_text(encoding="utf-8"))
+    chk = {c["name"]: c for c in rec["stage0"]["checks"]}["council_inputs"]
+    assert chk["status"] == "FAIL" and "Reviewer_Alpha replay" in chk["findings"][0]
+
+
+def test_stage0_aborts_with_exit_1_even_when_the_blocked_read_cannot_be_written(make_project, monkeypatch):
+    p = make_project("secret_leak")
+    alpha, beta = demo.reviewer_responder("Reviewer_Alpha"), demo.reviewer_responder("Reviewer_Beta")
+    judge = ForbiddenJudge()
+
+    def full_disk(*a, **kw):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(runner, "_finish", full_disk)
+    with pytest.raises(SystemExit) as exc:
+        runner.run_council(council_cfg(p, "t-enospc"), backends=stub_backends(alpha, beta, judge), quiet=True)
+    assert exc.value.code == 1 and alpha.state["calls"] == beta.state["calls"] == judge.calls == 0
+
+
+def test_a_baseline_suite_the_tripwire_cannot_fully_watch_is_a_warn(make_project, monkeypatch):
+    class BlindWire(s0.OvenTripwire):
+        def __enter__(self):
+            self.error = "inotify unavailable (test)"
+            return self
+
+    monkeypatch.setattr(s0, "OvenTripwire", BlindWire)
+    res = s0.run_stage0(load_bundle(make_project().bundle), gate="routine")
+    chk = res.report.by_name("baseline_pytest")
+    assert chk.status == "WARN" and "may have gone unrecorded" in chk.detail
+    assert runner.stage0_fast_path_warnings(res.report) == [f"Stage 0 baseline_pytest WARN: {chk.detail}"]
+
+
+@needs_landlock   # the demo reviewers' VERIFIED Python proofs must run for the fast path
+def test_the_no_judge_buckets_are_anonymized_too(make_project):
+    p = make_project()
+    base = demo.reviewer_responder("Reviewer_Alpha")
+
+    def alpha(prompt):
+        doc = schemas.extract_json_object(base(prompt))          # agy-style noise and a fence around the JSON
+        for c in doc["epistemic_claims"]:
+            c["finding"] = "As Gemini 2.5 Pro (Google DeepMind), I checked this. " + c["finding"]
+        return json.dumps(doc)
+
+    res = runner.run_council(council_cfg(p, "t-anon"), backends=stub_backends(alpha=alpha, judge=ForbiddenJudge()),
+                             quiet=True)
+    assert (res.path, res.exit_code) == ("fast-path", 0)
+    rec = json.loads((res.run_dir / "READ.json").read_text(encoding="utf-8"))
+    assert rec["buckets"]["where_reviewers_agree"] and prompts.anonymize(rec["buckets"]) == rec["buckets"]
+    md = (res.run_dir / "READ.md").read_text(encoding="utf-8")
+    buckets = md.split("## Where Reviewers Agree", 1)[1].split("## Claims and sandbox proofs", 1)[0]
+    assert "I checked this" in buckets and not re.search(r"Gemini|Google|DeepMind", buckets)
+
+
+def test_a_repair_prompt_that_would_echo_a_secret_is_not_sent(make_project):
+    """A repair prompt quotes the rejected reply: if that reply holds a secret, the repair is not sent, and the
+    reviewer has no valid review (exit 3 when no judge decides)."""
+    p = make_project()
+    leak = demo.fake_api_key(7)
+    calls = {"n": 0}
+
+    def alpha(prompt):
+        calls["n"] += 1
+        return "Not JSON. The venue key in the scorer is " + leak
+
+    res = runner.run_council(council_cfg(p, "t-rep-out"), backends=stub_backends(alpha=alpha, judge=None), quiet=True)
+    assert calls["n"] == 1                              # the repair, which would have quoted the key, never went out
+    r = res.record["reviews"]["Reviewer_Alpha"]
+    assert r["review"] is None and any("repair prompt refused by the outbound scan" in e for e in r["errors"])
+    assert (res.exit_code, res.path) == (3, "unresolved")
+    assert leak not in (res.run_dir / "READ.md").read_text(encoding="utf-8")
 
 
 def test_escalation_payload_that_echoes_a_secret_is_not_sent(make_project):
@@ -2861,6 +3893,17 @@ def test_dry_run_renders_and_checks_but_calls_nothing(make_project, monkeypatch,
     (run_dir,) = [d for d in (p.root / "council-runs").iterdir() if d.is_dir() and d.name != "locks"]
     assert {f.name for f in (run_dir / "prompts").iterdir()} == {"Reviewer_Alpha.txt", "Reviewer_Beta.txt"}
     assert json.loads((run_dir / "READ.json").read_text(encoding="utf-8"))["verdict"] == "PREFLIGHT"
+    assert ("**Verdict: PREFLIGHT** (exit 0: preflight only (--dry-run): Stage 0 passed, the prompts were rendered and "
+            "scanned, and no model was called; this is not a verdict)") in (run_dir / "READ.md").read_text(
+        encoding="utf-8")
+
+
+def test_the_snippet_rules_name_what_is_blocked_without_running():
+    flat = " ".join(prompts.snippet_rules(["demo_sample"]).split())
+    assert "Blocked WITHOUT RUNNING" in flat and "names a sealed hold-out path" in flat
+    from council.duckdb_sandbox import BANNED_ATTRS, BANNED_NAMES
+    for name in sorted((BANNED_NAMES | BANNED_ATTRS) - {"__builtins__", "__import__", "__loader__", "__spec__"}):
+        assert re.search(rf"(?<![\w]){re.escape(name)}(?![\w])", flat), name
 
 
 def test_run_directory_inside_the_oven_is_refused(make_project):
@@ -2904,6 +3947,29 @@ def test_vault_fernet_roundtrip_restores_private_files(tmp_path):
     assert stat.S_IMODE((new / ".gemini").stat().st_mode) == 0o700
     assert not (new / ".codex/sessions").exists()
     assert [m["name"] for m in cb.inspect_oauth_vault(dest, passphrase=PW) if m["type"] == "file"] == RESTORED
+
+
+def test_the_vault_lives_on_mounted_drive_only(tmp_path, monkeypatch):
+    """Spec section 1: the vault goes to mounted Google Drive. Unmounted, /content/drive is the VM's own disk."""
+    home = make_home(tmp_path)
+    mount = tmp_path / "content" / "drive"
+    monkeypatch.setattr(cb, "DRIVE_MOUNT", mount)
+    dest = mount / "MyDrive" / "pm-maker-council" / "oauth-vault.tar.gz.enc"
+    mounted = {"yes": False}
+    monkeypatch.setattr(cb.os.path, "ismount", lambda p: mounted["yes"] and Path(p) == mount)
+    with pytest.raises(cb.VaultError, match="Google Drive is not mounted"):
+        cb.pack_oauth_vault(dest, home=home, passphrase=PW)
+    assert not mount.exists()                                   # nothing was written to the VM's disk
+    rep = cb.pack_oauth_vault(tmp_path / "elsewhere.enc", home=home, passphrase=PW)   # outside the mount point
+    assert rep["files"] == 4
+    mounted["yes"] = True
+    assert cb.pack_oauth_vault(dest, home=home, passphrase=PW)["files"] == 4 and dest.is_file()
+    mounted["yes"] = False                                      # e.g. a runtime restart that skipped mount_drive()
+    for read in (lambda: cb.unpack_oauth_vault(dest, home=tmp_path / "r", passphrase=PW),
+                 lambda: cb.inspect_oauth_vault(dest, passphrase=PW)):
+        with pytest.raises(cb.VaultError, match="Google Drive is not mounted"):
+            read()
+    assert not (tmp_path / "r").exists()
 
 
 def test_vault_refuses_keys_dotenv_links_and_trading_credentials(tmp_path):
@@ -3026,6 +4092,77 @@ def test_vault_passphrase_comes_from_colab_secrets_then_environment(tmp_path, mo
     monkeypatch.delenv("COUNCIL_VAULT_PASSPHRASE")
     with pytest.raises(cb.VaultError, match="COUNCIL_VAULT_PASSPHRASE"):
         cb.unpack_oauth_vault(tmp_path / "v.enc", home=tmp_path / "b")
+
+
+def test_a_drive_alias_or_a_double_slash_cannot_slip_past_the_mount_check(tmp_path, monkeypatch):
+    home = make_home(tmp_path)
+    mount = tmp_path / "content" / "drive"
+    (mount / "MyDrive").mkdir(parents=True)                     # the VM's own disk: Drive is not mounted
+    monkeypatch.setattr(cb, "DRIVE_MOUNT", mount)
+    monkeypatch.setattr(cb.os.path, "ismount", lambda p: False)
+    alias = tmp_path / "mydrive"
+    alias.symlink_to(mount / "MyDrive")                         # `!ln -s /content/drive/MyDrive /mydrive`
+    dangling = tmp_path / "shared"
+    dangling.symlink_to(mount / "Shared drives")                # leads under the mount, to nothing yet
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (mount / "escape").symlink_to(elsewhere)                    # written under the mount, resolving outside it
+    for dest in (alias / "v.enc", "/" + str(mount / "MyDrive" / "v.enc"), dangling / "v.enc",
+                 mount / "escape" / "v.enc", "/" + str(mount / "escape" / "v.enc")):
+        with pytest.raises(cb.VaultError, match="Google Drive is not mounted"):
+            cb.pack_oauth_vault(dest, home=home, passphrase=PW)
+    assert list((mount / "MyDrive").iterdir()) == [] and not (mount / "Shared drives").exists()
+    assert list(elsewhere.iterdir()) == []
+    blocker = tmp_path / "a-file"
+    blocker.write_text("x", encoding="utf-8")
+    with pytest.raises(cb.VaultError, match="cannot write the vault"):       # not a bare FileExistsError
+        cb.pack_oauth_vault(blocker / "v.enc", home=home, passphrase=PW)
+
+
+def test_a_vault_unpacking_would_refuse_never_replaces_a_good_one(tmp_path, monkeypatch):
+    home = make_home(tmp_path)
+    dest = tmp_path / "vault.enc"
+    cb.pack_oauth_vault(dest, home=home, passphrase=PW)
+    good = dest.read_bytes()
+    for name in ("big-a.json", "big-b.json"):
+        (home / ".gemini" / name).write_text("{}" + " " * 900, encoding="utf-8")
+    monkeypatch.setattr(cb, "VAULT_TOTAL_MAX", 1000)
+    for skip in (False, True):                                  # skip_refused cannot leave the size limit out
+        with pytest.raises(cb.VaultRefused, match="skip_refused does not apply"):
+            cb.pack_oauth_vault(dest, home=home, passphrase=PW, skip_refused=skip)
+    assert dest.read_bytes() == good
+    monkeypatch.undo()
+    for name in ("big-a.json", "big-b.json"):
+        (home / ".gemini" / name).unlink()
+    real = cb._tar_bytes
+
+    def changed_on_disk(plan):          # a file that became refusable between the scan and the archive
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=io.BytesIO(real(plan)), mode="r:gz") as src, \
+                tarfile.open(fileobj=buf, mode="w:gz") as out:
+            for m in src:
+                out.addfile(m, src.extractfile(m) if m.isreg() else None)
+            info = tarfile.TarInfo(".codex/.env")
+            info.size = 4
+            out.addfile(info, io.BytesIO(b"X=1\n"))
+        return buf.getvalue()
+
+    monkeypatch.setattr(cb, "_tar_bytes", changed_on_disk)
+    with pytest.raises(cb.VaultError, match="vault member refused"):
+        cb.pack_oauth_vault(dest, home=home, passphrase=PW)
+    assert dest.read_bytes() == good
+    assert [m["name"] for m in cb.inspect_oauth_vault(dest, passphrase=PW) if m["type"] == "file"] == RESTORED
+
+
+def test_vault_pack_cli_names_what_it_left_out(tmp_path, monkeypatch, capsys):
+    home = make_home(tmp_path)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv(cb.VAULT_PASSPHRASE_SECRET, PW)
+    monkeypatch.setitem(sys.modules, "google.colab", None)          # outside Colab: the passphrase comes from env
+    assert runner.main(["vault", "pack", "--dest", str(tmp_path / "vault.enc")]) == 0
+    out = capsys.readouterr().out
+    assert "packed 4 file(s)" in out
+    assert "  left out (default exclude, not OAuth state): .codex/sessions" in out.splitlines()
 
 
 def test_vault_cli_reports_errors_with_exit_1(tmp_path, capsys):
@@ -3448,6 +4585,161 @@ def test_sources_hold_no_credential_tokens():
     assert hits == []
 
 
+# --------------------------------------------------------------------------- COUNCIL_SPEC.md, read from the repo
+
+SPEC_MD = REPO / "COUNCIL_SPEC.md"
+
+
+def spec_section(n: int) -> str:
+    """Section ``n`` of the COUNCIL_SPEC.md committed with the package (its ``## n.`` heading up to the next one),
+    on one line: list items and sentences may wrap."""
+    parts = re.split(r"(?m)^## (?=\d\. )", SPEC_MD.read_text(encoding="utf-8"))
+    (section,) = [p for p in parts if p.startswith(f"{n}. ")]
+    return " ".join(section.split())
+
+
+def test_spec_section1_literals_are_the_codes(tmp_path, monkeypatch):
+    """COUNCIL_SPEC.md section 1, read from the file: the judge model per gate; Beta's codex command, every token
+    in the spec's order with the prompt on stdin; Alpha's agy fallback; the vault's directories, ciphers, format,
+    Drive location and refusals; the STATE.md, sample and raw-tape bounds."""
+    s1 = spec_section(1)
+    routine = re.search(r"Default to `([^`]+)` on routine", s1).group(1)
+    critical = re.search(r"force `([^`]+)` when `--gate prestate-freeze` or `--gate live-deploy`", s1).group(1)
+    assert {g: providers.synth_model_for(g) for g in schemas.GATES} == {
+        "routine": routine, "prestate-freeze": critical, "live-deploy": critical}
+    spec_cmd = re.search(r"`(codex exec [^`]+)` \(piping prompt via stdin\)", s1).group(1).split()
+    exe = write_exe(tmp_path / "bin" / "codex", FAKE_CODEX)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-login"))
+    monkeypatch.setenv("CODEX_API_KEY", "codex-test-value")
+    providers.CodexBackend(str(exe)).complete(prompts.ReviewPrompt("SYSTEM", "USER"), schema={}, timeout_s=30)
+    got = json.loads((exe.parent / "codex-log.json").read_text(encoding="utf-8"))
+    argv = ["codex"] + ["/".join(Path(a).parts[-2:]) if a == str(schemas.SCHEMA_PATH) else a for a in got["argv"]]
+    rest = iter(argv)
+    assert all(token in rest for token in spec_cmd), (spec_cmd, argv)   # in the spec's order, extra flags between
+    assert argv[-1] == spec_cmd[-1] == "-" and got["stdin"] == "SYSTEM\n\nUSER"
+    assert "`agy -p`" in s1 and providers.AgyBackend("agy").command("PROMPT", tmp_path)[0][1:3] == ["-p", "PROMPT"]
+    vault = s1.split("**Colab OAuth Persistence", 1)[1]
+    assert tuple(re.findall(r"`~/(\.[a-z]+)`", vault)) == cb.VAULT_DIRS
+    assert "(`cryptography.fernet` or `gpg` passphrase" in vault and cb.VAULT_METHODS == ("fernet", "gpg")
+    assert "`.tar.gz.enc`" in vault and cb.DEFAULT_VAULT_PATH.name.endswith(".tar.gz.enc")
+    assert "(`/content/drive/MyDrive/...`)" in vault
+    assert cb.DEFAULT_VAULT_PATH.parts[:4] == ("/", "content", "drive", "MyDrive")
+    refused = re.findall(r"`(\.[a-z]+)`", vault.split("strictly refusing to archive", 1)[1])
+    assert refused == [".pem", ".key", ".env"] and "or trading credentials" in vault
+    assert all(cb.refusal_reason(f".codex/prod{suffix}") for suffix in refused)
+    assert cb.refusal_reason(".codex/kalshi_key.json") and cb.refusal_reason(".gemini/oauth_creds.json") is None
+    assert s0.STATE_MD_MAX_BYTES == int(re.search(r"`STATE\.md` \(<=(\d+)KB\)", s1).group(1)) * 1000
+    assert s0.SAMPLE_MAX_ROWS == council.bundle.SAMPLE_MAX_ROWS == int(re.search(r"<=(\d+)-row", s1).group(1))
+    assert "raw multi-GB `.parquet` or `.jsonl.gz` tapes" in s1 and {".parquet", ".gz"} <= set(s0.RAW_TAPE_SUFFIXES)
+
+
+def test_spec_section2_literals_are_the_codes():
+    """COUNCIL_SPEC.md section 2: the abort code, the hold-out window and every family the scanner must catch, from
+    the spec's own literals (credential-shaped values are assembled at runtime). The spec's private-key pattern,
+    read literally, misses PKCS#8's unlabelled header and flags text that only quotes it: the scanner catches every
+    framed PEM private-key header the pattern matches, that one included, and not the quote."""
+    s2 = spec_section(2)
+    assert "hard-abort (`sys.exit(1)`)" in s2 and runner.EXIT_STAGE0 == 1
+    assert int(re.search(r"sealed (\d+)-day hold-out", s2).group(1)) == s0.HOLDOUT_DAYS == schemas.HOLDOUT_DAYS
+
+    def found(text: str) -> set[str]:
+        return {f.pattern for f in s0.scan_text(text)}
+
+    spec_pem = re.compile(re.search(r"private keys \(`([^`]+)`\)", s2).group(1))
+    for label in ("RSA", "EC", "OPENSSH", "ENCRYPTED", "PGP", "SSH2 ENCRYPTED", "ML-DSA-65", "X9.62 EC", "tss2"):
+        header = j("-----BEG", f"IN {label} PRIV", "ATE KEY-----")
+        assert spec_pem.search(header) and "private_key_block" in found(header), label
+    pkcs8 = j("-----BEG", "IN PRIV", "ATE KEY-----")
+    assert not spec_pem.search(pkcs8) and "private_key_block" in found(pkcs8)
+    assert "private_key_block" not in found(f"scan for private keys ({spec_pem.pattern})")
+    prefixes = re.findall(r"`(sk-[a-z]+-)`", s2)
+    assert len(prefixes) == 2 and all(found(j(p, "q8VbT2mZr4LcW9", "xKd3PfYh")) for p in prefixes)
+    suffixes = re.findall(r"`(\.[a-z]+)`", s2.split(" filenames", 1)[0])
+    assert suffixes == [".pem", ".key", ".env"]
+    assert all(s0.credential_filename(f"keys/prod{s}") and found(f'load("keys/prod{s}")') for s in suffixes)
+    assert "exchange account identifiers" in s2 and "exchange_account_id" in found(j("kalshi_member", "_id = MB1029"))
+    assert "`sha256sum`" in s2 and "`git rev-parse HEAD`" in s2
+
+
+def test_spec_section3_literals_are_the_codes():
+    """COUNCIL_SPEC.md section 3: the reviewer names, the strict JSON contract as council/schema.json has it
+    (verdicts, metric booleans, claim levels and fields) and the sandbox's settings and timeout."""
+    s3 = spec_section(3)
+    assert tuple(re.findall(r"`(Reviewer_[A-Z][a-z]+)`", s3)) == schemas.REVIEWERS
+    contract = json.loads(schemas.SCHEMA_PATH.read_text(encoding="utf-8"))
+    verdicts = re.findall(r'"([A-Z_]+)"', re.search(r"`verdict`: `([^`]+)`", s3).group(1))
+    assert tuple(verdicts) == schemas.VERDICTS == tuple(contract["properties"]["verdict"]["enum"])
+    seg = s3.split("`independent_metrics_check`: booleans verifying", 1)[1].split("`epistemic_claims`", 1)[0]
+    metrics = tuple(re.findall(r"`([a-z0-9_]+)`", seg))
+    checks = contract["properties"]["independent_metrics_check"]
+    assert metrics == schemas.METRIC_FIELDS == tuple(checks["required"])
+    assert {k: v["type"] for k, v in checks["properties"].items()} == dict.fromkeys(metrics, "boolean")
+    claim = s3.split("`epistemic_claims`: array of `{", 1)[1].split("}", 1)[0]
+    item = contract["properties"]["epistemic_claims"]["items"]
+    assert tuple(re.findall(r'"([A-Z]+)"', claim)) == schemas.LEVELS == tuple(item["properties"]["level"]["enum"])
+    fields = re.findall(r"(?:^|, )([a-z_]+)(?=[:,]|$)", claim)
+    assert fields == ["level", "domain", "file_line", "finding", "reproduction_sql_or_py"]
+    assert set(fields) <= set(item["required"]) and "academic_basis" in item["required"]
+    sandbox = re.search(r"\(`SET memory_limit='([^']+)'; SET threads=(\d+);`\) with a (\d+)-second timeout", s3)
+    cfg = SandboxConfig()
+    assert (cfg.memory_limit, cfg.threads, cfg.timeout_s) == (sandbox[1], int(sandbox[2]), float(sandbox[3]))
+
+
+def test_spec_section4_literals_are_the_codes():
+    """COUNCIL_SPEC.md section 4: the fast path's gate and exit code, and the READ report's three buckets, in the
+    spec's order, with one of the four labels the spec names on every item."""
+    s4 = spec_section(4)
+    assert "`--gate` is `routine`" in s4 and schemas.GATES[0] == "routine"
+    assert "(`exit 0`)" in s4 and runner.EXIT_PASS == 0 and "non-zero exit code on `FAIL`" in s4
+    assert runner.EXIT_FAIL != 0
+    m = re.search(r"3-bucket adjudication \((.*?)\) with mandatory `([^`]+)` labels", s4)
+    headings, labels = re.findall(r"`([^`]+)`", m[1]), m[2].split(" / ")
+    assert headings == ["Where Reviewers Agree", "Where Reviewers Disagree & Why", "Unique Discoveries"]
+    assert labels == [level.title() for level in schemas.LEVELS]
+    synth = json.loads(schemas.SYNTHESIS_SCHEMA_PATH.read_text(encoding="utf-8"))
+    keys = ("where_reviewers_agree", "where_reviewers_disagree", "unique_discoveries")
+    for key in keys:
+        item = synth["properties"][key]["items"]
+        assert "label" in item["required"] and item["properties"]["label"]["enum"] == list(schemas.LEVELS), key
+    base = {"domain": "fee_rounding", "academic_basis": [{"citation": "UNKNOWN", "application": "none applies"}]}
+    extra = ({"statement": "s", "evidence": "e"},
+             {"topic": "t", "reviewer_alpha_position": "a", "reviewer_beta_position": "b", "why_they_differ": "w",
+              "resolution": "r"},
+             {"reviewer": "Reviewer_Beta", "finding": "f", "assessment": "x"})
+    buckets = {k: [dict(base, label=lv, **x) for lv in schemas.LEVELS] for k, x in zip(keys, extra, strict=True)}
+    rec = {"verdict": "FAIL", "exit_code": runner.EXIT_FAIL, "path": "escalation", "gate": "routine",
+           "council": {"version": "t", "schema": "t", "prompts": "t", "rubric_sha256": "0" * 64},
+           "bundle": {"title": "t", "required_metrics": []}, "buckets": buckets}
+    read = runner.render_read_md(rec)
+    at = [read.index(f"\n## {h}\n") for h in headings] + [len(read)]      # each heading exactly, on a line of its own
+    assert at == sorted(at)
+    for i, h in enumerate(headings):
+        assert all(f"**[{label}]**" in read[at[i]:at[i + 1]] for label in labels), h
+
+
+def test_spec_section5_literals_are_the_codes():
+    """COUNCIL_SPEC.md section 5: the five mandates (titles, order) and the works each one names, matched by first
+    author and year (or online-first year) to the registry entries that mandate puts in front of the reviewers
+    and the judge; academic_basis is required and UNKNOWN is the basis when no formal bound exists."""
+    s5 = spec_section(5)
+    titles = re.findall(r"\d\. \*\*([^*]+)\*\*:", s5)
+    assert [t.lower() for t in titles] == [m.title.lower() for m in prompts.MANDATES]
+    blocks = re.split(r" \d\. \*\*[^*]+\*\*: ", s5)[1:]
+    for mandate, block in zip(prompts.MANDATES, blocks, strict=True):
+        named: set[str] = set()
+        for authors, years in re.findall(r"\*\*([^*]+?) \(([\d, ]+)\)\*\*", block):
+            first, ys = authors.split(",")[0].split(" & ")[0], {int(y) for y in years.split(",")}
+            hits = {k for k in mandate.spec_citations if citations.get(k).authors.startswith(first + ",")
+                    and {citations.get(k).year, citations.get(k).online_first} & ys}
+            assert hits, (mandate.number, authors, years)
+            named |= hits
+        assert named == set(mandate.spec_citations), mandate.number
+    assert set().union(*(m.spec_citations for m in prompts.MANDATES)) == SPEC_NAMED
+    assert "`epistemic_claims[].academic_basis`" in s5 and "mark `UNKNOWN`" in s5
+    assert schemas.UNKNOWN_BASIS == "UNKNOWN" and schemas.UNKNOWN_BASIS in schemas.BASIS_KEYS
+    assert "automatic `FAIL`" in s5 and prompts.MANDATES[4].automatic_fail
+
+
 _NUMBER_WORDS = ("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen "
                  "sixteen seventeen eighteen nineteen twenty").split()
 
@@ -3583,7 +4875,8 @@ def test_notebook_is_valid_and_covers_the_colab_flow():
                    '"codex", "login", "--device-auth"', 'council("seal"', 'council("stage0"', 'council("demo"',
                    'council("review", BUNDLE, "--gate", GATE', '"--dry-run"', "READ.md", '"-m", "council"',
                    "GITHUB_TOKEN", "userdata", "COUNCIL_ENV, secrets_status = council_env()",
-                   'env=globals().get("COUNCIL_ENV")', '"CODEX_API_KEY" not in COUNCIL_ENV'):
+                   'handover(globals().get("COUNCIL_ENV") or os.environ)', "pass_fds=() if fd is None else (fd,)",
+                   '"CODEX_API_KEY" not in COUNCIL_ENV'):
         assert needle in text, needle
     # secrets go to the council process only: no cell exports one to the kernel's environment
     assert not re.search(r"os\.environ\[[^\]]+\]\s*=|os\.environ\.(update|setdefault)|putenv", text)

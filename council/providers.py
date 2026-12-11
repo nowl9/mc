@@ -43,6 +43,7 @@ import shutil
 import signal
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
 import threading
@@ -53,7 +54,9 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from .proc import run_group
+from . import envguard
+from .jail import describe_child
+from .proc import confined, run_group
 from .prompts import ReviewPrompt
 from .schemas import SCHEMA_PATH
 
@@ -110,8 +113,9 @@ PROVIDER_ENV: dict[str, tuple[str, ...]] = {
     "agy": ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT",
             "GOOGLE_CLOUD_LOCATION", "GOOGLE_GENAI_USE_VERTEXAI"),
 }
-# Never handed to a reviewer CLI, even when named in COUNCIL_<PROVIDER>_ENV: the judge's key and the vault's.
-NEVER_INHERITED: frozenset[str] = frozenset({"ANTHROPIC_API_KEY", "COUNCIL_VAULT_PASSPHRASE"})
+# Never handed to a reviewer CLI, even when named in COUNCIL_<PROVIDER>_ENV: the judge's key, the vault's and
+# Colab's google.colab.ai token (Reviewer_Alpha's, used inside the council process only).
+NEVER_INHERITED: frozenset[str] = frozenset({"ANTHROPIC_API_KEY", "COUNCIL_VAULT_PASSPHRASE", "MODEL_PROXY_API_KEY"})
 
 
 def child_env(provider: str, base: dict[str, str] | None = None) -> dict[str, str]:
@@ -228,8 +232,9 @@ def clean_terminal_text(text: str) -> str:
 
 
 def run_in_pty(cmd: list[str], *, cwd: str | Path, env: dict[str, str], timeout_s: float,
-               cols: int = 1000, rows: int = 50) -> tuple[int, str]:
+               cols: int = 1000, rows: int = 50, label: str | None = None) -> tuple[int, str]:
     """Run ``cmd`` with stdout/stderr attached to a pseudo-terminal; return (exit code, cleaned text)."""
+    label = label or Path(cmd[0]).name
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
     try:
@@ -248,7 +253,7 @@ def run_in_pty(cmd: list[str], *, cwd: str | Path, env: dict[str, str], timeout_
             if remaining <= 0:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
-                raise ProviderError(f"{Path(cmd[0]).name} timed out after {timeout_s:.0f}s")
+                raise ProviderError(f"{label} timed out after {timeout_s:.0f}s")
             ready, _, _ = select.select([master], [], [], min(remaining, 0.2))
             if ready:
                 try:
@@ -325,8 +330,26 @@ class Backend:
         return f"{self.name} ({self.model})" if self.model else self.name
 
 
+# google.colab.ai's own name for its model-proxy token. colabtools reads it from os.environ and, when it is absent,
+# from google.colab.userdata, which answers only inside the notebook kernel: a `python -m council` child started
+# from the notebook needs it in its environment (council_env() reads it in the kernel and passes it in COUNCIL_ENV).
+COLAB_AI_TOKEN = "MODEL_PROXY_API_KEY"
+
+
+def _in_notebook_kernel() -> bool:
+    """True inside an IPython kernel, where google.colab.userdata (and so google.colab.ai's token lookup) answers."""
+    ipython = sys.modules.get("IPython")
+    if ipython is None:
+        return False
+    try:
+        shell = ipython.get_ipython()
+    except Exception:
+        return False
+    return shell is not None and getattr(shell, "kernel", None) is not None
+
+
 class ColabAIBackend(Backend):
-    """``google.colab.ai``: Colab's built-in model access (no API key; Colab runtimes only)."""
+    """``google.colab.ai``: Colab's built-in model access (no API key of yours; Colab runtimes only)."""
 
     name = "google.colab.ai"
 
@@ -341,12 +364,30 @@ class ColabAIBackend(Backend):
             raise ProviderUnavailable(f"google.colab.ai is not available here ({type(exc).__name__})") from exc
         return ai
 
-    def available(self) -> tuple[bool, str]:
+    def importable(self) -> tuple[bool, str]:
         try:
             self._module()
         except ProviderUnavailable as exc:
             return False, str(exc)
         return True, ""
+
+    @staticmethod
+    def token_reachable(env: dict[str, str] | None = None) -> bool:
+        """In ``env`` when given (the environment a council process will get), else in this process's environment
+        or, inside the notebook kernel, through google.colab.userdata."""
+        if (env if env is not None else os.environ).get(COLAB_AI_TOKEN):
+            return True
+        return env is None and _in_notebook_kernel()
+
+    def available(self, env: dict[str, str] | None = None) -> tuple[bool, str]:
+        ok, why = self.importable()
+        if not ok:
+            return False, why
+        if self.token_reachable(env):
+            return True, ""
+        return False, (f"google.colab.ai imports, but its token is out of reach: it reads {COLAB_AI_TOKEN} from the "
+                       "environment, or from google.colab.userdata inside the notebook kernel only. Start the "
+                       "council with COUNCIL_ENV from council_env(), which reads it in the kernel")
 
     def list_models(self) -> list[str]:
         return list(self._module().list_models())
@@ -396,23 +437,26 @@ class AgyBackend(Backend):
         ok, why = self.available()
         if not ok:
             raise ProviderUnavailable(why)
+        envguard.guard_process()        # the keys are out of this process's environment block before agy starts
         env = dict(child_env("agy"), NO_COLOR="1", TERM="dumb", COLUMNS="1000")
         with tempfile.TemporaryDirectory(prefix="council-agy-") as wd:
-            cmd, transport = self.command(prompt.combined(), Path(wd))
-            if self.use_pty:
-                code, out = run_in_pty(cmd, cwd=wd, env=env, timeout_s=timeout_s)
-            else:
-                try:
-                    proc = subprocess.run(cmd, cwd=wd, env=env, capture_output=True, text=True, timeout=timeout_s,
-                                          stdin=subprocess.DEVNULL)
-                except subprocess.TimeoutExpired as exc:
-                    raise ProviderError(f"agy timed out after {timeout_s:.0f}s") from exc
-                code, out = proc.returncode, clean_terminal_text(proc.stdout + proc.stderr)
+            inner, transport = self.command(prompt.combined(), Path(wd))
+            with confined(inner) as (cmd, confinement):     # no CAP_SYS_PTRACE, a Landlock scope (ABI 6+)
+                if self.use_pty:
+                    code, out = run_in_pty(cmd, cwd=wd, env=env, timeout_s=timeout_s, label="agy")
+                else:
+                    try:
+                        proc = run_group(cmd, cwd=wd, env=env, timeout=timeout_s)
+                    except subprocess.TimeoutExpired as exc:
+                        raise ProviderError(f"agy timed out after {timeout_s:.0f}s") from exc
+                    code, out = proc.returncode, clean_terminal_text(proc.stdout + proc.stderr)
+                jailed = describe_child(confinement())
         if code != 0:
             raise ProviderError(f"agy exited with status {code}: {_tail(out)}")
         if not out.strip():
             raise ProviderError("agy produced no output")
-        return Reply(out, {"transport": f"pty+{transport}" if self.use_pty else transport, "exit_code": code})
+        return Reply(out, {"transport": f"pty+{transport}" if self.use_pty else transport, "exit_code": code,
+                           "confinement": jailed})
 
 
 class CodexBackend(Backend):
@@ -491,11 +535,14 @@ class CodexBackend(Backend):
             last = io_dir / "last_message.json"
             cmd = self.command(last)
             mode = self.auth_mode()
-            try:      # its own process group: a timeout kills the npm launcher AND the native binary
-                proc = run_group(cmd, input=prompt.combined(), timeout=timeout_s, cwd=work, env=self.env(),
-                                 max_output=self.max_output)
-            except subprocess.TimeoutExpired as exc:
-                raise ProviderError(f"codex exec timed out after {timeout_s:.0f}s") from exc
+            envguard.guard_process()    # the keys are out of this process's environment block before codex starts
+            with confined(cmd) as (full, confinement):      # no CAP_SYS_PTRACE, a Landlock scope (ABI 6+)
+                try:  # its own process group: a timeout kills the npm launcher AND the native binary
+                    proc = run_group(full, input=prompt.combined(), timeout=timeout_s, cwd=work, env=self.env(),
+                                     max_output=self.max_output)
+                except subprocess.TimeoutExpired as exc:
+                    raise ProviderError(f"codex exec timed out after {timeout_s:.0f}s") from exc
+                jailed = describe_child(confinement())
             if proc.returncode != 0:
                 output = proc.stderr or proc.stdout
                 hint = (" (no credentials reached the API: run `codex login` for the ChatGPT Plus sign-in, or set "
@@ -509,7 +556,8 @@ class CodexBackend(Backend):
         if not text.strip():
             raise ProviderError("codex exec produced no final message")
         return Reply(text, {"transport": "stdin", "source": source, "exit_code": proc.returncode, "auth": mode,
-                            "command": " ".join(Path(c).name if i == 0 else c for i, c in enumerate(cmd))})
+                            "command": " ".join(Path(c).name if i == 0 else c for i, c in enumerate(cmd)),
+                            "confinement": jailed})
 
 
 def resolve_anthropic_key(environ: dict[str, str] | None = None) -> tuple[str | None, str]:
@@ -692,13 +740,18 @@ def is_live(role: str, backend: Backend | None) -> bool:
 
 
 def make_alpha_backend(kind: str = "auto", *, model: str | None = None, agy_executable: str = "agy") -> Backend:
-    """Alpha prefers ``google.colab.ai`` (inside Colab) and falls back to ``agy -p``."""
+    """Alpha prefers ``google.colab.ai`` (inside Colab) and falls back to ``agy -p``. In a Colab process that cannot
+    reach google.colab.ai's token, ``auto`` takes agy only if agy is installed; otherwise it keeps google.colab.ai,
+    whose readiness check then names the missing token instead of a missing agy."""
     if kind not in ("auto", "colab", "agy"):
         raise ValueError("alpha backend must be auto|colab|agy")
     if kind in ("auto", "colab"):
         colab = ColabAIBackend(model)
-        if kind == "colab" or colab.available()[0]:
+        if kind == "colab":
             return colab
+        if colab.importable()[0]:
+            agy = AgyBackend(agy_executable, model=model)
+            return colab if colab.token_reachable() or not agy.available()[0] else agy
     return AgyBackend(agy_executable, model=model)
 
 

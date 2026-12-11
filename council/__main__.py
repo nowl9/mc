@@ -1,3 +1,3 @@
-from .runner import main
+from . import cli
 
-raise SystemExit(main())
+raise SystemExit(cli())
