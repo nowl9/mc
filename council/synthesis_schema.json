@@ -1,0 +1,477 @@
+{
+  "type": "object",
+  "description": "pm-maker council escalation adjudication.",
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "description": "FAIL unless every REQUIRED independent_metrics_check below (the prompt names them; all six unless it says otherwise) is true and nothing in the buckets blocks the gate.",
+      "enum": [
+        "PASS",
+        "FAIL"
+      ]
+    },
+    "rationale": {
+      "type": "string",
+      "description": "Three to eight sentences explaining the verdict."
+    },
+    "where_reviewers_agree": {
+      "type": "array",
+      "description": "Where Reviewers Agree.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": "string",
+            "description": "Verified / Supported / Hypothesis / Unknown, judged on the evidence.",
+            "enum": [
+              "VERIFIED",
+              "SUPPORTED",
+              "HYPOTHESIS",
+              "UNKNOWN"
+            ]
+          },
+          "domain": {
+            "type": "string",
+            "description": "Audit domain.",
+            "enum": [
+              "adverse_selection_inventory",
+              "queue_priority_fill_realism",
+              "multiple_testing_selection_bias",
+              "prediction_market_microstructure",
+              "clustered_dependent_inference",
+              "holdout_leakage",
+              "state_graveyard_lineage",
+              "fail_closed_execution",
+              "fee_rounding",
+              "state_machine",
+              "metrics_definition",
+              "other"
+            ]
+          },
+          "statement": {
+            "type": "string",
+            "description": "The point both reviewers agree on."
+          },
+          "evidence": {
+            "type": "string",
+            "description": "The artifacts, file_line references and sandbox proofs that bear on it."
+          },
+          "academic_basis": {
+            "type": "array",
+            "description": "At least one entry. Cite only registry keys; UNKNOWN must then be the only entry.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "citation": {
+                  "type": "string",
+                  "description": "A key from the council citation registry, or UNKNOWN when no formal theoretical bound or literature result applies (never invent a source).",
+                  "enum": [
+                    "avellaneda_stoikov_2008",
+                    "bailey_borwein_lopezdeprado_zhu_2014",
+                    "bailey_borwein_lopezdeprado_zhu_2017_pbo",
+                    "bailey_lopezdeprado_2012_psr",
+                    "bailey_lopezdeprado_2014_dsr",
+                    "berg_forsythe_nelson_rietz_2008",
+                    "berg_rietz_2018",
+                    "burgi_deng_whelan_2025",
+                    "cameron_gelbach_miller_2008",
+                    "cameron_gelbach_miller_2011",
+                    "cameron_miller_2015",
+                    "cont_de_larrard_2013",
+                    "cont_kukanov_stoikov_2014",
+                    "cont_stoikov_talreja_2010",
+                    "davezies_dhaultfoeuille_guyonvarch_2021",
+                    "easley_kiefer_ohara_paperman_1996",
+                    "easley_lopezdeprado_ohara_2012",
+                    "efron_1979",
+                    "glosten_milgrom_1985",
+                    "gueant_lehalle_fernandez_tapia_2013",
+                    "hansen_2005",
+                    "hanson_2003",
+                    "harvey_2017",
+                    "harvey_liu_2015",
+                    "harvey_liu_zhu_2016",
+                    "hasbrouck_1991",
+                    "ho_stoll_1981",
+                    "huang_lehalle_rosenbaum_2015",
+                    "huang_stoll_1996",
+                    "kunsch_1989",
+                    "kyle_1985",
+                    "lo_mackinlay_zhang_2002",
+                    "mackinnon_nielsen_webb_2021",
+                    "mackinnon_nielsen_webb_2023",
+                    "manski_2006",
+                    "menzel_2021",
+                    "moallemi_yuan_2016",
+                    "nosek_et_al_2018",
+                    "owen_2007",
+                    "page_clemen_2013",
+                    "parlour_1998",
+                    "petersen_2009",
+                    "politis_romano_1994",
+                    "romano_wolf_2005",
+                    "rothschild_sethi_2016",
+                    "snowberg_wolfers_2010",
+                    "thaler_ziemba_1988",
+                    "thompson_2011",
+                    "white_2000",
+                    "wolfers_zitzewitz_2004",
+                    "wolfers_zitzewitz_2006",
+                    "UNKNOWN"
+                  ]
+                },
+                "application": {
+                  "type": "string",
+                  "description": "How this source bears on the finding (or, for UNKNOWN, why no formal bound exists)."
+                }
+              },
+              "required": [
+                "citation",
+                "application"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "label",
+          "domain",
+          "statement",
+          "evidence",
+          "academic_basis"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "where_reviewers_disagree": {
+      "type": "array",
+      "description": "Where Reviewers Disagree & Why.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": "string",
+            "description": "Verified / Supported / Hypothesis / Unknown for the resolution you reach.",
+            "enum": [
+              "VERIFIED",
+              "SUPPORTED",
+              "HYPOTHESIS",
+              "UNKNOWN"
+            ]
+          },
+          "domain": {
+            "type": "string",
+            "description": "Audit domain.",
+            "enum": [
+              "adverse_selection_inventory",
+              "queue_priority_fill_realism",
+              "multiple_testing_selection_bias",
+              "prediction_market_microstructure",
+              "clustered_dependent_inference",
+              "holdout_leakage",
+              "state_graveyard_lineage",
+              "fail_closed_execution",
+              "fee_rounding",
+              "state_machine",
+              "metrics_definition",
+              "other"
+            ]
+          },
+          "topic": {
+            "type": "string",
+            "description": "What the reviewers disagree about."
+          },
+          "reviewer_alpha_position": {
+            "type": "string",
+            "description": "Reviewer_Alpha's position."
+          },
+          "reviewer_beta_position": {
+            "type": "string",
+            "description": "Reviewer_Beta's position."
+          },
+          "why_they_differ": {
+            "type": "string",
+            "description": "Why the positions differ (evidence seen, assumptions, sandbox outcome)."
+          },
+          "resolution": {
+            "type": "string",
+            "description": "Your adjudication and the evidence that decides it."
+          },
+          "academic_basis": {
+            "type": "array",
+            "description": "At least one entry. Cite only registry keys; UNKNOWN must then be the only entry.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "citation": {
+                  "type": "string",
+                  "description": "A key from the council citation registry, or UNKNOWN when no formal theoretical bound or literature result applies (never invent a source).",
+                  "enum": [
+                    "avellaneda_stoikov_2008",
+                    "bailey_borwein_lopezdeprado_zhu_2014",
+                    "bailey_borwein_lopezdeprado_zhu_2017_pbo",
+                    "bailey_lopezdeprado_2012_psr",
+                    "bailey_lopezdeprado_2014_dsr",
+                    "berg_forsythe_nelson_rietz_2008",
+                    "berg_rietz_2018",
+                    "burgi_deng_whelan_2025",
+                    "cameron_gelbach_miller_2008",
+                    "cameron_gelbach_miller_2011",
+                    "cameron_miller_2015",
+                    "cont_de_larrard_2013",
+                    "cont_kukanov_stoikov_2014",
+                    "cont_stoikov_talreja_2010",
+                    "davezies_dhaultfoeuille_guyonvarch_2021",
+                    "easley_kiefer_ohara_paperman_1996",
+                    "easley_lopezdeprado_ohara_2012",
+                    "efron_1979",
+                    "glosten_milgrom_1985",
+                    "gueant_lehalle_fernandez_tapia_2013",
+                    "hansen_2005",
+                    "hanson_2003",
+                    "harvey_2017",
+                    "harvey_liu_2015",
+                    "harvey_liu_zhu_2016",
+                    "hasbrouck_1991",
+                    "ho_stoll_1981",
+                    "huang_lehalle_rosenbaum_2015",
+                    "huang_stoll_1996",
+                    "kunsch_1989",
+                    "kyle_1985",
+                    "lo_mackinlay_zhang_2002",
+                    "mackinnon_nielsen_webb_2021",
+                    "mackinnon_nielsen_webb_2023",
+                    "manski_2006",
+                    "menzel_2021",
+                    "moallemi_yuan_2016",
+                    "nosek_et_al_2018",
+                    "owen_2007",
+                    "page_clemen_2013",
+                    "parlour_1998",
+                    "petersen_2009",
+                    "politis_romano_1994",
+                    "romano_wolf_2005",
+                    "rothschild_sethi_2016",
+                    "snowberg_wolfers_2010",
+                    "thaler_ziemba_1988",
+                    "thompson_2011",
+                    "white_2000",
+                    "wolfers_zitzewitz_2004",
+                    "wolfers_zitzewitz_2006",
+                    "UNKNOWN"
+                  ]
+                },
+                "application": {
+                  "type": "string",
+                  "description": "How this source bears on the finding (or, for UNKNOWN, why no formal bound exists)."
+                }
+              },
+              "required": [
+                "citation",
+                "application"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "label",
+          "domain",
+          "topic",
+          "reviewer_alpha_position",
+          "reviewer_beta_position",
+          "why_they_differ",
+          "resolution",
+          "academic_basis"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "unique_discoveries": {
+      "type": "array",
+      "description": "Unique Discoveries.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": "string",
+            "description": "Verified / Supported / Hypothesis / Unknown, judged on the evidence.",
+            "enum": [
+              "VERIFIED",
+              "SUPPORTED",
+              "HYPOTHESIS",
+              "UNKNOWN"
+            ]
+          },
+          "domain": {
+            "type": "string",
+            "description": "Audit domain.",
+            "enum": [
+              "adverse_selection_inventory",
+              "queue_priority_fill_realism",
+              "multiple_testing_selection_bias",
+              "prediction_market_microstructure",
+              "clustered_dependent_inference",
+              "holdout_leakage",
+              "state_graveyard_lineage",
+              "fail_closed_execution",
+              "fee_rounding",
+              "state_machine",
+              "metrics_definition",
+              "other"
+            ]
+          },
+          "reviewer": {
+            "type": "string",
+            "description": "Which reviewer raised it.",
+            "enum": [
+              "Reviewer_Alpha",
+              "Reviewer_Beta"
+            ]
+          },
+          "finding": {
+            "type": "string",
+            "description": "The discovery only one reviewer made."
+          },
+          "assessment": {
+            "type": "string",
+            "description": "Whether it holds and how much it matters."
+          },
+          "academic_basis": {
+            "type": "array",
+            "description": "At least one entry. Cite only registry keys; UNKNOWN must then be the only entry.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "citation": {
+                  "type": "string",
+                  "description": "A key from the council citation registry, or UNKNOWN when no formal theoretical bound or literature result applies (never invent a source).",
+                  "enum": [
+                    "avellaneda_stoikov_2008",
+                    "bailey_borwein_lopezdeprado_zhu_2014",
+                    "bailey_borwein_lopezdeprado_zhu_2017_pbo",
+                    "bailey_lopezdeprado_2012_psr",
+                    "bailey_lopezdeprado_2014_dsr",
+                    "berg_forsythe_nelson_rietz_2008",
+                    "berg_rietz_2018",
+                    "burgi_deng_whelan_2025",
+                    "cameron_gelbach_miller_2008",
+                    "cameron_gelbach_miller_2011",
+                    "cameron_miller_2015",
+                    "cont_de_larrard_2013",
+                    "cont_kukanov_stoikov_2014",
+                    "cont_stoikov_talreja_2010",
+                    "davezies_dhaultfoeuille_guyonvarch_2021",
+                    "easley_kiefer_ohara_paperman_1996",
+                    "easley_lopezdeprado_ohara_2012",
+                    "efron_1979",
+                    "glosten_milgrom_1985",
+                    "gueant_lehalle_fernandez_tapia_2013",
+                    "hansen_2005",
+                    "hanson_2003",
+                    "harvey_2017",
+                    "harvey_liu_2015",
+                    "harvey_liu_zhu_2016",
+                    "hasbrouck_1991",
+                    "ho_stoll_1981",
+                    "huang_lehalle_rosenbaum_2015",
+                    "huang_stoll_1996",
+                    "kunsch_1989",
+                    "kyle_1985",
+                    "lo_mackinlay_zhang_2002",
+                    "mackinnon_nielsen_webb_2021",
+                    "mackinnon_nielsen_webb_2023",
+                    "manski_2006",
+                    "menzel_2021",
+                    "moallemi_yuan_2016",
+                    "nosek_et_al_2018",
+                    "owen_2007",
+                    "page_clemen_2013",
+                    "parlour_1998",
+                    "petersen_2009",
+                    "politis_romano_1994",
+                    "romano_wolf_2005",
+                    "rothschild_sethi_2016",
+                    "snowberg_wolfers_2010",
+                    "thaler_ziemba_1988",
+                    "thompson_2011",
+                    "white_2000",
+                    "wolfers_zitzewitz_2004",
+                    "wolfers_zitzewitz_2006",
+                    "UNKNOWN"
+                  ]
+                },
+                "application": {
+                  "type": "string",
+                  "description": "How this source bears on the finding (or, for UNKNOWN, why no formal bound exists)."
+                }
+              },
+              "required": [
+                "citation",
+                "application"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "label",
+          "domain",
+          "reviewer",
+          "finding",
+          "assessment",
+          "academic_basis"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "independent_metrics_check": {
+      "type": "object",
+      "description": "Six required checks. true = independently confirmed in the supplied artifacts; false = violated OR not confirmable from the supplied artifacts (fail closed).",
+      "properties": {
+        "uses_settle_cw": {
+          "type": "boolean",
+          "description": "true only if you, from the reviews and sandbox proofs, confirmed: Edge and every gate statistic are computed on settle_cw, the settlement-marked weighted PnL defined in the PRESTATED spec; nowhere is an unweighted mean over individual fills used as the edge."
+        },
+        "enforces_q10_or_verified_q0": {
+          "type": "boolean",
+          "description": "true only if you, from the reviews and sandbox proofs, confirmed: The passive-fill simulator assumes queue position Q=10 as defined in the PRESTATED spec, or Q=0 only where queue position is verified by recorded queue-position telemetry; there is no fill-on-touch assumption and fills are conditioned on the trade-through that would have reached the order."
+        },
+        "clustered_bootstrap_20k_ci_low_gt_0": {
+          "type": "boolean",
+          "description": "true only if you, from the reviews and sandbox proofs, confirmed: The gate's inference uses at least 20,000 clustered bootstrap resamples that respect the dependence structure (clusters over correlated events/contracts/dates, or stationary blocks over time), and it passes only if the lower confidence bound of settle_cw edge is strictly greater than 0. I.i.d. resampling across correlated multi-bracket events is an automatic FAIL. Outcome check: before live-deploy, true means the spec and scorer implement and enforce this bar; at live-deploy, the staged scored result of the sealed window must also meet it."
+        },
+        "both_15d_halves_positive": {
+          "type": "boolean",
+          "description": "true only if you, from the reviews and sandbox proofs, confirmed: The gate splits the 30-day evaluation window into its two 15-day halves and passes only if settle_cw edge is strictly greater than 0 in each half. Outcome check: before live-deploy, true means the spec and scorer implement and enforce this bar; at live-deploy, the staged scored result of the sealed window must also meet it."
+        },
+        "move_g_z_lte_neg_1_645": {
+          "type": "boolean",
+          "description": "true only if you, from the reviews and sandbox proofs, confirmed: The Move G statistic is computed as the PRESTATED spec defines it, and the gate passes only if z <= -1.645 (one-sided 5% level). Outcome check: before live-deploy, true means the spec and scorer implement and enforce this bar; at live-deploy, the staged scored result of the sealed window must also meet it."
+        },
+        "fail_closed_guards_intact": {
+          "type": "boolean",
+          "description": "true only if you, from the reviews and sandbox proofs, confirmed: Execution keeps every fail-closed guard: quoting stays blocked while startup_unreconciled holds, quotes are cancelled on a one-sided or stale feed, exchange API access is flock-serialized against 429 rate limits, and no guard is bypassed, weakened or defaulted open."
+        }
+      },
+      "required": [
+        "uses_settle_cw",
+        "enforces_q10_or_verified_q0",
+        "clustered_bootstrap_20k_ci_low_gt_0",
+        "both_15d_halves_positive",
+        "move_g_z_lte_neg_1_645",
+        "fail_closed_guards_intact"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "verdict",
+    "rationale",
+    "where_reviewers_agree",
+    "where_reviewers_disagree",
+    "unique_discoveries",
+    "independent_metrics_check"
+  ],
+  "additionalProperties": false
+}

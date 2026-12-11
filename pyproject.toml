@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pm-maker-council"
+version = "2.0.0"
+description = "Adversarial model council for pm-maker: zero-token Stage 0 pre-flight, blind parallel reviews, clean-room DuckDB sandbox, conditional Claude escalation, READ report."
+readme = "README.md"
+requires-python = ">=3.12"
+# Floors are the versions the council was tested against; council/colab_bootstrap.py REQUIREMENTS must match.
+# pytest is a runtime dependency: Stage 0 runs the bundle's baseline test suite.
+dependencies = [
+  "duckdb>=2.0",
+  "numpy>=1.26",
+  "pydantic>=2.7",
+  "jsonschema>=4.21",
+  "anthropic>=2.19",
+  "cryptography>=42",
+  "pytest>=8.0",
+]
+
+[project.optional-dependencies]
+dev = ["nbformat>=5.9", "ruff>=0.6"]
+
+[project.scripts]
+pm-council = "council:cli"
+
+[tool.setuptools]
+packages = ["council"]
+
+[tool.setuptools.package-data]
+council = ["schema.json", "synthesis_schema.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+# The bug classes: pyflakes, syntax errors, bugbear, pylint errors. Style rules are left to the formatter.
+select = ["F", "E9", "B", "PLE"]

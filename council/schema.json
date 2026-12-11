@@ -1,0 +1,209 @@
+{
+  "type": "object",
+  "description": "pm-maker council review (Reviewer_Alpha / Reviewer_Beta).",
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "description": "PASS only if every REQUIRED independent_metrics_check (the prompt names them; all six unless it says otherwise) is true and no claim is flagged FAIL or NEEDS_ESCALATION.",
+      "enum": [
+        "PASS",
+        "FAIL",
+        "NEEDS_ESCALATION"
+      ]
+    },
+    "summary": {
+      "type": "string",
+      "description": "Two to five sentences: what was checked and why the verdict follows."
+    },
+    "independent_metrics_check": {
+      "type": "object",
+      "description": "Six required checks. true = independently confirmed in the supplied artifacts; false = violated OR not confirmable from the supplied artifacts (fail closed).",
+      "properties": {
+        "uses_settle_cw": {
+          "type": "boolean",
+          "description": "true only if you confirmed: Edge and every gate statistic are computed on settle_cw, the settlement-marked weighted PnL defined in the PRESTATED spec; nowhere is an unweighted mean over individual fills used as the edge."
+        },
+        "enforces_q10_or_verified_q0": {
+          "type": "boolean",
+          "description": "true only if you confirmed: The passive-fill simulator assumes queue position Q=10 as defined in the PRESTATED spec, or Q=0 only where queue position is verified by recorded queue-position telemetry; there is no fill-on-touch assumption and fills are conditioned on the trade-through that would have reached the order."
+        },
+        "clustered_bootstrap_20k_ci_low_gt_0": {
+          "type": "boolean",
+          "description": "true only if you confirmed: The gate's inference uses at least 20,000 clustered bootstrap resamples that respect the dependence structure (clusters over correlated events/contracts/dates, or stationary blocks over time), and it passes only if the lower confidence bound of settle_cw edge is strictly greater than 0. I.i.d. resampling across correlated multi-bracket events is an automatic FAIL. Outcome check: before live-deploy, true means the spec and scorer implement and enforce this bar; at live-deploy, the staged scored result of the sealed window must also meet it."
+        },
+        "both_15d_halves_positive": {
+          "type": "boolean",
+          "description": "true only if you confirmed: The gate splits the 30-day evaluation window into its two 15-day halves and passes only if settle_cw edge is strictly greater than 0 in each half. Outcome check: before live-deploy, true means the spec and scorer implement and enforce this bar; at live-deploy, the staged scored result of the sealed window must also meet it."
+        },
+        "move_g_z_lte_neg_1_645": {
+          "type": "boolean",
+          "description": "true only if you confirmed: The Move G statistic is computed as the PRESTATED spec defines it, and the gate passes only if z <= -1.645 (one-sided 5% level). Outcome check: before live-deploy, true means the spec and scorer implement and enforce this bar; at live-deploy, the staged scored result of the sealed window must also meet it."
+        },
+        "fail_closed_guards_intact": {
+          "type": "boolean",
+          "description": "true only if you confirmed: Execution keeps every fail-closed guard: quoting stays blocked while startup_unreconciled holds, quotes are cancelled on a one-sided or stale feed, exchange API access is flock-serialized against 429 rate limits, and no guard is bypassed, weakened or defaulted open."
+        }
+      },
+      "required": [
+        "uses_settle_cw",
+        "enforces_q10_or_verified_q0",
+        "clustered_bootstrap_20k_ci_low_gt_0",
+        "both_15d_halves_positive",
+        "move_g_z_lte_neg_1_645",
+        "fail_closed_guards_intact"
+      ],
+      "additionalProperties": false
+    },
+    "epistemic_claims": {
+      "type": "array",
+      "description": "One to 50 claims; every flagged defect must appear here.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "level": {
+            "type": "string",
+            "description": "VERIFIED = reproduced by the attached snippet; SUPPORTED = direct evidence in the artifacts; HYPOTHESIS = plausible but unconfirmed; UNKNOWN = cannot be determined.",
+            "enum": [
+              "VERIFIED",
+              "SUPPORTED",
+              "HYPOTHESIS",
+              "UNKNOWN"
+            ]
+          },
+          "domain": {
+            "type": "string",
+            "description": "The audit domain this claim belongs to.",
+            "enum": [
+              "adverse_selection_inventory",
+              "queue_priority_fill_realism",
+              "multiple_testing_selection_bias",
+              "prediction_market_microstructure",
+              "clustered_dependent_inference",
+              "holdout_leakage",
+              "state_graveyard_lineage",
+              "fail_closed_execution",
+              "fee_rounding",
+              "state_machine",
+              "metrics_definition",
+              "other"
+            ]
+          },
+          "file_line": {
+            "type": "string",
+            "description": "Where the evidence is, as path:line or path:start-end relative to the bundle (empty string if not tied to a file)."
+          },
+          "finding": {
+            "type": "string",
+            "description": "The claim itself, specific and falsifiable."
+          },
+          "reproduction_sql_or_py": {
+            "type": "string",
+            "description": "Empty string, or ONE DuckDB SQL SELECT whose first column of the first row is a BOOLEAN that is TRUE when the claim holds, or Python that sets `result` to a bool (or asserts) when it holds. Runs read-only against the <=100-row samples with a 15-second timeout."
+          },
+          "flag": {
+            "type": "string",
+            "description": "NONE = no defect; FAIL = a defect that blocks this gate; NEEDS_ESCALATION = a possible defect that needs adjudication.",
+            "enum": [
+              "NONE",
+              "FAIL",
+              "NEEDS_ESCALATION"
+            ]
+          },
+          "academic_basis": {
+            "type": "array",
+            "description": "At least one entry. Cite only registry keys; UNKNOWN must then be the only entry.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "citation": {
+                  "type": "string",
+                  "description": "A key from the council citation registry, or UNKNOWN when no formal theoretical bound or literature result applies (never invent a source).",
+                  "enum": [
+                    "avellaneda_stoikov_2008",
+                    "bailey_borwein_lopezdeprado_zhu_2014",
+                    "bailey_borwein_lopezdeprado_zhu_2017_pbo",
+                    "bailey_lopezdeprado_2012_psr",
+                    "bailey_lopezdeprado_2014_dsr",
+                    "berg_forsythe_nelson_rietz_2008",
+                    "berg_rietz_2018",
+                    "burgi_deng_whelan_2025",
+                    "cameron_gelbach_miller_2008",
+                    "cameron_gelbach_miller_2011",
+                    "cameron_miller_2015",
+                    "cont_de_larrard_2013",
+                    "cont_kukanov_stoikov_2014",
+                    "cont_stoikov_talreja_2010",
+                    "davezies_dhaultfoeuille_guyonvarch_2021",
+                    "easley_kiefer_ohara_paperman_1996",
+                    "easley_lopezdeprado_ohara_2012",
+                    "efron_1979",
+                    "glosten_milgrom_1985",
+                    "gueant_lehalle_fernandez_tapia_2013",
+                    "hansen_2005",
+                    "hanson_2003",
+                    "harvey_2017",
+                    "harvey_liu_2015",
+                    "harvey_liu_zhu_2016",
+                    "hasbrouck_1991",
+                    "ho_stoll_1981",
+                    "huang_lehalle_rosenbaum_2015",
+                    "huang_stoll_1996",
+                    "kunsch_1989",
+                    "kyle_1985",
+                    "lo_mackinlay_zhang_2002",
+                    "mackinnon_nielsen_webb_2021",
+                    "mackinnon_nielsen_webb_2023",
+                    "manski_2006",
+                    "menzel_2021",
+                    "moallemi_yuan_2016",
+                    "nosek_et_al_2018",
+                    "owen_2007",
+                    "page_clemen_2013",
+                    "parlour_1998",
+                    "petersen_2009",
+                    "politis_romano_1994",
+                    "romano_wolf_2005",
+                    "rothschild_sethi_2016",
+                    "snowberg_wolfers_2010",
+                    "thaler_ziemba_1988",
+                    "thompson_2011",
+                    "white_2000",
+                    "wolfers_zitzewitz_2004",
+                    "wolfers_zitzewitz_2006",
+                    "UNKNOWN"
+                  ]
+                },
+                "application": {
+                  "type": "string",
+                  "description": "How this source bears on the finding (or, for UNKNOWN, why no formal bound exists)."
+                }
+              },
+              "required": [
+                "citation",
+                "application"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "level",
+          "domain",
+          "file_line",
+          "finding",
+          "reproduction_sql_or_py",
+          "flag",
+          "academic_basis"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "verdict",
+    "summary",
+    "independent_metrics_check",
+    "epistemic_claims"
+  ],
+  "additionalProperties": false
+}
