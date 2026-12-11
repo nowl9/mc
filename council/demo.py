@@ -41,15 +41,17 @@ import subprocess
 import sys
 import tempfile
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Callable, TextIO
+from typing import Any, Callable, Iterator, TextIO
 
+from . import envguard
 from .prompts import ReviewPrompt
 from .providers import AnthropicSynthesizer, Backend, Reply, StubBackend, synth_model_for
 from .schemas import DOMAINS, METRIC_FIELDS, OUTCOME_CHECKS, REVIEWERS, synthesis_schema
-from .stage0_gates import _PLACEHOLDER, HoldoutGuard, create_seal
+from .stage0_gates import _PLACEHOLDER, GIT_LOCATION_VARS, HoldoutGuard, create_seal
 
 DEMO_SEED = 20261109
 DEMO_LABEL = "DEMO: synthetic bundle; reviewers and judge are deterministic stubs (no model was called)"
@@ -574,7 +576,12 @@ class DemoProject:
 
 
 def _git(root: Path, *args: str) -> subprocess.CompletedProcess:
-    env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
+    """git for the demo's own repository: no key, no config of the user's, and none of the repository variables a
+    caller may have exported (a hook's ``GIT_DIR`` would make ``init`` and ``commit`` work on the hook's
+    repository)."""
+    barred = (*GIT_LOCATION_VARS, "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
+    env = {k: v for k, v in envguard.without_credentials().items() if k not in barred}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
     return subprocess.run(["git", *args], cwd=root, env=env, capture_output=True, text=True, timeout=60)
 
 
@@ -1354,8 +1361,41 @@ def _print_request(o: ScenarioOutcome, say: Callable[[str], None]) -> None:
         f"{r['system_chars']:,} + {r['user_chars']:,} prompt chars (streamed; not sent in the demo)")
 
 
+@contextmanager
+def _set_aside() -> Iterator[tuple[list[str], list[str]]]:
+    """What the demo shows must not depend on who runs it, so two kinds of variable leave ``os.environ`` while it
+    runs and come back after; it yields their names.
+
+    Keys (:func:`council.envguard.is_secret`), and variables of any other name that hold one of them of 16 or more
+    characters (:func:`council.envguard.key_values`: ``export ANTHROPIC_KEY=...`` beside it): the demo calls no
+    provider, so it holds none. Held, they would be keys the scenarios' baseline suites might reach through the
+    processes above the demo (a shell started with them in its environment), and Stage 0 would rightly send every
+    routine scenario to the judge. Credential-named variables that hold no key (``SSH_AUTH_SOCK``, a flag) stay:
+    they put no run off the fast path. So do git's configuration entries (``GIT_CONFIG_VALUE_<n>``,
+    :func:`council.envguard.is_key_copy`), which Stage 0's git needs whole: with the key's own variable set aside,
+    a copy left there is no key the demo holds.
+
+    Repository variables (:data:`council.stage0_gates.GIT_LOCATION_VARS`: a hook or alias in a linked worktree
+    gets ``GIT_DIR``): each project is built in a repository of its own, and Stage 0, which reads it, would be
+    pointed at the hook's repository instead and record no HEAD, failing the critical gates."""
+    copies = envguard.key_values(envguard.held_secrets())
+    saved = {k: os.environ.pop(k) for k, v in list(os.environ.items())
+             if k in GIT_LOCATION_VARS or envguard.is_secret(k, v) or envguard.is_key_copy(k, v, copies)}
+    try:
+        yield sorted(k for k in saved if k not in GIT_LOCATION_VARS), sorted(k for k in saved if k in GIT_LOCATION_VARS)
+    finally:
+        os.environ.update(saved)
+
+
 def run_demo(names: list[str] | None = None, *, out: Path | str | None = None, brief: bool = False,
              show_read: bool = False, stream: TextIO | None = None) -> list[ScenarioOutcome]:
+    with _set_aside() as (aside, git_aside):
+        return _run_demo(names, out=out, brief=brief, show_read=show_read, stream=stream, aside=aside,
+                         git_aside=git_aside)
+
+
+def _run_demo(names: list[str] | None, *, out: Path | str | None, brief: bool, show_read: bool,
+              stream: TextIO | None, aside: list[str], git_aside: list[str]) -> list[ScenarioOutcome]:
     stream = stream or sys.stdout
 
     def say(line: str = "") -> None:
@@ -1366,7 +1406,10 @@ def run_demo(names: list[str] | None = None, *, out: Path | str | None = None, b
     base.mkdir(parents=True, exist_ok=True)
     say(f"pm-maker council dry-run demo: {len(chosen)} scenario(s) under {base}")
     say("Real pipeline (Stage 0, sandbox, validation, guardrails, READ); the reviewers and the judge are "
-        "deterministic stubs. Network: blocked for the demo's threads.")
+        "deterministic stubs. Network: blocked for the demo's threads. Keys: none held"
+        + (f" ({len(aside)} variable(s) holding a key set aside until the demo ends)."
+           if aside else ".")
+        + (f" Inherited repository variables set aside too: {', '.join(git_aside)}." if git_aside else ""))
     outcomes: list[ScenarioOutcome] = []
     for n, sc in enumerate(chosen, 1):
         if not brief:

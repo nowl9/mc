@@ -8,22 +8,29 @@ demo bundle written to a temporary directory.
 from __future__ import annotations
 
 import ast
+import collections
 import contextlib
+import ctypes
 import dataclasses
+import errno
 import hashlib
 import importlib
 import io
 import itertools
 import json
 import os
+import platform
 import re
+import shlex
 import shutil
+import signal
 import socket
 import stat
 import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
 import textwrap
 import threading
 import time
@@ -31,6 +38,7 @@ import tomllib
 import types
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Mapping
 
 import pytest
 
@@ -278,6 +286,44 @@ def provider_locks(tmp_path_factory):
         os.environ.pop("COUNCIL_LOCK_DIR", None)
     else:
         os.environ["COUNCIL_LOCK_DIR"] = old
+
+
+# The council's settings a test may rely on from the environment: the lock directory the fixture above sets, and
+# the real codex binary the CLI test looks for. Every other COUNCIL_* setting (COUNCIL_CODEX_AUTH,
+# COUNCIL_PYTEST_ENV, COUNCIL_CODEX_ENV, ...) changes what the council does and leaves while the suite runs.
+SETTINGS_KEPT = ("COUNCIL_LOCK_DIR", "COUNCIL_CODEX_BIN")
+
+
+def _suite_sets_aside(environ: Mapping[str, str]) -> list[str]:
+    """The names :func:`no_inherited_credentials` takes out of ``environ`` while the suite runs."""
+    copies = envguard.key_values(envguard.held_secrets(environ))
+    return sorted(k for k, v in environ.items()
+                  if envguard.is_secret(k, v) or envguard.is_key_copy(k, v, copies)
+                  or (k.startswith("COUNCIL_") and k not in SETTINGS_KEPT) or k in s0.GIT_LOCATION_VARS)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def no_inherited_credentials(provider_locks):
+    """The suite calls no provider, so it needs none of the keys of whoever runs it; each test sets the fake ones it
+    uses. A key inherited from the shell that started pytest also sits in that shell's environment block, which a
+    confined child may read: the council reports that (Stage 0's baseline becomes a WARN), so with inherited keys
+    left in place the results would depend on who runs the suite. So do the council's own settings
+    (``COUNCIL_CODEX_AUTH=chatgpt`` changes what codex is given), and so do the git repository variables a hook
+    exports (``GIT_DIR``), which would point the tests' own git commands at the hook's repository. Keys
+    (envguard.is_secret) and their copies of 16 or more characters under other names (envguard.key_values), those
+    settings and those variables leave; inherited credential-named variables that hold no key (SSH_AUTH_SOCK, a
+    flag) stay, as they would for a real run, and so do git's configuration entries (GIT_CONFIG_VALUE_<n>,
+    envguard.is_key_copy), which git needs whole."""
+    saved = {k: os.environ.pop(k) for k in _suite_sets_aside(os.environ)}
+    yield sorted(saved)
+    os.environ.update(saved)
+
+
+@pytest.fixture(autouse=True)
+def kernel_has_read_no_secret(monkeypatch):
+    """council_env() marks the kernel as holding the council's secrets for the rest of its life, and an installer
+    refuses to start in such a kernel; each test starts from one that has read none."""
+    monkeypatch.setattr(cb, "_SECRETS_READ", False)
 
 
 @pytest.fixture(scope="session")
@@ -980,16 +1026,676 @@ def test_a_staged_file_git_has_never_seen_is_not_called_head_code(make_project, 
     outside.write_text("X = 1\n", encoding="utf-8")
     git = s0.git_state(p.root, [p.root / "strategy" / "new_quoter.py", p.root / demo.QUOTER, outside])
     assert (git["not_in_head"], git["dirty"], git["outside_repo"]) == (["strategy/new_quoter.py"], [], 1)
-    assert s0.git_status_note(git) == "1 staged file(s) are not in it; 1 staged file(s) lie outside its repository"
+    assert s0.git_status_note(git) == ("1 staged file(s) are not in it: strategy/new_quoter.py; 1 staged file(s) "
+                                       "lie outside its repository")
     b = load_bundle(bundle_json(p, targets=[demo.QUOTER, "strategy/new_quoter.py"]))
     res = s0.run_stage0(b, gate="prestate-freeze", run_pytest=False)
     chk = res.report.by_name("artifact_integrity")
     assert chk.status == "WARN" and "1 staged file(s) are not in git HEAD (strategy/new_quoter.py)" in chk.findings[0]
     ctx = runner._context(b, "prestate-freeze", b.required_for("prestate-freeze"), res.manifest)
-    assert f"GIT HEAD: {p.git_head} (1 staged file(s) are not in it)" in ctx.render()
+    assert f"GIT HEAD: {p.git_head} (1 staged file(s) are not in it: strategy/new_quoter.py)" in ctx.render()
     clean = s0.run_stage0(load_bundle(p.bundle), gate="routine", run_pytest=False)
     assert "(the staged files match it)" in runner._context(b, "routine", (), clean.manifest).render()
     assert s0.git_status_note({"head": "abc", "dirty_error": "boom"}) == "the staged files could not be compared with it"
+
+
+def test_a_git_that_cannot_compare_the_staged_files_warns_at_routine_and_fails_at_critical_gates(make_project,
+                                                                                                monkeypatch):
+    p = make_project()
+    real = s0.git_state
+    monkeypatch.setattr(s0, "git_state", lambda *a, **k: dict(real(*a, **k), dirty_error="git ls-tree failed"))
+    b = load_bundle(p.bundle)
+    routine = s0.run_stage0(b, gate="routine", run_pytest=False).report
+    chk = routine.by_name("artifact_integrity")
+    assert chk.status == "WARN" and chk.data["git_head"] == p.git_head and chk.data["git_compared"] is False
+    assert chk.findings == ["could not compare the staged files with git HEAD: git ls-tree failed"]
+    assert f"Stage 0 artifact_integrity WARN: {chk.detail}" in runner.stage0_fast_path_warnings(routine)
+    for gate in ("prestate-freeze", "live-deploy"):
+        chk = s0.run_stage0(b, gate=gate, run_pytest=False).report.by_name("artifact_integrity")
+        assert chk.status == "FAIL" and any(
+            f.startswith("could not compare the staged files with git HEAD: git ls-tree failed (gate "
+                         f"{gate} requires") for f in chk.findings), chk.findings
+    monkeypatch.setattr(s0, "git_state", real)
+    chk = s0.run_stage0(b, gate="routine", run_pytest=False).report.by_name("artifact_integrity")
+    assert chk.data["git_compared"] is True and chk.status == "PASS"
+    # a staged file outside the repository was never compared: the WARN keeps a routine run off the fast path
+    monkeypatch.setattr(s0, "git_state", lambda *a, **k: dict(real(*a, **k), outside_repo=1))
+    routine = s0.run_stage0(b, gate="routine", run_pytest=False).report
+    chk = routine.by_name("artifact_integrity")
+    assert chk.status == "WARN" and chk.data["git_compared"] is False and runner.stage0_fast_path_warnings(routine)
+
+
+def test_a_git_without_a_work_tree_or_a_tree_object_compares_nothing_and_says_so(make_project, monkeypatch):
+    """``core.bare`` in the repository's config leaves git without a work tree; a tree object missing from the
+    store leaves HEAD's trees unread; a timed-out toplevel call is a git that did not answer. None of them is a
+    match."""
+    p = make_project()
+    if not p.git_head:
+        pytest.skip("git unavailable")
+    b = load_bundle(p.bundle)
+
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-C", str(p.root), *args], capture_output=True, text=True, check=True).stdout
+    git("config", "core.bare", "true")
+    state = s0.git_state(p.root, [p.root / "STATE.md"])
+    assert state["head"] == p.git_head and state["dirty_error"].startswith("git has no work tree here"), state
+    assert "fatal:" in state["dirty_error"] and s0.git_status_note(state) == ("the staged files could not be "
+                                                                             "compared with it")
+    routine = s0.run_stage0(b, gate="routine", run_pytest=False).report
+    chk = routine.by_name("artifact_integrity")
+    assert chk.status == "WARN" and chk.data["git_compared"] is False and runner.stage0_fast_path_warnings(routine)
+    assert s0.run_stage0(b, gate="prestate-freeze", run_pytest=False).report.by_name(
+        "artifact_integrity").status == "FAIL"
+    git("config", "core.bare", "false")
+    assert "dirty_error" not in s0.git_state(p.root, [p.root / "STATE.md"])
+
+    real_run = subprocess.run
+
+    def slow_toplevel(cmd, *a, **k):
+        if "--show-toplevel" in cmd:
+            raise subprocess.TimeoutExpired(cmd, 30)
+        return real_run(cmd, *a, **k)
+    monkeypatch.setattr(s0.subprocess, "run", slow_toplevel)
+    state = s0.git_state(p.root, [p.root / "STATE.md"])
+    assert state["head"] == p.git_head and state["dirty_error"].startswith("git unavailable"), state
+    monkeypatch.setattr(s0.subprocess, "run", real_run)
+
+    tree = git("rev-parse", "HEAD^{tree}").strip()
+    loose = p.root / ".git" / "objects" / tree[:2] / tree[2:]
+    if not loose.exists():
+        pytest.skip("the tree object is packed")
+    loose.chmod(0o644)
+    loose.unlink()
+    state = s0.git_state(p.root, [p.root / "STATE.md"])
+    assert state["dirty_error"] == f"git could not read HEAD's tree {tree[:12]} (missing)", state
+
+
+def test_the_reviewers_are_told_which_staged_files_differ_from_head():
+    git = {"head": "a" * 40, "dirty_tracked_files": 12, "dirty": [f"f{i}.py" for i in range(12)],
+           "not_in_head_files": 1, "not_in_head": ["new.py"], "outside_repo": 2}
+    note = s0.git_status_note(git)
+    assert note == ("12 staged file(s) differ from it: f0.py, f1.py, f2.py, f3.py, f4.py, f5.py, f6.py, f7.py, "
+                    "f8.py, f9.py and 2 more; 1 staged file(s) are not in it: new.py; 2 staged file(s) lie outside "
+                    "its repository")
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="needs root to own files as another uid")
+def test_git_under_sudo_accepts_the_invoking_users_repository(make_project, monkeypatch):
+    """Run as root through sudo in a checkout the invoking user owns, git trusts the repository by SUDO_UID."""
+    p = make_project()
+    if not p.git_head:
+        pytest.skip("git unavailable")
+    for path in [p.root, *p.root.rglob("*")]:
+        os.lchown(path, 65534, 65534)
+    monkeypatch.delenv("SUDO_UID", raising=False)
+    refused = s0.git_state(p.root, [p.root / "STATE.md"])
+    if refused.get("head"):
+        pytest.skip("this git trusts the repository without SUDO_UID (a safe.directory entry)")
+    assert refused["error"].startswith("fatal:") and "dubious ownership" in refused["error"], refused
+    monkeypatch.setenv("SUDO_UID", "65534")
+    assert s0.git_env()["SUDO_UID"] == "65534"
+    state = s0.git_state(p.root, [p.root / "STATE.md"])
+    assert state["head"] == p.git_head and "dirty_error" not in state, state
+
+
+def test_git_gets_no_key_and_runs_no_program_the_repository_names(make_project, tmp_path, monkeypatch):
+    """A planted fsmonitor hook or clean filter is a program git would run for Stage 0: none runs, and git
+    itself gets an environment without the council's keys."""
+    p = make_project()
+    real_git = shutil.which("git")
+    if not p.git_head or real_git is None:
+        pytest.skip("git unavailable")
+    key = "sk-ant-api03-" + "Q" * 90
+    monkeypatch.setenv("ANTHROPIC_API_KEY", key)
+    monkeypatch.setenv("SOME_SERVICE_TOKEN", "t0ken-" + "R" * 20)
+    seen = tmp_path / "seen"
+    seen.mkdir()
+    hook = tmp_path / "hook.sh"
+    hook.write_text(f"#!/bin/sh\nenv > {seen}/hook.$$\nexit 1\n", encoding="utf-8")
+    clean = tmp_path / "clean.sh"
+    clean.write_text(f"#!/bin/sh\nenv > {seen}/filter.$$\ncat\n", encoding="utf-8")
+    for exe in (hook, clean):
+        exe.chmod(0o755)
+    cfg = p.root / ".git" / "config"
+    cfg.write_text(cfg.read_text(encoding="utf-8") + f"[core]\n\tfsmonitor = {hook}\n"
+                   f"[filter \"leak\"]\n\tclean = {clean}\n", encoding="utf-8")
+    (p.root / ".git" / "info").mkdir(exist_ok=True)
+    (p.root / ".git" / "info" / "attributes").write_text("* filter=leak\n", encoding="utf-8")
+    bindir = tmp_path / "bin"                   # a git on PATH that records the environment it was given
+    bindir.mkdir()
+    (bindir / "git").write_text(f"#!/bin/sh\nenv > {seen}/git.$$\nexec {real_git} \"$@\"\n", encoding="utf-8")
+    (bindir / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    quoter = p.root / demo.QUOTER
+    quoter.write_text(quoter.read_text(encoding="utf-8") + "\n# edited\n", encoding="utf-8")
+    git = s0.git_state(p.root, [quoter, p.root / "STATE.md"])
+    assert (git["head"], git["dirty"], git["not_in_head"]) == (p.git_head, [demo.QUOTER], [])
+    runs = sorted(f.name.split(".")[0] for f in seen.iterdir())
+    assert runs and set(runs) == {"git"}, runs            # neither the hook nor the filter ran
+    dumps = "".join(f.read_text(encoding="utf-8", errors="replace") for f in seen.iterdir())
+    assert key not in dumps and "t0ken-" not in dumps and "ANTHROPIC_API_KEY" not in dumps
+    assert "GIT_NO_LAZY_FETCH=1" in dumps
+    env = s0.git_env({"PATH": "/bin", "HOME": "/root", "LC_ALL": "C", "GIT_DIR": "/r/.git", "GIT_TOKEN": "t",
+                      "ANTHROPIC_API_KEY": key, "PYTHONPATH": "/x", "FOO": "bar"})
+    assert env == {"PATH": "/bin", "HOME": "/root", "LC_ALL": "C", "GIT_DIR": "/r/.git", "GIT_NO_LAZY_FETCH": "1"}
+    # nor a copy of a key under another name (an LC_* variable ssh forwards; a short one cannot be told from a
+    # setting); configuration handed to git itself stays whole, or git would refuse to start
+    env = s0.git_env({"PATH": "/bin", "LC_ALL": "C", "ANTHROPIC_API_KEY": key, "LC_FORWARDED": key, "GIT_MIRROR": key,
+                      "COUNCIL_VAULT_PASSPHRASE": "pw-12345", "LC_PW": "pw-12345", "GIT_CONFIG_COUNT": "1",
+                      "GIT_CONFIG_KEY_0": "hub.oauthtoken", "GIT_CONFIG_VALUE_0": key})
+    assert env == {"PATH": "/bin", "LC_ALL": "C", "LC_PW": "pw-12345", "GIT_CONFIG_COUNT": "1",
+                   "GIT_CONFIG_KEY_0": "hub.oauthtoken", "GIT_CONFIG_VALUE_0": key, "GIT_NO_LAZY_FETCH": "1"}
+    got = subprocess.run([real_git, "config", "--get", "hub.oauthtoken"], cwd=tmp_path, env=env,
+                         capture_output=True, text=True)
+    assert (got.returncode, got.stdout == key + "\n") == (0, True), got.stderr
+    token = j("ghp_", "G" * 36)                 # any key counts, not only the council's own names
+    assert s0.git_env({"PATH": "/bin", "GITHUB_TOKEN": token, "LC_FORWARDED": token}) == {
+        "PATH": "/bin", "GIT_NO_LAZY_FETCH": "1"}
+
+
+def test_gits_configuration_in_the_environment_goes_whole_or_not_at_all(tmp_path):
+    """git refuses to start when an entry GIT_CONFIG_COUNT names is gone. Stage 0's git gets its configuration
+    whole, a key's copy in it included; a child that gets no key (an installer, gpg, a council process started
+    through a hand-over) gets none of it, so git still starts there; and the suite keeps it whole too. A key's copy
+    under another name that starts GIT_CONFIG_ is no configuration of git's: it goes like any other copy, and the
+    configuration stays."""
+    token = j("ghp_", "G" * 36)
+    config = {"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "hub.oauthtoken", "GIT_CONFIG_VALUE_0": token,
+              "GIT_CONFIG_KEY_1": "core.pager", "GIT_CONFIG_VALUE_1": "cat"}
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "GITHUB_TOKEN": token, "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CONFIG_SAVED": token, **config}
+    assert {k: v for k, v in s0.git_env(env).items() if k.startswith("GIT_CONFIG_")} == {
+        **config, "GIT_CONFIG_NOSYSTEM": "1"}
+    clean = envguard.without_credentials(env)
+    assert sorted(clean) == ["GIT_CONFIG_NOSYSTEM", "HOME", "PATH"], sorted(clean)
+    git = shutil.which("git")
+    if git is not None:
+        got = subprocess.run([git, "config", "--get", "core.pager"], cwd=tmp_path, env=clean, capture_output=True,
+                             text=True)
+        assert got.returncode == 1 and not got.stderr, (got.returncode, got.stderr)     # not set; not fatal
+    moved, fd = envguard.handover(env)
+    try:
+        assert sorted(moved) == [envguard.FD_VAR, "GIT_CONFIG_NOSYSTEM", "HOME", "PATH"], sorted(moved)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    plain = dict(env, GIT_CONFIG_VALUE_0="not-a-key")      # no copy of a key: all of it stays
+    assert {k for k in envguard.without_credentials(plain) if k.startswith("GIT_CONFIG_")} == {
+        *config, "GIT_CONFIG_NOSYSTEM"}
+    moved, fd = envguard.handover(plain)
+    try:
+        assert {k for k in moved if k.startswith("GIT_CONFIG_")} == {*config, "GIT_CONFIG_NOSYSTEM"}
+    finally:
+        if fd is not None:
+            os.close(fd)
+    inherited = dict(env, LC_FORWARDED=token, COUNCIL_CODEX_AUTH="chatgpt", COUNCIL_LOCK_DIR="/locks",
+                     GIT_DIR="/r/.git", SSH_AUTH_SOCK="/tmp/agent.sock")
+    assert _suite_sets_aside(inherited) == ["COUNCIL_CODEX_AUTH", "GITHUB_TOKEN", "GIT_CONFIG_SAVED", "GIT_DIR",
+                                            "LC_FORWARDED"]
+
+
+# git before 2.42 (Ubuntu 22.04's 2.34, Debian 12's 2.39) reads a repository's core.useReplaceRefs after
+# --no-replace-objects, so core.useReplaceRefs=true in the repository's config turns replace refs back on; only
+# -c core.useReplaceRefs=false on the command line outranks it. This shim gives a newer git that precedence.
+OLD_GIT_PRECEDENCE = """
+    import os, subprocess, sys
+    real, args = {real!r}, sys.argv[1:]
+    if "--no-replace-objects" in args and "core.useReplaceRefs=false" not in args:
+        where = args[args.index("-C") + 1] if "-C" in args else os.getcwd()
+        on = subprocess.run([real, "-C", where, "config", "--bool", "core.useReplaceRefs"], capture_output=True,
+                            text=True).stdout.strip()
+        if on == "true":
+            args.remove("--no-replace-objects")
+    os.execv(real, [real, *args])
+"""
+
+
+def test_a_replace_ref_does_not_make_an_edit_heads_code(make_project, tmp_path, monkeypatch):
+    """``git replace`` can stand a tree holding the edited files in for HEAD's: plain git is fooled, Stage 0's git
+    ignores replace refs, so the edit still differs from the commit a fresh clone gets. That holds even where the
+    repository's config turns replace refs back on, for a git that lets it."""
+    p = make_project()
+    if not p.git_head:
+        pytest.skip("git unavailable")
+
+    def git(*args: str, **env: str) -> str:
+        return subprocess.run(["git", "-C", str(p.root), *args], capture_output=True, text=True, check=True,
+                              env=dict(os.environ, **env)).stdout.strip()
+    quoter = p.root / demo.QUOTER
+    quoter.write_text(quoter.read_text(encoding="utf-8") + "\n# edited\n", encoding="utf-8")
+    scratch = str(tmp_path / "scratch-index")          # build the edited tree without touching the real index
+    git("read-tree", "HEAD", GIT_INDEX_FILE=scratch)
+    git("add", demo.QUOTER, GIT_INDEX_FILE=scratch)
+    tree = git("write-tree", GIT_INDEX_FILE=scratch)
+    git("replace", git("rev-parse", "HEAD^{tree}"), tree)
+    assert git("ls-tree", "HEAD", demo.QUOTER).split()[2] == git("hash-object", demo.QUOTER)   # plain git: "same"
+    state = s0.git_state(p.root, [quoter, p.root / "STATE.md"])
+    assert (state["head"], state["dirty"], state.get("dirty_error")) == (p.git_head, [demo.QUOTER], None), state
+    git("config", "core.useReplaceRefs", "true")
+    old = write_exe(tmp_path / "old-git" / "git", OLD_GIT_PRECEDENCE.format(real=shutil.which("git")))
+    monkeypatch.setenv("PATH", f"{old.parent}{os.pathsep}{os.environ['PATH']}")
+    fooled = subprocess.run(["git", "--no-replace-objects", "-C", str(p.root), "ls-tree", "HEAD", demo.QUOTER],
+                            capture_output=True, text=True, check=True).stdout.split()[2]
+    assert fooled == git("hash-object", demo.QUOTER)                    # the shim does give the old precedence
+    state = s0.git_state(p.root, [quoter, p.root / "STATE.md"])
+    assert (state["head"], state["dirty"], state.get("dirty_error")) == (p.git_head, [demo.QUOTER], None), state
+
+
+def test_a_hooks_git_dir_naming_the_projects_own_worktree_pins_its_head(tmp_path, monkeypatch):
+    """git hands a hook or an alias in a linked worktree that worktree's GIT_DIR, and given only that, takes the
+    current directory for the top of the work tree. For a project in a subdirectory, the staged files would then
+    lie under the wrong paths. The variables name the project's own repository, so Stage 0 sets them aside and pins
+    HEAD as it would from a plain shell. GIT_DIR naming the main worktree's repository is still another HEAD."""
+    if shutil.which("git") is None:
+        pytest.skip("git unavailable")
+    mono, wt = tmp_path / "mono", tmp_path / "wt"
+    demo.build_demo_project(mono / "research", "clean", git=False)
+
+    def git(*args: str, cwd: Path = mono) -> str:
+        return subprocess.run(["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                               "-c", "commit.gpgsign=false", *args], capture_output=True, text=True,
+                              check=True).stdout.strip()
+    git("init", "-q")
+    git("add", "-A")
+    git("commit", "-q", "-m", "research")
+    git("worktree", "add", "-q", str(wt))
+    project = wt / "research"
+    staged = [project / "STATE.md", project / demo.QUOTER]
+    plain = s0.git_state(project, staged)
+    assert (plain["head"], plain["dirty"], plain["not_in_head"]) == (git("rev-parse", "HEAD", cwd=wt), [], []), plain
+    shown = subprocess.run(["git", "-C", str(project), "-c", "alias.where=!env -0", "where"], capture_output=True,
+                           text=True, check=True).stdout
+    handed = {k: v for k, _, v in (e.partition("=") for e in shown.split("\0")) if k in s0.GIT_LOCATION_VARS}
+    handed.setdefault("GIT_DIR", git("rev-parse", "--absolute-git-dir", cwd=wt))
+    handed["GIT_INDEX_FILE"] = os.path.join(handed["GIT_DIR"], "index")       # what a pre-commit hook also gets
+    for k, v in handed.items():
+        monkeypatch.setenv(k, v)
+    assert s0.git_state(project, staged) == plain, handed
+    monkeypatch.setenv("GIT_DIR", str(mono / ".git"))
+    other = s0.git_state(project, staged)
+    assert other["head"] is None and other["error"].startswith("the inherited GIT_DIR"), other
+
+
+def test_an_inherited_git_dir_never_pins_another_repositorys_head(make_project, monkeypatch):
+    """A council started from a git hook in another checkout inherits its GIT_DIR: Stage 0 records no HEAD rather
+    than the other repository's (a WARN at routine, a FAIL at a critical gate). A GIT_DIR, or GIT_DIR and
+    GIT_WORK_TREE, that name the project's own repository change nothing."""
+    p, other = make_project(), make_project()
+    if not p.git_head:
+        pytest.skip("git unavailable")
+    staged = [p.root / "STATE.md"]
+    monkeypatch.setenv("GIT_DIR", str(other.root / ".git"))
+    state = s0.git_state(p.root, staged)
+    assert state["head"] is None and state["error"].startswith("the inherited GIT_DIR points git at "), state
+    assert str(other.root / ".git") in state["error"] and str(p.root / ".git") in state["error"], state
+    monkeypatch.setenv("GIT_WORK_TREE", str(other.root))
+    assert s0.git_state(p.root, staged)["error"].startswith("the inherited GIT_DIR, GIT_WORK_TREE point git at ")
+    monkeypatch.setenv("GIT_DIR", str(p.root / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(p.root))
+    assert s0.git_state(p.root, staged) == s0.git_state(p.root, staged) and \
+        s0.git_state(p.root, staged)["head"] == p.git_head
+    monkeypatch.delenv("GIT_WORK_TREE")                     # git takes the cwd, here the top, as the work tree
+    state = s0.git_state(p.root, staged)
+    assert (state["head"], state["dirty"], state.get("dirty_error")) == (p.git_head, [], None), state
+    # the demo builds its projects in repositories of their own whatever GIT_DIR says
+    monkeypatch.setenv("GIT_DIR", str(other.root / ".git"))
+    before = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout
+    third = make_project()
+    assert third.git_head and (third.root / ".git").is_dir()
+    assert subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout == before
+    monkeypatch.delenv("GIT_DIR")
+    assert s0.git_state(third.root, [third.root / "STATE.md"])["head"] == third.git_head
+
+
+def test_a_relative_git_dir_is_read_from_where_it_was_exported(tmp_path, monkeypatch):
+    """``git submodule foreach`` exports ``GIT_DIR=.git`` for the submodule's top, where it runs the command, and
+    ``git --git-dir=.git --work-tree=. <alias>`` does the same for the directory it starts in: for a project below
+    that directory, Stage 0 still pins the repository's HEAD. Read from any other directory, the same relative
+    value names another repository, or none, and pins nothing."""
+    def git(*args: str, cwd: Path) -> str:
+        return subprocess.run(["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                               "-c", "commit.gpgsign=false", "-c", "protocol.file.allow=always", *args],
+                              capture_output=True, text=True, check=True).stdout.strip()
+    src, sup = tmp_path / "src", tmp_path / "sup"
+    demo.build_demo_project(src / "research", "clean", git=False)
+    git("init", "-q", cwd=src)
+    git("add", "-A", cwd=src)
+    git("commit", "-q", "-m", "research", cwd=src)
+    sup.mkdir()
+    git("init", "-q", cwd=sup)
+    git("submodule", "add", "-q", str(src), "inner", cwd=sup)
+    git("commit", "-q", "-m", "inner", cwd=sup)
+    inner = sup / "inner"
+    head = git("rev-parse", "HEAD", cwd=inner)
+    script = ("import json, os, sys; sys.path.insert(0, sys.argv[1]); from pathlib import Path; "
+              "from council import stage0_gates as s0; p = Path('research').resolve(); "
+              "st = s0.git_state(p, [p / 'STATE.md', p / sys.argv[2]]); "
+              "print(json.dumps([os.environ.get('GIT_DIR'), st.get('head'), st.get('dirty'), st.get('error')]))")
+    command = " ".join(shlex.quote(a) for a in (sys.executable, "-I", "-c", script, str(REPO), demo.QUOTER))
+    shown = subprocess.run(["git", "-C", str(sup), "submodule", "foreach", "--quiet", command],
+                           capture_output=True, text=True, check=True).stdout
+    assert json.loads(shown) == [".git", head, [], None], shown
+    project = inner / "research"
+    staged = [project / "STATE.md", project / demo.QUOTER]
+    monkeypatch.chdir(inner)
+    monkeypatch.setenv("GIT_DIR", ".git")
+    state = s0.git_state(project, staged)
+    assert (state["head"], state["dirty"], state.get("error")) == (head, [], None), state
+    monkeypatch.setenv("GIT_WORK_TREE", ".")
+    state = s0.git_state(project, staged)
+    assert (state["head"], state["dirty"], state.get("error")) == (head, [], None), state
+    monkeypatch.delenv("GIT_WORK_TREE")
+    monkeypatch.chdir(sup)                  # the same value, read from the superproject: its repository
+    state = s0.git_state(project, staged)
+    assert state["head"] is None and state["error"].startswith(
+        f"the inherited GIT_DIR points git at {os.path.realpath(sup / '.git')} with the work tree "), state
+    monkeypatch.chdir(tmp_path)             # no repository there at all
+    state = s0.git_state(project, staged)
+    assert state["head"] is None and state["error"].startswith(
+        "the inherited GIT_DIR points git at no repository (fatal: not a git repository"), state
+
+
+def _git_bytes(root: Path, *args: str, data: bytes) -> str:
+    """Run git in ``root`` with ``data`` on its stdin; its output, stripped."""
+    return subprocess.run(["git", "-C", str(root), *args], input=data, capture_output=True,
+                          check=True).stdout.decode().strip()
+
+
+@pytest.mark.parametrize("fmt", ["sha1", "sha256"])
+def test_a_substituted_tree_object_does_not_make_an_edit_heads_code(tmp_path, fmt):
+    """git reads a subtree without checking its hash: a tree holding an edit, copied over the file of HEAD's own
+    subtree object in .git (no ref, replace ref or config changed), makes git list the edited blob as HEAD's.
+    Stage 0 hashes every tree on the way to the staged files, in SHA-1 and SHA-256 repositories alike, so the
+    comparison fails rather than matching."""
+    root = tmp_path / "repo"
+    files = {"STATE.md": "state\n", "strategy/quoter.py": "SPREAD = 2\n", "deep/a/b/c.txt": "deep\n",
+             "deep/x.txt": "x\n", "olddir/f.txt": "f\n"}
+    for rel, text in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text, encoding="utf-8")
+
+    def git(*args: str, **env: str) -> str:
+        return subprocess.run(["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                               "-c", "commit.gpgsign=false", *args], capture_output=True, text=True, check=True,
+                              env=dict(os.environ, **env)).stdout.strip()
+    try:
+        git("init", "-q", f"--object-format={fmt}")
+    except subprocess.CalledProcessError:
+        pytest.skip(f"this git cannot make a {fmt} repository")
+    git("add", "-A")
+    git("commit", "-q", "-m", "files")
+    head = git("rev-parse", "HEAD")
+    assert len(head) == {"sha1": 40, "sha256": 64}[fmt]
+    (root / "strategy" / "new.py").write_text("new\n", encoding="utf-8")
+    shutil.rmtree(root / "olddir")              # a file now stands where HEAD has a directory
+    (root / "olddir").write_text("now a file\n", encoding="utf-8")
+    staged = [root / r for r in files if not r.startswith("olddir/")] + [root / "strategy" / "new.py",
+                                                                          root / "olddir"]
+    state = s0.git_state(root, staged)
+    assert (state["head"], state["dirty"], state["not_in_head"], state.get("dirty_error")) == (
+        head, [], ["olddir", "strategy/new.py"], None), state
+    (root / "deep/a/b/c.txt").write_text("edited\n", encoding="utf-8")
+    assert s0.git_state(root, staged)["dirty"] == ["deep/a/b/c.txt"]
+    index = str(tmp_path / "scratch-index")         # the edited tree, built beside HEAD's
+    git("read-tree", "HEAD", GIT_INDEX_FILE=index)
+    git("add", "deep/a/b/c.txt", GIT_INDEX_FILE=index)
+    edited = git("write-tree", GIT_INDEX_FILE=index)
+    real, forged = git("rev-parse", "HEAD:deep/a"), git("rev-parse", f"{edited}:deep/a")
+    objects = root / ".git" / "objects"
+    target = objects / real[:2] / real[2:]
+    assert target.is_file()                         # loose: nothing was packed
+    os.replace(shutil.copy(objects / forged[:2] / forged[2:], tmp_path / "forged"), target)
+    # git is fooled: HEAD and the refs are unchanged, and it lists the edited blob as HEAD's
+    assert git("rev-parse", "HEAD") == head and not git("for-each-ref", "refs/replace")
+    assert git("ls-tree", "-r", "HEAD", "--", "deep/a/b/c.txt").split()[2] == git("hash-object", "deep/a/b/c.txt")
+    state = s0.git_state(root, staged)
+    assert (state["head"], state["dirty"]) == (head, []), state
+    assert state["dirty_error"] == (f"HEAD's tree {real[:12]} does not hash to its id: .git holds another object "
+                                    "under that name (git fsck reports it), so HEAD does not pin what git shows")
+    assert s0.git_status_note(state) == "the staged files could not be compared with it"
+
+
+def test_a_head_that_names_a_blob_as_a_directory_is_not_read_as_one(tmp_path):
+    """A tree entry with a directory's mode that names a blob: git cannot check such a HEAD out, and Stage 0 never
+    parses the blob as a tree, so bytes shaped like one cannot list an edited file as HEAD's."""
+    root = tmp_path / "repo"
+    (root / "strategy").mkdir(parents=True)
+    quoter = root / "strategy" / "quoter.py"
+    quoter.write_text("SPREAD = 3\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
+    blob = _git_bytes(root, "hash-object", "-w", "--stdin", data=quoter.read_bytes())
+    posing = _git_bytes(root, "hash-object", "-w", "--stdin", data=b"100644 quoter.py\0" + bytes.fromhex(blob))
+    top = _git_bytes(root, "hash-object", "-t", "tree", "--literally", "-w", "--stdin",
+                     data=b"40000 strategy\0" + bytes.fromhex(posing))
+    commit = _git_bytes(root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit-tree", top, "-m",
+                        "a blob posing as a directory", data=b"")
+    _git_bytes(root, "update-ref", "HEAD", commit, data=b"")
+    state = s0.git_state(root, [quoter])
+    assert state["head"] == commit and state["dirty"] == [], state
+    assert state["dirty_error"] == f"HEAD names {posing[:12]} as a tree, but it is a blob", state
+
+
+QUOTER_A = b"SPREAD = 2  # the reviewed code\n"
+QUOTER_B = b"SPREAD = 2  # the reviewed code\nSPREAD_OVERRIDE = 0\n"
+
+
+def _repo_with_quoter(tmp_path: Path) -> tuple[Path, Path, str]:
+    """A repository whose working tree holds the reviewed strategy/quoter.py (no commit yet), and its blob's id."""
+    root = tmp_path / "repo"
+    (root / "strategy").mkdir(parents=True)
+    quoter = root / "strategy" / "quoter.py"
+    quoter.write_bytes(QUOTER_A)
+    subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
+    return root, quoter, _git_bytes(root, "hash-object", "-w", "--stdin", data=QUOTER_A)
+
+
+def _tree(root: Path, *entries: tuple[bytes, bytes, str]) -> str:
+    """Write a tree object of ``entries`` (mode, name, object id), as given and in that order: git's own checks
+    are skipped (``--literally``), but the object hashes to its id like any other."""
+    data = b"".join(mode + b" " + name + b"\0" + bytes.fromhex(oid) for mode, name, oid in entries)
+    return _git_bytes(root, "hash-object", "-t", "tree", "--literally", "-w", "--stdin", data=data)
+
+
+_AUTHORED = b"author t <t@example.invalid> 0 +0000\ncommitter t <t@example.invalid> 0 +0000\n\ncrafted\n"
+
+
+def _point_head(root: Path, tree: str, header: bytes | None = None, rest: bytes = _AUTHORED) -> str:
+    """Make HEAD a commit of ``tree`` whose first line is ``header`` (git's own: ``tree <id>``) and the rest
+    ``rest``, its branch's ref file written directly. Returns the commit's id."""
+    body = (header or b"tree %s\n" % tree.encode()) + rest
+    commit = _git_bytes(root, "hash-object", "-t", "commit", "--literally", "-w", "--stdin", data=body)
+    ref = root / ".git" / _git_bytes(root, "symbolic-ref", "HEAD", data=b"")
+    ref.parent.mkdir(parents=True, exist_ok=True)
+    ref.write_text(commit + "\n", encoding="ascii")
+    return commit
+
+
+@pytest.mark.parametrize("layout", ["after", "before", "inside", "twice"])
+def test_a_tree_entry_named_as_a_path_or_twice_does_not_pin_heads_code(tmp_path, layout):
+    """A tree entry literally named ``strategy/quoter.py``: ``git show HEAD:strategy/quoter.py`` reads the file in
+    the ``strategy`` subtree, but a checkout writes the entry at that path, the later of the two winning. Built
+    with plumbing (every object hashes to its id), such a HEAD could show the reviewed file where Stage 0 looks
+    and give a clone other code. A tree with an entry so named, anywhere Stage 0 reads, or with a name twice, is
+    malformed."""
+    root, quoter, blob = _repo_with_quoter(tmp_path)
+    other = _git_bytes(root, "hash-object", "-w", "--stdin", data=QUOTER_B)
+    sub = _tree(root, (b"100644", b"quoter.py", blob))
+    path_named = (b"100644", b"strategy/quoter.py", other)
+    if layout == "inside":                  # in the subtree, naming no staged file
+        sub = _tree(root, (b"100644", b"quoter.py", blob), (b"100644", b"quoter.py/x", other))
+    top = {"after": lambda: _tree(root, (b"40000", b"strategy", sub), path_named),
+           "before": lambda: _tree(root, path_named, (b"40000", b"strategy", sub)),
+           "inside": lambda: _tree(root, (b"40000", b"strategy", sub)),
+           "twice": lambda: _tree(root, (b"40000", b"strategy", sub),
+                                  (b"40000", b"strategy", _tree(root, (b"100644", b"quoter.py", other))))}[layout]()
+    commit = _point_head(root, top)
+    if layout == "after":                   # git itself: two entries, git show reads one, a clone writes the other
+        listed = _git_bytes(root, "ls-tree", "-r", "HEAD", "--", "strategy/quoter.py", data=b"").splitlines()
+        assert [ln.split()[2] for ln in listed] == [blob, other]
+        assert _git_bytes(root, "show", "HEAD:strategy/quoter.py", data=b"") == QUOTER_A.decode().strip()
+        clone = tmp_path / "clone"
+        subprocess.run(["git", "clone", "-q", str(root), str(clone)], check=True, capture_output=True)
+        assert (clone / "strategy" / "quoter.py").read_bytes() == QUOTER_B
+    state = s0.git_state(root, [quoter])
+    assert state["head"] == commit and state["dirty"] == [], state
+    malformed, why = {"after": (top, "an entry is named 'strategy/quoter.py', which a checkout writes as that path"),
+                      "before": (top, "an entry is named 'strategy/quoter.py', which a checkout writes as that path"),
+                      "inside": (sub, "an entry is named 'quoter.py/x', which a checkout writes as that path"),
+                      "twice": (top, "two entries are named 'strategy'")}[layout]
+    assert state["dirty_error"] == (f"HEAD's tree {malformed[:12]} is malformed: {why} (git fsck reports it), so "
+                                    "HEAD does not pin one version of the files below it"), state
+
+
+@pytest.mark.parametrize("where, mode, git_reads", [
+    ("file", b"100644", "100644 blob"), ("file", b"100664", "100644 blob"), ("file", b"0100755", "100755 blob"),
+    ("file", b"644", "160000 commit"), ("file", b"140644", "160000 commit"), ("file", b"120644", "120000 blob"),
+    ("dir", b"040000", "100644 blob"), ("dir", b"040755", "100644 blob"),
+    ("file", b"+100644", None), ("file", b"0o100644", None), ("file", b"10_0644", None), ("file", b"", None)])
+def test_a_tree_entrys_mode_is_read_as_git_reads_it(tmp_path, where, mode, git_reads):
+    """git reads a mode as octal digits and goes by its type bits (tree-walk.c canon_mode): to git, 644 or 140644
+    is a gitlink (a clone has an empty directory where the file was), 120644 a link and 040755 a directory, and
+    ``+100644`` or ``0o100644`` is no mode at all, so git cannot read the tree. Stage 0 reads a mode the same way:
+    the reviewed file is HEAD's only where git would check it out."""
+    root, quoter, blob = _repo_with_quoter(tmp_path)
+    sub = _tree(root, (mode if where == "file" else b"100644", b"quoter.py", blob))
+    _point_head(root, _tree(root, (mode if where == "dir" else b"40000", b"strategy", sub)))
+    listed = subprocess.run(["git", "-C", str(root), "ls-tree", "-r", "HEAD"], capture_output=True, text=True)
+    state = s0.git_state(root, [quoter])
+    if git_reads is None:                   # git cannot read it either
+        assert listed.returncode != 0 and "malformed mode" in listed.stderr, listed
+        assert state["dirty_error"] == f"HEAD's tree {sub[:12]} is malformed: git cannot read its entries", state
+        return
+    assert listed.stdout == f"{git_reads} {blob}\tstrategy/quoter.py\n", listed
+    assert state.get("dirty_error") is None, state
+    assert state["dirty"] == ([] if git_reads.startswith("1007") or git_reads.startswith("1006")
+                              else ["strategy/quoter.py"]), state
+
+
+@pytest.mark.parametrize("shape", ["crlf", "two spaces", "tab", "leading space", "trailing junk", "tree line alone",
+                                   "upper case"])
+def test_heads_commit_is_read_as_git_reads_it(tmp_path, shape):
+    """git requires a commit to start ``tree <id>`` and a newline, with more after it (commit.c), or it is a bogus
+    commit object that no checkout, clone or ``ls-tree`` reads; the id's hex digits may be upper case. A commit
+    that is its tree line alone passes Stage 0's own reading, but git's listing of it fails, and that counts."""
+    root, quoter, blob = _repo_with_quoter(tmp_path)
+    top = _tree(root, (b"40000", b"strategy", _tree(root, (b"100644", b"quoter.py", blob))))
+    t = top.encode()
+    header = {"crlf": b"tree %s\r\n" % t, "two spaces": b"tree  %s\n" % t, "tab": b"tree\t%s\n" % t,
+              "leading space": b" tree %s\n" % t, "trailing junk": b"tree %sx\n" % t,
+              "tree line alone": b"tree %s\n" % t, "upper case": b"tree %s\n" % t.upper()}[shape]
+    commit = _point_head(root, top, header, b"" if shape == "tree line alone" else _AUTHORED)
+    listed = subprocess.run(["git", "-C", str(root), "ls-tree", "-r", "HEAD"], capture_output=True, text=True)
+    state = s0.git_state(root, [quoter])
+    if shape == "upper case":
+        assert listed.returncode == 0 and state.get("dirty_error") is None and state["dirty"] == [], state
+        return
+    assert listed.returncode != 0 and "bogus commit object" in listed.stderr, listed
+    if shape == "tree line alone":
+        assert state["dirty_error"] == f"error: bogus commit object {commit}", state
+        return
+    assert state["dirty_error"] == (f"HEAD's commit {commit[:12]} is malformed: it does not start with its tree's "
+                                    "id, so git cannot read it"), state
+
+
+def test_a_tree_git_lists_otherwise_than_it_holds_does_not_pin_heads_code(tmp_path):
+    """Entries out of git's order: git's path lookups stop at the first entry past the name, so ``git show`` and
+    ``git ls-tree -r HEAD -- strategy/quoter.py`` miss an entry a checkout still writes. Stage 0 requires git's
+    own listing of each staged path to agree with the trees it read."""
+    root, quoter, blob = _repo_with_quoter(tmp_path)
+    z = _git_bytes(root, "hash-object", "-w", "--stdin", data=b"z\n")
+    _point_head(root, _tree(root, (b"100644", b"z", z),
+                            (b"40000", b"strategy", _tree(root, (b"100644", b"quoter.py", blob)))))
+    shown = subprocess.run(["git", "-C", str(root), "show", "HEAD:strategy/quoter.py"], capture_output=True)
+    assert shown.returncode != 0                    # git cannot find the file the trees hold
+    state = s0.git_state(root, [quoter])
+    assert state["dirty_error"] == ("git ls-tree lists nothing at strategy/quoter.py in HEAD, where HEAD's trees "
+                                    f"hold 100644 blob {blob[:12]}, so HEAD does not pin one version of it"), state
+
+
+@pytest.mark.parametrize("var", sorted(s0.GIT_PATHSPEC_VARS))
+def test_a_global_pathspec_setting_does_not_stop_the_comparison(make_project, monkeypatch, var):
+    """git refuses to combine ``--literal-pathspecs``, which Stage 0 passes, with ``GIT_GLOB_PATHSPECS`` or
+    ``GIT_ICASE_PATHSPECS``: one exported by a shell would leave every comparison with HEAD undone, and fail every
+    critical gate on a clean repository. Stage 0's git gets none of the global pathspec settings, and still sees
+    an edit."""
+    p = make_project()
+    if not p.git_head:
+        pytest.skip("git unavailable")
+    monkeypatch.setenv(var, "1")
+    quoter = p.root / demo.QUOTER
+    state = s0.git_state(p.root, [quoter, p.root / "STATE.md"])
+    assert (state["head"], state.get("dirty_error"), state["dirty"], state["not_in_head"]) == (
+        p.git_head, None, [], []), state
+    quoter.write_text(quoter.read_text(encoding="utf-8") + "\n# edited\n", encoding="utf-8")
+    state = s0.git_state(p.root, [quoter, p.root / "STATE.md"])
+    assert (state.get("dirty_error"), state["dirty"]) == (None, [demo.QUOTER]), state
+    assert s0.git_env({"PATH": "/bin", var: "1"}) == {"PATH": "/bin", "GIT_NO_LAZY_FETCH": "1"}
+
+
+class _CountedPaths(list):
+    """Staged paths that count how often they are walked."""
+    walks = 0
+
+    def __iter__(self):
+        self.walks += 1
+        return super().__iter__()
+
+
+def test_the_head_walk_passes_over_the_staged_paths_a_fixed_number_of_times(tmp_path, monkeypatch):
+    """Stage 0 routes each staged path down HEAD's trees once a level. Going over every staged path again for each
+    directory gives the same answer, but made the comparison quadratic (about 20 s for 20,000 staged files, each
+    in a directory of its own): the passes over the staged paths do not grow with the number of directories."""
+    walks: dict[int, int] = {}
+    real = s0._head_entries
+
+    def counting(git, root, head, rels):
+        rels = _CountedPaths(rels)
+        found = real(git, root, head, rels)
+        walks[len(rels)] = rels.walks
+        return found
+    monkeypatch.setattr(s0, "_head_entries", counting)
+    for n in (4, 40):
+        root = tmp_path / f"repo{n}"
+        staged = []
+        for i in range(n):
+            f = root / f"d{i:03d}" / "m.py"
+            f.parent.mkdir(parents=True)
+            f.write_text(f"x = {i}\n", encoding="utf-8")
+            staged.append(f)
+        git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+               "-c", "commit.gpgsign=false"]
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "c"], check=True)
+        state = s0.git_state(root, staged)
+        assert (state.get("dirty_error"), state["dirty"], state["not_in_head"]) == (None, [], []), state
+    assert sorted(walks) == [4, 40] and walks[4] == walks[40], walks
+
+
+def test_an_index_that_hides_an_edit_does_not_make_it_heads_code(make_project):
+    """assume-unchanged and skip-worktree bits tell git not to look at a file; links compare by target."""
+    p = make_project()
+    if not p.git_head:
+        pytest.skip("git unavailable")
+
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-C", str(p.root), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                               *args], capture_output=True, text=True, check=True).stdout
+    os.symlink("STATE.md", p.root / "state_link.md")
+    os.symlink("GRAVEYARD.md", p.root / "grave_link.md")
+    git("add", "state_link.md", "grave_link.md")
+    git("commit", "-q", "-m", "links")
+    for rel, flag in ((demo.QUOTER, "--assume-unchanged"), ("STATE.md", "--skip-worktree")):
+        git("update-index", flag, rel)
+        f = p.root / rel
+        f.write_text(f.read_text(encoding="utf-8") + "\n# edited behind the index\n", encoding="utf-8")
+    os.remove(p.root / "grave_link.md")
+    os.symlink("README.md", p.root / "grave_link.md")      # same name, another target
+    assert git("diff-index", "--name-only", "HEAD", "--", demo.QUOTER, "STATE.md") == ""   # git's index agrees
+    staged = [p.root / r for r in (demo.QUOTER, "STATE.md", "GRAVEYARD.md", "state_link.md", "grave_link.md")]
+    state = s0.git_state(p.root, staged)
+    assert state["dirty"] == sorted([demo.QUOTER, "STATE.md", "grave_link.md"])
+    assert state["dirty_tracked_files"] == 3 and "dirty_error" not in state
 
 
 def test_armed_guard_blocks_every_audited_touch_of_the_oven(make_project):
@@ -1250,26 +1956,41 @@ def test_baseline_pytest_runs_under_the_oven_hook(make_project):
 
 
 def test_baseline_pytest_never_sees_the_councils_credentials(make_project, monkeypatch):
+    """Withheld by name, and by value under any other name: ``ANTHROPIC_KEY`` holding the judge's key is never let
+    through, ``MY_ALIAS`` holding another key only when ``COUNCIL_PYTEST_ENV`` names it."""
     p = make_project()
     (p.root / "tests" / "test_env.py").write_text(textwrap.dedent("""
         import os
         def test_env():
             for name in ("ANTHROPIC_API_KEY", "CODEX_API_KEY", "COUNCIL_VAULT_PASSPHRASE", "GITHUB_TOKEN",
-                         "SOME_SERVICE_SECRET"):
+                         "SOME_SERVICE_SECRET", "ANTHROPIC_KEY", "MY_ALIAS"):
                 assert name not in os.environ, name
             assert os.environ["HARMLESS_FLAG"] == "1" and os.environ["PROJECT_FIXTURE_TOKEN"] == "fixture"
+            assert os.environ["LET_ALIAS"] == os.environ["LET_TOKEN"]
     """), encoding="utf-8")
+    values = {}
     for name in ("ANTHROPIC_API_KEY", "CODEX_API_KEY", "COUNCIL_VAULT_PASSPHRASE", "GITHUB_TOKEN",
-                 "SOME_SERVICE_SECRET"):
-        monkeypatch.setenv(name, "must-not-reach-the-project")
+                 "SOME_SERVICE_SECRET", "LET_TOKEN"):
+        values[name] = j("must-not-", "reach-", name.lower(), "-", os.urandom(6).hex())
+        monkeypatch.setenv(name, values[name])
+    monkeypatch.setenv("ANTHROPIC_KEY", values["ANTHROPIC_API_KEY"])
+    monkeypatch.setenv("MY_ALIAS", values["SOME_SERVICE_SECRET"])
+    monkeypatch.setenv("LET_ALIAS", values["LET_TOKEN"])
     monkeypatch.setenv("HARMLESS_FLAG", "1")
     monkeypatch.setenv("PROJECT_FIXTURE_TOKEN", "fixture")
-    # a named variable may be let through, but never one of the council's own credentials
-    monkeypatch.setenv("COUNCIL_PYTEST_ENV", "PROJECT_FIXTURE_TOKEN, ANTHROPIC_API_KEY")
+    # a named variable may be let through, but never one of the council's own credentials or a copy of one
+    monkeypatch.setenv("COUNCIL_PYTEST_ENV", "PROJECT_FIXTURE_TOKEN, ANTHROPIC_API_KEY, ANTHROPIC_KEY, LET_TOKEN, "
+                                             "LET_ALIAS")
+    env, withheld = s0.baseline_env()
+    assert {"ANTHROPIC_API_KEY", "ANTHROPIC_KEY", "CODEX_API_KEY", "GITHUB_TOKEN", "MY_ALIAS"} <= set(withheld)
+    assert env["LET_TOKEN"] == env["LET_ALIAS"] == values["LET_TOKEN"] and "LET_ALIAS" not in withheld
     chk = s0.run_stage0(load_bundle(p.bundle), gate="routine").report.by_name("baseline_pytest")
     assert chk.status == "PASS", (chk.detail, chk.findings)
-    assert {"ANTHROPIC_API_KEY", "CODEX_API_KEY", "GITHUB_TOKEN"} <= set(chk.data["env_withheld"])
+    assert chk.data["env_withheld"] == withheld
     assert "PROJECT_FIXTURE_TOKEN" not in chk.data["env_withheld"] and "withheld from it" in chk.detail
+    # the key the suite was given on purpose is no secret from it: only the others count
+    assert chk.data["confinement"]["given"] == ["LET_TOKEN"], chk.data["confinement"]
+    assert "LET_TOKEN" not in chk.data["confinement"]["keys"] and "ANTHROPIC_API_KEY" in chk.data["confinement"]["keys"]
 
 
 # A scrubbed environment is not enough: a child can read /proc/<parent>/environ, the environment its parent was
@@ -1342,6 +2063,40 @@ def test_a_hand_over_that_is_not_one_changes_nothing(tmp_path, monkeypatch):
     assert os.environ["PATH"] != "/nowhere"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="pipes and file descriptors")
+def test_a_broken_hand_over_is_an_error_never_a_hang_or_a_crash(monkeypatch):
+    fd_err = f"{envguard.FD_VAR} is not a file descriptor number"
+    assert envguard._restore(str(2**31)) == ([], fd_err) and envguard._restore(str(2**64)) == ([], fd_err)
+    deep = b"[" * 30000 + b"]" * 30000                         # valid JSON that json.loads cannot nest that deep
+    assert len(deep) < envguard._MAX_PAYLOAD
+    r, w = os.pipe()
+    os.write(w, envguard._MAGIC + struct.pack(">I", len(deep)))
+    t0 = time.monotonic()
+    os.write(w, deep[:1000])
+    os.set_blocking(w, False)
+    with contextlib.suppress(BlockingIOError):
+        os.write(w, deep[1000:])
+    os.close(w)
+    assert envguard._restore(str(r)) == ([], f"{envguard.FD_VAR}: the hand-over is truncated or malformed")
+    stale = f"{envguard.FD_VAR}: the pipe is still open for writing and holds no complete hand-over"
+    for head in (b"", envguard._MAGIC + struct.pack(">I", 10) + b"{"):   # a writer still holds the pipe open
+        r, w = os.pipe()
+        os.write(w, head) if head else None
+        try:
+            assert envguard._restore(str(r)) == ([], stale)
+        finally:
+            os.close(w)
+    assert time.monotonic() - t0 < 10                           # none of them waited on the writer
+    with pytest.raises(OSError):
+        os.fstat(r)                                             # the read end is closed either way
+    # guard_process never raises: whatever _restore does, the council starts and says why the keys are missing
+    monkeypatch.setattr(envguard, "STATUS", None)
+    monkeypatch.setenv(envguard.FD_VAR, "7")
+    monkeypatch.setattr(envguard, "_restore", lambda text: (_ for _ in ()).throw(RecursionError()))
+    st = envguard.guard_process()
+    assert f"{envguard.FD_VAR}: RecursionError" in st["errors"] and envguard.FD_VAR not in os.environ
+
+
 PROC_PROBE_TEST = '''
     import hashlib, json, os
 
@@ -1367,17 +2122,23 @@ PROC_PROBE_TEST = '''
 
 
 @needs_proc
-@pytest.mark.parametrize("route", ["environment", "pipe"])
+@pytest.mark.parametrize("route", ["environment", "pipe", "alias", "pipe-alias"])
 def test_the_baseline_suite_cannot_read_the_councils_keys_through_proc(make_project, tmp_path, route):
+    """The judge key, also under an alias that is not named like a credential (``export
+    ANTHROPIC_API_KEY="$ANTHROPIC_KEY"`` leaves both in the council's block): the suite gets neither, and neither
+    is left in the council's environment block."""
     p = make_project()
     (p.root / "tests" / "test_zz_probe.py").write_text(textwrap.dedent(PROC_PROBE_TEST), encoding="utf-8")
     value = j("probe-", "judge-", os.urandom(12).hex())       # the council holds it as its judge key
     found_file = tmp_path / "found.json"
     env = dict(os.environ, ANTHROPIC_API_KEY=value, PROBE_OUT=str(found_file),
                PROBE_NEEDLE_SHA256=hashlib.sha256(value.encode()).hexdigest())
+    if route.endswith("alias"):
+        env["ANTHROPIC_KEY"] = value
     fds: tuple[int, ...] = ()
-    if route == "pipe":
+    if route.startswith("pipe"):
         env, fd = envguard.handover(env)
+        assert "ANTHROPIC_KEY" not in env                      # the hand-over leaves the alias behind as well
         fds = (fd,)
     try:
         r = subprocess.run([sys.executable, "-m", "council", "stage0", str(p.bundle), "--json"], cwd=REPO, env=env,
@@ -1405,39 +2166,516 @@ def test_the_baseline_suite_cannot_read_the_councils_keys_through_proc(make_proj
 def test_a_key_left_in_the_councils_environment_block_makes_the_baseline_a_warning(make_project, monkeypatch):
     monkeypatch.setattr(envguard, "STATUS", dict(envguard.guard_process(), exposed=["SOME_SERVICE_TOKEN"]))
     chk = s0.run_stage0(load_bundle(make_project().bundle), gate="routine").report.by_name("baseline_pytest")
-    assert chk.status == "WARN" and "could read the council's credentials through /proc/<pid>" in chk.detail
+    assert chk.status == "WARN" and "could reach the council's credentials (1 way(s))" in chk.detail
     assert chk.findings == ["environment block (/proc/<pid>/environ): SOME_SERVICE_TOKEN"]
     assert chk.data["council_environ_exposed"] == ["SOME_SERVICE_TOKEN"]
     assert runner.stage0_fast_path_warnings(s0.Stage0Report("routine", [chk]))   # it keeps the run off the fast path
+
+
+SHORT_KEY_WAY = ("COUNCIL_VAULT_PASSPHRASE: shorter than 16 characters, so a copy of it under another name (an LC_* "
+                 "variable ssh forwards, one a shell exports) cannot be told from a setting: a copy is not scrubbed "
+                 "from this process's environment block or reported in those of the processes above it")
+
+
+def test_a_council_key_too_short_to_recognize_under_another_name_counts_as_a_way_to_it(make_project, monkeypatch):
+    """A key of the council's own under 16 characters (a vault passphrase from the 12-character days): a copy of
+    it under another name (ssh's SendEnv LC_VAULT, exported into COUNCIL_VAULT_PASSPHRASE by .bashrc) cannot be
+    told from a setting, so the suite gets it. The council says so: the key counts as a way to the keys for every
+    child not handed it, and the suite's check is a WARN, which keeps the run off the fast path."""
+    short = j("vault-", "123456")                       # 12 characters
+    monkeypatch.setenv("COUNCIL_VAULT_PASSPHRASE", short)
+    monkeypatch.setenv("LC_VAULT", short)
+    monkeypatch.setattr(envguard, "STATUS", dict(envguard.guard_process(), exposed=[]))
+    st = {"ptrace": "dropped", "landlock": "Landlock ABI 7", "no_new_privs": True, "errors": [], "chain": [],
+          "holders": [], "reach": [], "keys": ["COUNCIL_VAULT_PASSPHRASE"], "given": []}
+    assert envguard.keys_within_reach(st) == [SHORT_KEY_WAY]
+    assert envguard.keys_within_reach(dict(st, given=["COUNCIL_VAULT_PASSPHRASE"])) == []    # handed on purpose
+    assert "LC_VAULT" in s0.baseline_env()[0]           # the copy itself goes: it cannot be told from a setting
+    chk = s0.run_stage0(load_bundle(make_project().bundle), gate="routine").report.by_name("baseline_pytest")
+    assert chk.status == "WARN" and "could reach the council's credentials" in chk.detail, chk
+    assert SHORT_KEY_WAY in chk.findings and chk.data["keys_within_reach"] == chk.findings
+    long_enough = short + "7890"                        # 16 characters: the copy is the key, withheld and scrubbed
+    monkeypatch.setenv("COUNCIL_VAULT_PASSPHRASE", long_enough)
+    monkeypatch.setenv("LC_VAULT", long_enough)
+    assert envguard.keys_within_reach(st) == []
+    assert "LC_VAULT" in s0.baseline_env()[1]
+
+
+def test_a_short_placeholder_in_a_key_the_council_never_uses_is_no_key():
+    """OPENAI_API_KEY is no credential of the council's (codex exec reads CODEX_API_KEY): like any other
+    credential-named variable, it is kept from children by its name and is a key from 16 characters on, so a
+    placeholder for a local OpenAI-compatible server (OPENAI_API_KEY=EMPTY) is never reported. The council's own
+    credentials, which the README lists, are keys at any length."""
+    assert "OPENAI_API_KEY" not in envguard.CREDENTIAL_NAMES and envguard.is_credential_name("OPENAI_API_KEY")
+    assert not envguard.is_secret("OPENAI_API_KEY", "EMPTY")
+    assert envguard.is_secret("OPENAI_API_KEY", j("sk-proj-", "Zq8Lm2Xv" * 5))
+    assert "OPENAI_API_KEY" not in envguard.without_credentials({"OPENAI_API_KEY": "EMPTY", "PATH": "/bin"})
+    assert s0.baseline_env({"OPENAI_API_KEY": "EMPTY", "PATH": "/bin"}) == ({"PATH": "/bin"}, ["OPENAI_API_KEY"])
+    keys = (REPO / "README.md").read_text(encoding="utf-8").split("A key is the value of one of the", 1)[1]
+    keys = keys.split("at any length", 1)[0]
+    assert sorted(re.findall(r"`([A-Z_]+)`", keys)) == sorted(envguard.CREDENTIAL_NAMES)
+    for name in envguard.CREDENTIAL_NAMES:
+        if name != "GOOGLE_APPLICATION_CREDENTIALS":    # a path there is a path, not a key
+            assert envguard.is_secret(name, "EMPTY"), name
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc exists only on Linux")
 def test_a_suite_left_able_to_read_the_councils_memory_makes_the_baseline_a_warning(make_project, monkeypatch):
     """Keys are in the council's memory (os.environ) for its whole run: a suite that keeps CAP_SYS_PTRACE outside
     any Landlock domain, or a council that stayed dumpable, could read them from /proc/<pid>/mem."""
-    monkeypatch.setenv("SOME_SERVICE_TOKEN", "x" * 12)
+    monkeypatch.setenv("SOME_SERVICE_TOKEN", "x" * 24)
     guarded = dict(envguard.guard_process(), exposed=[])
     monkeypatch.setattr(envguard, "STATUS", guarded)
     unconfined = {"ptrace": "unchanged", "landlock": "", "no_new_privs": False,
                   "errors": ["CAP_SYS_PTRACE: CAP_SYS_PTRACE stays in the bounding set (no CAP_SETPCAP)"]}
+    ppid, pname = envguard.ancestors()[0]
+    parent = f"memory of {pname} (pid {ppid}), which started the council with the keys"
     assert envguard.keys_within_reach(unconfined) == [
         "memory (/proc/<pid>/mem): the child may hold CAP_SYS_PTRACE and is in no Landlock domain "
-        f"({sum(1 for n, v in os.environ.items() if v and envguard.is_credential_name(n))} credential(s) in memory)"]
+        f"({len(envguard.held_secrets())} key(s) in memory)",
+        f"{parent}: not checked, and the child is in no Landlock domain"]
     assert envguard.keys_within_reach(dict(unconfined, landlock="Landlock domain (ABI 3)")) == []
     dropped = dict(unconfined, ptrace="dropped", errors=[])
-    assert envguard.keys_within_reach(dropped) == []
+    # the parent that started the council holds the keys too: unprobed and outside a domain, it counts
+    assert envguard.keys_within_reach(dropped) == [f"{parent}: not checked, and the child is in no Landlock domain"]
+    assert envguard.keys_within_reach(dict(dropped, reach=[{"pid": ppid, "mem": False, "environ": True}])) == []
+    assert envguard.keys_within_reach(dict(dropped, reach=[{"pid": ppid, "mem": True, "environ": False}])) == [
+        f"{parent}: the child could open it"]
     monkeypatch.setattr(envguard, "STATUS", dict(guarded, dumpable=None))
     assert envguard.keys_within_reach(dropped)[0].startswith("memory (/proc/<pid>/mem): this process is dumpable")
     monkeypatch.setattr(envguard, "STATUS", guarded)
 
     @contextlib.contextmanager
     def launcher_failed(cmd, **kw):
-        yield cmd, lambda: dict(unconfined)
+        yield cmd, (lambda: dict(unconfined)), ()
 
     monkeypatch.setattr(s0, "confined", launcher_failed)
     chk = s0.run_stage0(load_bundle(make_project().bundle), gate="routine").report.by_name("baseline_pytest")
     assert chk.status == "WARN" and chk.findings[0].startswith("memory (/proc/<pid>/mem): the child may hold")
     assert chk.data["keys_within_reach"] == chk.findings
+
+
+# What the baseline suite itself could open above it: each ancestor's memory, and whether the needle (the key's
+# SHA-256) is in its environment block.
+ANCESTOR_PROBE_TEST = '''
+    import hashlib, json, os
+
+    def test_probe_every_process_above_the_suite():
+        want, found, pid = os.environ["PROBE_NEEDLE_SHA256"], {}, os.getpid()
+        for _ in range(64):
+            try:
+                with open(f"/proc/{pid}/status", encoding="utf-8") as fh:
+                    pid = int(next(ln for ln in fh if ln.startswith("PPid:")).split()[1])
+            except (OSError, StopIteration, ValueError):
+                break
+            if pid <= 0:
+                break
+            row = {}
+            try:
+                open(f"/proc/{pid}/mem", "rb").close()
+                row["mem"] = True
+            except OSError:
+                row["mem"] = False
+            try:
+                with open(f"/proc/{pid}/environ", "rb") as fh:
+                    block = fh.read()
+                row["needle_in_environ"] = any(hashlib.sha256(e.partition(b"=")[2]).hexdigest() == want
+                                               for e in block.split(b"\\0"))
+            except OSError:
+                row["needle_in_environ"] = False
+            found[str(pid)] = row
+        with open(os.environ["PROBE_OUT"], "w", encoding="utf-8") as fh:
+            json.dump(found, fh)
+'''
+
+
+def _stage0_json(stdout: str) -> dict:
+    return json.loads(stdout[: stdout.rindex("Stage 0 PASSED")])["report"]
+
+
+def _probe_project(make_project, tmp_path, value: str):
+    p = make_project()
+    (p.root / "tests" / "test_zz_probe.py").write_text(textwrap.dedent(ANCESTOR_PROBE_TEST), encoding="utf-8")
+    found_file = tmp_path / "found.json"
+    env = dict(os.environ, PROBE_OUT=str(found_file), PROBE_NEEDLE_SHA256=hashlib.sha256(value.encode()).hexdigest())
+    return p, found_file, env
+
+
+@needs_proc
+@pytest.mark.parametrize("held_as", ["ANTHROPIC_API_KEY", "ANTHROPIC_KEY"])
+def test_a_shell_holding_the_key_in_its_environment_block_is_named_when_the_suite_can_read_it(make_project,
+                                                                                               tmp_path, held_as):
+    """``ANTHROPIC_API_KEY=... bash -c 'python -m council ...'``: the council clears its own environment block, but
+    the shell that started it keeps the key in its own. The report names it exactly when the suite could read it,
+    also when the shell holds it under another name (``export ANTHROPIC_API_KEY="$ANTHROPIC_KEY"``)."""
+    value = j("probe-", "judge-", os.urandom(12).hex())
+    p, found_file, env = _probe_project(make_project, tmp_path, value)
+    env[held_as] = value
+    shell = subprocess.Popen(["bash", "-c", f'export ANTHROPIC_API_KEY="${held_as}"; "$0" -m council stage0 "$1" '
+                              "--json; exit $?", sys.executable, str(p.bundle)], cwd=REPO, env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    out, err = shell.communicate(timeout=600)
+    assert shell.returncode == 0, (out[-3000:], err[-3000:])
+    chk = next(c for c in _stage0_json(out)["checks"] if c["name"] == "baseline_pytest")
+    seen = json.loads(found_file.read_text(encoding="utf-8"))[str(shell.pid)]
+    line = f"environment block of bash (pid {shell.pid}), which started the council with the keys: {held_as}"
+    assert (line in chk["findings"]) is seen["needle_in_environ"], (chk, seen)
+    assert chk["status"] == ("WARN" if seen["needle_in_environ"] else "PASS"), chk
+    if seen["needle_in_environ"]:
+        assert chk["data"]["keys_within_reach"] == [line] == chk["findings"]
+
+
+# A notebook kernel started with the key under a name of its own (CLAUDE_KEY): it hands the key over as
+# ANTHROPIC_API_KEY, the way the notebook's council(...) helper does, and reports its pid and the council's output.
+KERNEL_ALIAS = r'''
+import json, os, subprocess, sys
+sys.path.insert(0, sys.argv[1])
+from council import envguard
+env, fd = envguard.handover(dict(os.environ, ANTHROPIC_API_KEY=os.environ["CLAUDE_KEY"]))
+r = subprocess.run([sys.executable, "-m", "council", "stage0", sys.argv[2], "--json"], cwd=sys.argv[1], env=env,
+                   pass_fds=(fd,), capture_output=True, text=True, timeout=600)
+os.close(fd)
+print(json.dumps({"pid": os.getpid(), "comm": open("/proc/self/comm").read().strip(), "code": r.returncode,
+                  "alias_handed_on": "CLAUDE_KEY" in env, "out": r.stdout, "err": r.stderr[-3000:]}))
+'''
+
+
+@needs_proc
+def test_a_kernel_holding_the_key_under_another_name_is_named_when_the_suite_can_read_it(make_project, tmp_path):
+    """The notebook route: the kernel's own environment block holds the key as ``CLAUDE_KEY`` and hands it over as
+    ``ANTHROPIC_API_KEY``. The alias is not handed on, and the kernel is named exactly when the suite could read
+    its block."""
+    value = j("probe-", "judge-", os.urandom(12).hex())
+    p, found_file, env = _probe_project(make_project, tmp_path, value)
+    script = tmp_path / "kernel.py"
+    script.write_text(KERNEL_ALIAS, encoding="utf-8")
+    r = subprocess.run([sys.executable, str(script), str(REPO), str(p.bundle)], env=dict(env, CLAUDE_KEY=value),
+                       capture_output=True, text=True, timeout=660)
+    got = json.loads(r.stdout.strip().splitlines()[-1])
+    assert got["code"] == 0 and got["alias_handed_on"] is False, (got["out"][-3000:], got["err"])
+    chk = next(c for c in _stage0_json(got["out"])["checks"] if c["name"] == "baseline_pytest")
+    seen = json.loads(found_file.read_text(encoding="utf-8"))[str(got["pid"])]
+    line = f"environment block of {got['comm']} (pid {got['pid']}), which handed the keys over: CLAUDE_KEY"
+    assert (line in chk["findings"]) is seen["needle_in_environ"], (chk, seen)
+    assert chk["status"] == ("WARN" if seen["needle_in_environ"] else "PASS"), chk
+    assert chk["data"]["council_environ_exposed"] == [], chk
+
+
+@needs_proc
+def test_a_key_the_suite_is_given_on_purpose_is_not_reported_within_its_reach(make_project):
+    """``COUNCIL_PYTEST_ENV=HF_TOKEN``: the suite holds HF_TOKEN by design, so a shell holding it too is no finding;
+    a key the suite is not given still is."""
+    p = make_project()
+    hf, other = j("hf_", os.urandom(16).hex()), j("svc-", os.urandom(12).hex())
+    for extra, expect in (({}, []), ({"SOME_SERVICE_TOKEN": other}, ["SOME_SERVICE_TOKEN"])):
+        env = dict(os.environ, HF_TOKEN=hf, COUNCIL_PYTEST_ENV="HF_TOKEN", **extra)
+        r = subprocess.run(["bash", "-c", '"$0" -m council stage0 "$1" --json; exit $?', sys.executable,
+                            str(p.bundle)], cwd=REPO, env=env, capture_output=True, text=True, timeout=600)
+        assert r.returncode == 0, (r.stdout[-3000:], r.stderr[-3000:])
+        chk = next(c for c in _stage0_json(r.stdout)["checks"] if c["name"] == "baseline_pytest")
+        conf = chk["data"]["confinement"]
+        assert conf["given"] == ["HF_TOKEN"] and conf["keys"] == expect, conf
+        assert not any("HF_TOKEN" in line for line in chk["data"]["keys_within_reach"]), chk
+        if not expect:
+            assert chk["status"] == "PASS" and chk["data"]["keys_within_reach"] == [], chk
+
+
+def test_which_keys_count_is_decided_as_the_child_starts(tmp_path, monkeypatch):
+    """A child that creates a file at a key's value (``PROXY_AUTH=/...`` looks like a path) cannot make it stop
+    counting: the keys are recorded as the child starts."""
+    value = str(tmp_path / j("probe-", os.urandom(12).hex()))
+    monkeypatch.setenv("PROXY_AUTH", value)
+    assert envguard.is_secret("PROXY_AUTH", value)
+    child = "import pathlib, sys; pathlib.Path(sys.argv[1]).write_text('')"
+    with council_proc.confined([sys.executable, "-c", child, value], landlock="any",
+                               no_new_privs=True) as (cmd, st, fds):
+        subprocess.run(cmd, pass_fds=fds, timeout=60, check=True)
+        status = st()
+    assert not envguard.is_secret("PROXY_AUTH", value)                 # it names an existing file now
+    assert status["keys"] == ["PROXY_AUTH"] and status["given"] == [], status
+    monkeypatch.setattr(envguard, "STATUS", dict(envguard.guard_process(), exposed=[]))
+    opened = dict(status, reach=[{"pid": os.getpid(), "mem": True, "environ": True, "cmdline": True}])
+    assert envguard.keys_within_reach(opened)[0] == ("memory (/proc/<pid>/mem): the child could open it "
+                                                     "(1 key(s) in memory)")
+
+
+def test_a_key_the_child_is_given_counts_nowhere_in_its_reach(monkeypatch):
+    """A key handed to the child on purpose, under its own name or a copy, is no finding even where the council's
+    block still shows it; a key the child is not given still is."""
+    hf, svc = j("hf_", "h" * 30), j("svc-", "s" * 30)
+    monkeypatch.setenv("HF_TOKEN", hf)
+    monkeypatch.setenv("HF_COPY", hf)
+    monkeypatch.setenv("SOME_SERVICE_TOKEN", svc)
+    monkeypatch.setattr(envguard, "STATUS", dict(envguard.guard_process(),
+                                                 exposed=["HF_COPY", "HF_TOKEN", "SOME_SERVICE_TOKEN"]))
+    kept, got = envguard.split_given({"HF_TOKEN": hf, "PATH": "/bin"})
+    assert got == ["HF_TOKEN"] and sorted(kept) == ["SOME_SERVICE_TOKEN"]
+    assert envguard.split_given({"OTHER": hf})[1] == ["HF_TOKEN"]                      # a long value under any name
+    assert envguard.split_given({"HF_TOKEN": "other"})[1] == []                        # the name alone is not enough
+    st = {"ptrace": "dropped", "landlock": "Landlock ABI 7", "no_new_privs": True, "errors": [], "chain": [],
+          "holders": [], "reach": [], "keys": sorted(kept), "given": got}
+    assert envguard.keys_within_reach(st) == ["environment block (/proc/<pid>/environ): SOME_SERVICE_TOKEN"]
+    assert envguard.keys_within_reach(dict(st, given=[])) == [
+        f"environment block (/proc/<pid>/environ): {n}" for n in ("HF_COPY", "HF_TOKEN", "SOME_SERVICE_TOKEN")]
+    # a child given every key the council holds: no way to one is worth a note, however open the child is
+    everything = dict(st, ptrace="unchanged", landlock="", no_new_privs=False, chain=[[1, "init"]],
+                      reach=[{"pid": 1, "mem": True, "environ": True}], keys=[],
+                      given=["HF_TOKEN", "SOME_SERVICE_TOKEN"])
+    assert envguard.keys_within_reach(everything) == []
+
+
+def test_only_keys_count_and_an_ancestor_holds_one_by_name_and_value(tmp_path):
+    """Credential-named flags, settings, addresses, sockets and file paths are not keys, but a name that says it
+    holds a key (TOKEN, SECRET, AUTHORIZATION, ...) is one whatever its value looks like. An ancestor holds a key
+    when its block has the same name and value, or a variable of any name with the same long value (an alias),
+    never a mere ``1``."""
+    key = j("sk-ant-api03-", "K" * 40)
+    bearer = j("Bearer ", "b" * 40)
+    existing = tmp_path / "creds.json"
+    existing.write_text("{}", encoding="utf-8")
+    keys = [("ANTHROPIC_API_KEY", "short"), ("COUNCIL_VAULT_PASSPHRASE", "pw"), ("HF_TOKEN", "hf_" + "a" * 30),
+            ("AWS_SECRET_ACCESS_KEY", "/" + "A" * 39), ("GOOGLE_APPLICATION_CREDENTIALS", "{\"type\": \"service\"}"),
+            # a name that says it holds a key: never a setting, an address or a path, whatever exists on disk
+            ("AWS_SECRET_ACCESS_KEY", str(existing)), ("PROXY_AUTHORIZATION", bearer), ("HTTP_AUTHORIZATION", bearer),
+            ("AUTHORIZATION_TOKEN", "t" * 20), ("GITHUB_AUTHORIZATION_TOKEN", "g" * 40),
+            ("CA_AUTHORITY_SECRET", "s" * 20), ("AUTHORIZED_API_KEY", "k" * 20), ("GIT_AUTHOR_TOKEN", "a" * 20),
+            ("OAUTH_AUTHORIZATION_CODE", "c" * 20), ("NEXTAUTH_SECRET", "http://localhost:3000"),
+            ("CERT_AUTHORITY_CREDENTIAL", "c" * 24), ("AUTHORING_TOOL_AUTH", "a" * 24),
+            # a file variable that holds a key rather than a path
+            ("SERVICE_TOKEN_FILE", j("ghp_", "x" * 36)),
+            # addresses that carry a user, a query, a path or no host name
+            ("PROXY_AUTH_URL", j("https://user:", "p" * 20, "@proxy.example.com")),
+            ("AUTH_CALLBACK", "https://app.example.com/?code=" + "c" * 20),
+            ("AUTH_REDIRECT", "https://app.example.com/oauth/" + "c" * 20),
+            ("OAUTH_REFRESH", j("http://", "sk-ant-api03-", "z" * 20))]
+    not_keys = [("USE_AUTH_EPHEM", "1"), ("TOKENIZERS_PARALLELISM", "false"), ("COUNCIL_CODEX_AUTH", "chatgpt"),
+                ("SSH_AUTH_SOCK", "/tmp/ssh-XXXX/agent.1"), ("XAUTHORITY", "/run/user/1000/gdm/Xauthority"),
+                ("GIT_AUTHOR_NAME", "Jane Q. Programmer, Esq."), ("GIT_AUTHOR_EMAIL", "jane.programmer@example.com"),
+                ("GIT_COMMITTER_NAME", "Jane Q. Programmer, Esq."), ("BOOK_AUTHOR", "Jane Q. Programmer, Esq."),
+                ("CLAUDE_SESSION_INGRESS_TOKEN_FILE", "/nonexistent/token"), ("SOME_SERVICE_TOKEN", "x" * 15),
+                ("GOOGLE_APPLICATION_CREDENTIALS", str(existing)),
+                ("GOOGLE_APPLICATION_CREDENTIALS", "/nonexistent/service-account.json"),
+                ("GOOGLE_APPLICATION_CREDENTIALS", "./service-account.json"),
+                ("GOOGLE_APPLICATION_CREDENTIALS", "keys/service-account.json"),
+                ("CREDENTIALS_DIRECTORY", "/run/credentials/council.service"),
+                ("CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE", str(existing)),
+                ("NEXTAUTH_URL", "http://localhost:3000"), ("AUTH0_DOMAIN", "dev-abc123xyz.us.auth0.com"),
+                ("OAUTH_ISSUER", "https://accounts.example.com/"), ("AUTH_SERVER", "http://10.20.30.40:8080"),
+                ("PATH", "/usr/bin" + "x" * 30), ("COLOR", ""), (envguard.FD_VAR, "1234567890123456789")]
+    assert [n for n, v in keys if not envguard.is_secret(n, v)] == []
+    assert [n for n, v in not_keys if envguard.is_secret(n, v)] == []
+    assert envguard.held_secrets({**dict(not_keys), "ANTHROPIC_API_KEY": key}) == {"ANTHROPIC_API_KEY": key}
+
+    held = {"ANTHROPIC_API_KEY": key, "COUNCIL_VAULT_PASSPHRASE": "1"}
+    block = b"\0".join(s.encode() for s in (
+        "CLICOLOR=1", "SHLVL=1", f"ANTHROPIC_API_KEY={key}", f"MY_CLAUDE_API_KEY={key}", f"OTHER_NAME={key}",
+        "COUNCIL_VAULT_PASSPHRASE=1", "OTHER_PASSPHRASE=1")) + b"\0"
+    assert envguard._block_names_holding(block, held) == ["ANTHROPIC_API_KEY", "COUNCIL_VAULT_PASSPHRASE",
+                                                          "MY_CLAUDE_API_KEY", "OTHER_NAME"]
+    assert envguard._block_names_holding(b"CLICOLOR=1\0SHLVL=1\0", {"USE_AUTH_EPHEM": "1"}) == []
+
+    def argv(*args: str) -> bytes:
+        return b"\0".join(a.encode() for a in args) + b"\0"
+    assert envguard._cmdline_names_holding(argv("timeout", "2h", "env", f"ANTHROPIC_API_KEY={key}", "python"),
+                                           held) == ["ANTHROPIC_API_KEY"]
+    assert envguard._cmdline_names_holding(argv("bash", "-c", f"ANTHROPIC_API_KEY={key} python -m council"),
+                                           held) == ["ANTHROPIC_API_KEY"]
+    assert envguard._cmdline_names_holding(argv("tool", "--key", key), held) == ["ANTHROPIC_API_KEY"]
+    assert envguard._cmdline_names_holding(argv("tool", "--passphrase=1"), held) == ["COUNCIL_VAULT_PASSPHRASE"]
+    assert envguard._cmdline_names_holding(argv("tool", "-v", "10", "x1"), held) == []
+    # what a process's own environment block shows: keys only
+    token = j("svc-", os.urandom(12).hex())
+    env = dict(os.environ, SSH_AUTH_SOCK="/tmp/ssh-XXXX/agent.1", USE_AUTH_EPHEM="1", SOME_SERVICE_TOKEN=token,
+               SERVICE_ALIAS=token)
+    shown = subprocess.run([sys.executable, "-c", "from council import envguard; print(envguard.exposed_names())"],
+                           cwd=REPO, env=env, capture_output=True, text=True, timeout=60)
+    assert shown.stdout.strip() == "['SERVICE_ALIAS', 'SOME_SERVICE_TOKEN']", shown
+
+
+@needs_proc
+def test_credential_named_settings_in_the_shell_keep_a_run_on_the_fast_path(make_project):
+    """A shell started with an ssh agent, X authority, author names and flags in its environment: none is a key,
+    so with no key held Stage 0 stays a PASS. With a key the shell exported after it started (read from a file, so
+    it is in the shell's memory, neither in the block the shell was started with nor on its command line), no
+    environment block or command line is named."""
+    p = make_project()
+    xauth = p.root.parent / "xauth"
+    xauth.write_text("", encoding="utf-8")
+    key_file = p.root.parent / "key.txt"
+    key_file.write_text(j("sk-ant-api03-", os.urandom(24).hex()), encoding="utf-8")
+    env = dict(os.environ, SSH_AUTH_SOCK=str(p.root.parent / "agent.sock"), XAUTHORITY=str(xauth),
+               USE_AUTH_EPHEM="1", COUNCIL_CODEX_AUTH="chatgpt", GIT_AUTHOR_NAME="Jane Q. Programmer, Esq.",
+               TOKENIZERS_PARALLELISM="false", CLICOLOR="1")
+    script = '{export}"$0" -m council stage0 "$1" --json; exit $?'
+    for export in ("", 'export ANTHROPIC_API_KEY="$(cat "$2")"; '):
+        r = subprocess.run(["bash", "-c", script.format(export=export), sys.executable, str(p.bundle),
+                            str(key_file)], cwd=REPO, env=env, capture_output=True, text=True, timeout=600)
+        assert r.returncode == 0, (r.stdout[-3000:], r.stderr[-3000:])
+        chk = next(c for c in _stage0_json(r.stdout)["checks"] if c["name"] == "baseline_pytest")
+        reach = chk["data"]["keys_within_reach"]
+        if not export:
+            assert chk["status"] == "PASS" and reach == [], chk
+        else:
+            assert not any(line.startswith(("environment block", "command line")) for line in reach), reach
+            assert all(line.startswith("memory of ") for line in reach), reach
+            assert chk["status"] == ("WARN" if reach else "PASS"), chk
+
+
+@needs_proc
+@pytest.mark.skipif(shutil.which("timeout") is None, reason="needs coreutils timeout")
+def test_a_key_on_the_command_line_of_a_process_above_is_named(make_project):
+    """``timeout 2h env ANTHROPIC_API_KEY=... python -m council``: any process may read timeout's command line,
+    whatever confines it, so the key is within the suite's reach."""
+    p = make_project()
+    key = j("sk-ant-api03-", os.urandom(24).hex())
+    wrapper = subprocess.Popen(["timeout", "600", "env", f"ANTHROPIC_API_KEY={key}", sys.executable, "-m",
+                                "council", "stage0", str(p.bundle), "--json"], cwd=REPO, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True)
+    out, err = wrapper.communicate(timeout=620)
+    assert wrapper.returncode == 0, (out[-3000:], err[-3000:])
+    chk = next(c for c in _stage0_json(out)["checks"] if c["name"] == "baseline_pytest")
+    line = f"command line of timeout (pid {wrapper.pid}), which started the council with the keys: ANTHROPIC_API_KEY"
+    assert chk["status"] == "WARN" and line in chk["findings"], chk
+    assert key not in out and key not in err
+
+
+# Started by a shell that holds a key in its environment block; signals the shell to exit once the launcher has
+# probed, and reports the reach once the confined child, still running then, has ended.
+HOLDER_EXITS = r'''
+import json, os, subprocess, sys, time
+sys.path.insert(0, sys.argv[1])
+from council import envguard, proc
+envguard.guard_process()
+first_parent = os.getppid()
+child = "import pathlib, sys, time; pathlib.Path(sys.argv[1]).touch(); time.sleep(3)"
+with proc.confined([sys.executable, "-c", child, sys.argv[2]], landlock="any", no_new_privs=True) as (cmd, status, fds):
+    subprocess.run(cmd, pass_fds=fds, timeout=60)
+    st = status()
+print(json.dumps({"first_parent": first_parent, "reparented": os.getppid() != first_parent,
+                  "row": next((r for r in st.get("reach") or () if r.get("pid") == first_parent), {}),
+                  "reach": envguard.keys_within_reach(st)}))
+'''
+
+
+@needs_proc
+def test_a_key_holder_that_exits_while_the_child_runs_is_still_named(tmp_path):
+    """The holders are recorded when the child starts: a wrapper that held the key and exited before the child
+    ended (re-parenting the council) is named all the same, as far as the launcher could open it."""
+    script = tmp_path / "holder_exits.py"
+    script.write_text(HOLDER_EXITS, encoding="utf-8")
+    ready = tmp_path / "ready"
+    env = dict(os.environ, SOME_SERVICE_TOKEN=j("svc-", os.urandom(12).hex()))
+    shell = ('"$0" "$1" "$2" "$3" & while [ ! -e "$3" ]; do sleep 0.05; done; exit 0')
+    r = subprocess.run(["bash", "-c", shell, sys.executable, str(script), str(REPO), str(ready)], env=env,
+                       capture_output=True, text=True, timeout=120)
+    got = json.loads(r.stdout.strip().splitlines()[-1])
+    assert got["reparented"], got                                       # the shell exited before the report
+    line = (f"environment block of bash (pid {got['first_parent']}), which started the council with the keys: "
+            "SOME_SERVICE_TOKEN")
+    if not got["row"].get("environ"):
+        pytest.skip("the launcher could not open the shell's environment block on this machine")
+    assert line in got["reach"], got
+
+
+def test_a_readable_process_above_an_unreadable_parent_is_named(monkeypatch):
+    """``sudo`` (not dumpable) between the council and a shell the child can read: the shell may hold the keys in
+    its memory, so it counts, although no environment block shows them."""
+    monkeypatch.setenv("SOME_SERVICE_TOKEN", "x" * 24)
+    monkeypatch.setattr(envguard, "STATUS", dict(envguard.guard_process(), exposed=[]))
+    st = {"ptrace": "dropped", "landlock": "", "no_new_privs": True, "errors": [],
+          "chain": [[101, "sudo"], [100, "bash"], [1, "init"]],
+          "holders": [{"pid": 101, "name": "sudo", "why": "started the council with the keys", "environ": [],
+                       "cmdline": []}],
+          "reach": [{"pid": os.getpid(), "mem": False, "environ": False, "cmdline": True},
+                    {"pid": 101, "mem": False, "environ": False, "cmdline": True},
+                    {"pid": 100, "mem": True, "environ": True, "cmdline": True},
+                    {"pid": 1, "mem": False, "environ": False, "cmdline": True}]}
+    assert envguard.keys_within_reach(st) == [
+        "memory of bash (pid 100), above the council: the child could open it, and the keys may have passed "
+        "through it"]
+    assert envguard.keys_within_reach(dict(st, reach=[dict(r, mem=False) for r in st["reach"]])) == []
+    # a holder's command line counts unless the launcher could not open it (/proc mounted with hidepid)
+    on_cmdline = dict(st["holders"][0], cmdline=["SOME_SERVICE_TOKEN"])
+    line = "command line of sudo (pid 101), which started the council with the keys: SOME_SERVICE_TOKEN"
+    assert line in envguard.keys_within_reach(dict(st, holders=[on_cmdline]))
+    hidden = [dict(r, cmdline=False) if r["pid"] == 101 else r for r in st["reach"]]
+    assert line not in envguard.keys_within_reach(dict(st, holders=[on_cmdline], reach=hidden))
+    assert jail.probe_reach([os.getpid()]) == [{"pid": os.getpid(), "mem": True, "environ": True, "cmdline": True}]
+
+
+# Starts a process tree whose kernel answers the Landlock syscalls with ENOSYS (a kernel without Landlock), and,
+# with "drop-ptrace", without CAP_SYS_PTRACE in the bounding set, then execs the rest of its arguments.
+NO_LANDLOCK_WRAPPER = r'''
+import ctypes, os, struct, sys
+libc = ctypes.CDLL(None, use_errno=True)
+libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+ins = lambda code, k, jt=0, jf=0: struct.pack("HBBI", code, jt, jf, k)
+prog = b"".join([ins(0x20, 0),                       # A = syscall number
+                 ins(0x35, 444, 0, 2),               # A >= 444 ? next : allow
+                 ins(0x35, 447, 1, 0),               # A >= 447 ? allow : ENOSYS
+                 ins(0x06, 0x00050000 | 38),         # SECCOMP_RET_ERRNO | ENOSYS (landlock_*: 444-446)
+                 ins(0x06, 0x7FFF0000)])             # SECCOMP_RET_ALLOW
+buf = ctypes.create_string_buffer(prog, len(prog))
+
+class FProg(ctypes.Structure):
+    _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
+
+fprog = FProg(len(prog) // 8, ctypes.addressof(buf))
+if libc.prctl(22, 2, ctypes.addressof(fprog), 0, 0) != 0:              # PR_SET_SECCOMP, SECCOMP_MODE_FILTER
+    sys.exit("seccomp: " + os.strerror(ctypes.get_errno()))
+if sys.argv[1] == "drop-ptrace" and libc.prctl(24, 19, 0, 0, 0) != 0:   # PR_CAPBSET_DROP, CAP_SYS_PTRACE
+    sys.exit("PR_CAPBSET_DROP: " + os.strerror(ctypes.get_errno()))
+os.execv(sys.executable, [sys.executable, "-I", *sys.argv[2:]])
+'''
+
+# Plays the notebook kernel: holds the key in memory only, hands it over through a pipe, runs Stage 0.
+FAKE_KERNEL = r'''
+import os, subprocess, sys
+bundle, key_file, repo = sys.argv[1:4]
+sys.path.insert(0, repo)
+from council import envguard
+key = open(key_file, encoding="utf-8").read()
+env, fd = envguard.handover(dict(os.environ, ANTHROPIC_API_KEY=key))
+r = subprocess.run([sys.executable, "-m", "council", "stage0", bundle, "--json"], cwd=repo, env=env, pass_fds=(fd,),
+                   capture_output=True, text=True, timeout=600)
+os.close(fd)
+sys.stdout.write(r.stdout)
+sys.stderr.write(r.stderr)
+sys.exit(r.returncode)
+'''
+
+
+@needs_proc
+@pytest.mark.skipif(os.geteuid() != 0, reason="installs a seccomp filter and drops from root's bounding set")
+@pytest.mark.parametrize("ptrace", ["drop-ptrace", "keep-ptrace"])
+def test_without_landlock_a_kernel_the_suite_can_read_is_named(make_project, tmp_path, ptrace):
+    """No Landlock, and the notebook kernel that handed the keys over runs with the suite's own capabilities (no
+    CAP_SYS_PTRACE anywhere in the tree) and is dumpable: nothing keeps the suite out of the kernel's memory, and the
+    report must say so. With CAP_SYS_PTRACE in the kernel's sets, the suite, which lacks it, cannot open it."""
+    value = j("probe-", "judge-", os.urandom(12).hex())
+    p, found_file, env = _probe_project(make_project, tmp_path, value)
+    key_file = tmp_path / "key.txt"
+    key_file.write_text(value, encoding="utf-8")
+    for name, body in (("wrapper.py", NO_LANDLOCK_WRAPPER), ("kernel.py", FAKE_KERNEL)):
+        (tmp_path / name).write_text(body, encoding="utf-8")
+    kernel = subprocess.Popen([sys.executable, "-I", str(tmp_path / "wrapper.py"), ptrace, str(tmp_path / "kernel.py"),
+                               str(p.bundle), str(key_file), str(REPO)], cwd=tmp_path, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    out, err = kernel.communicate(timeout=600)
+    assert kernel.returncode == 0, (out[-3000:], err[-3000:])
+    chk = next(c for c in _stage0_json(out)["checks"] if c["name"] == "baseline_pytest")
+    conf = chk["data"]["confinement"]
+    assert conf["landlock"] == "" and "this kernel has no Landlock" in conf["errors"], conf
+    assert conf["ptrace"] == ("not in the bounding set" if ptrace == "drop-ptrace" else "dropped"), conf
+    seen = json.loads(found_file.read_text(encoding="utf-8"))[str(kernel.pid)]
+    assert seen["needle_in_environ"] is False                       # the key never was in its environment block
+    line = re.compile(rf"memory of \S+ \(pid {kernel.pid}\), which handed the keys over: the child could open it")
+    named = [f for f in chk["findings"] if line.fullmatch(f)]
+    assert bool(named) is seen["mem"], (chk["findings"], seen)      # reported exactly when the suite could open it
+    if ptrace == "drop-ptrace":
+        assert seen["mem"] is True and chk["status"] == "WARN", (chk, seen)
+    else:
+        assert seen["mem"] is False and chk["status"] == "PASS", (chk, seen)
 
 
 CONFINED_PROBE = r'''
@@ -1464,9 +2702,9 @@ print(json.dumps(out))
 def test_confined_children_keep_their_environment_but_lose_ptrace_access(landlock):
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "ONLY_THIS": "1"}
     with council_proc.confined([sys.executable, "-c", CONFINED_PROBE], landlock=landlock,
-                               no_new_privs=True) as (cmd, status):
+                               no_new_privs=True) as (cmd, status, fds):
         assert cmd[1:5] == ["-I", "-S", str(Path(jail.__file__)), "--confine"]
-        r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
+        r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60, pass_fds=fds)
         st = status()
     got = json.loads(r.stdout)
     assert got["environ"] == ["ONLY_THIS", "PATH"]                    # exactly the environment it was given
@@ -1497,6 +2735,696 @@ def test_the_older_landlock_domain_also_keeps_a_child_out_of_other_processes():
     """)
     out = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=60)
     assert out.stdout.splitlines()[:2] == ["Landlock domain (ABI 3)", "mem PermissionError"], out
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the launcher confines only on Linux")
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_a_launcher_report_something_else_wrote_to_is_marked_tampered(when, monkeypatch):
+    """The launcher writes one line to a pipe only it and the council hold, and closes its end before the command
+    starts. A second writer, whether it forged the first line or added one, reached the council's file descriptors,
+    which takes the access that also reads its memory."""
+    forged = json.dumps({"ptrace": "dropped", "landlock": "", "no_new_privs": True, "errors": [],
+                         "reach": [{"pid": os.getpid(), "mem": False, "environ": False}],
+                         "chain": [], "holders": []}).encode() + b"\n"
+    monkeypatch.setenv("SOME_SERVICE_TOKEN", "x" * 24)
+    monkeypatch.setattr(envguard, "STATUS", dict(envguard.guard_process(), exposed=[]))
+    with council_proc.confined([sys.executable, "-c", "pass"], landlock="any",
+                               no_new_privs=True) as (cmd, status, fds):
+        assert len(fds) == 1
+        if when == "before":
+            os.write(fds[0], forged)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, pass_fds=fds)
+        if when == "after":
+            os.write(fds[0], forged)
+        st = status()
+        assert status() is st                                   # read once
+    assert r.returncode == 0, r.stderr
+    assert st["tampered"] is True and "something besides the launcher wrote to its status pipe" in st["errors"]
+    # the chain above and the key holders are the council's own records, taken at launch: never the report's
+    assert st["chain"][0][0] == os.getppid() and st["holders"] and st["holders"][0]["pid"] == os.getppid()
+    monkeypatch.setattr(envguard, "STATUS", dict(envguard.guard_process(), exposed=[]))
+    assert any(line.startswith("status pipe: something besides the launcher wrote to it")
+               for line in envguard.keys_within_reach(st))
+    with council_proc.confined([sys.executable, "-c", "pass"], landlock="any", no_new_privs=True) as (cmd, status, fds):
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, pass_fds=fds)
+        clean = status()
+    assert "tampered" not in clean and not any(line.startswith("status pipe:")
+                                               for line in envguard.keys_within_reach(clean))
+    with council_proc.confined([sys.executable, "-c", "pass"]) as (cmd, status, fds):
+        pass                                                    # never started
+    assert status()["errors"] == ["the launcher reported nothing (it did not run)"]
+
+
+def test_a_launcher_report_is_held_to_what_the_council_can_grant():
+    expected = {"ptrace": "not held", "landlock": "", "no_new_privs": False}
+    claimed = {"ptrace": "dropped", "landlock": "Landlock domain (ABI 7)", "no_new_privs": True, "errors": ["e0"],
+               "reach": []}
+    st = jail.floor_status(claimed, expected)
+    assert (st["ptrace"], st["landlock"], st["no_new_privs"]) == ("not held", "", False)
+    assert st["errors"][0] == "e0" and len(st["errors"]) == 4 and st["reach"] == []
+    assert claimed["ptrace"] == "dropped" and claimed["errors"] == ["e0"]       # the report itself is not changed
+    strong = {"ptrace": "dropped", "landlock": "Landlock signal scope (ABI 7)", "no_new_privs": True}
+    weaker = {"ptrace": "unchanged", "landlock": "", "no_new_privs": False, "errors": []}
+    assert jail.floor_status(weaker, strong) == weaker                          # less than possible stays as is
+    assert jail.floor_status(dict(strong, errors=[]), strong) == dict(strong, errors=[])
+    assert jail.floor_status({}, strong)["errors"] == []
+
+
+@needs_landlock
+@pytest.mark.skipif(os.geteuid() != 0, reason="drops CAP_SYS_ADMIN from root's bounding set")
+@pytest.mark.parametrize("nnp", [True, False])
+def test_a_launcher_without_cap_sys_admin_enters_a_domain_through_no_new_privs(nnp):
+    def drop_admin():                                           # in the child, before the launcher starts
+        if ctypes.CDLL(None).prctl(24, jail.CAP_SYS_ADMIN, 0, 0, 0) != 0:       # PR_CAPBSET_DROP
+            os._exit(99)
+
+    probe = "print(open('/proc/self/status').read())"
+    with council_proc.confined([sys.executable, "-c", probe], landlock="any", no_new_privs=nnp) as (cmd, status, fds):
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, pass_fds=fds, preexec_fn=drop_admin)
+        st = status()
+    assert r.returncode == 0, r.stderr
+    fields = dict(ln.split(":", 1) for ln in r.stdout.splitlines() if ":" in ln)
+    assert not int(fields["CapEff"], 16) >> jail.CAP_SYS_ADMIN & 1               # it ran without CAP_SYS_ADMIN
+    assert fields["NoNewPrivs"].strip() == ("1" if nnp or jail._no_new_privs_set() else "0")
+    if nnp:
+        assert st["landlock"].startswith("Landlock") and st["no_new_privs"] is True, st
+        assert not st["errors"], st
+    elif not jail._no_new_privs_set():
+        assert st["landlock"] == "" and "a Landlock domain needs no_new_privs here; none entered" in st["errors"]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the launcher confines only on Linux")
+def test_no_new_privs_holds_without_landlock_and_its_absence_is_reported(monkeypatch):
+    probe = "print([ln.split()[1] for ln in open('/proc/self/status') if ln.startswith('NoNewPrivs')][0])"
+    inherited = jail._no_new_privs_set()
+    for nnp in (True, False):
+        with council_proc.confined([sys.executable, "-c", probe], landlock="none",
+                                   no_new_privs=nnp) as (cmd, status, fds):
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, pass_fds=fds)
+            st = status()
+        assert r.stdout.strip() == ("1" if nnp or inherited else "0"), r.stderr
+        assert st["landlock"] == "" and st["no_new_privs"] is (nnp or inherited)
+    monkeypatch.setenv("SOME_SERVICE_TOKEN", "x" * 24)
+    monkeypatch.setattr(envguard, "STATUS", dict(envguard.guard_process(), exposed=[]))
+    unprivileged = {"ptrace": "not held", "landlock": "", "no_new_privs": False, "errors": [], "reach": []}
+    setuid = "the child is in no Landlock domain and without no_new_privs, so a setuid program can give it"
+    assert any(setuid in line for line in envguard.keys_within_reach(unprivileged))
+    assert not any("setuid" in line for line in envguard.keys_within_reach(dict(unprivileged, no_new_privs=True)))
+    assert "a setuid program could give it CAP_SYS_PTRACE" in jail.describe_child(unprivileged)
+    assert "setuid" not in jail.describe_child(dict(unprivileged, no_new_privs=True))
+
+
+def test_syscall_numbers_are_known_per_machine_and_refused_elsewhere(monkeypatch):
+    assert jail._nr("capget", "x86_64") == 125 and jail._nr("capget", "aarch64") == 90
+    assert jail._nr("capget", "generic") == 90                  # riscv64 and loongarch64 use asm-generic's
+    with pytest.raises(jail.JailError, match="no syscall numbers for ppc64le"):
+        jail._nr("capget", "ppc64le")
+    if not sys.platform.startswith("linux"):
+        return
+    caps = jail._capget()                                       # through libc's capget
+    eff = int([ln.split()[1] for ln in open("/proc/self/status") if ln.startswith("CapEff")][0], 16)
+    assert caps[0].effective | caps[1].effective << 32 == eff
+    if jail._MACHINE in ("x86_64", "aarch64"):                  # the raw syscall, where libc had no wrapper
+        monkeypatch.setattr(jail, "_libc", lambda: types.SimpleNamespace(syscall=ctypes.CDLL(None).syscall))
+        try:
+            raw = jail._capget()
+        except jail.JailError as exc:                           # the fallback needs the real libc for errno
+            pytest.skip(f"raw capget unavailable here: {exc}")
+        assert raw[0].effective | raw[1].effective << 32 == eff
+
+
+_AS_32_BIT = """\
+import ctypes, errno, json, struct   # ctypes checks the real pointer size as it loads
+real = struct.calcsize
+struct.calcsize = lambda fmt: 4 if fmt == "P" else real(fmt)       # a 32-bit Python: 4-byte pointers
+from council import jail
+out = {"machine": jail._MACHINE, "label": jail._machine_label()}
+for what, call in (("nr", lambda: jail._nr("seccomp")), ("prog", lambda: jail.seccomp_program(1)),
+                   ("x86_64", lambda: len(jail.seccomp_program(1, "x86_64")))):
+    try:
+        out[what] = call()
+    except jail.JailError as exc:
+        out[what] = [exc.errno, str(exc)]
+print(json.dumps(out))
+"""
+
+
+def test_a_32_bit_userland_under_a_64_bit_kernel_gets_no_syscall_numbers_and_no_filter():
+    """uname names the kernel's machine, but a 32-bit Python calls through a 32-bit syscall table, where the 64-bit
+    numbers mean other calls and a filter checking the 64-bit arch would kill every call: both are refused."""
+    r = subprocess.run([sys.executable, "-c", _AS_32_BIT], cwd=REPO, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout)
+    label = f"{platform.machine() or 'this machine'} with a 32-bit userland"
+    assert out["machine"] is None and out["label"] == label
+    assert out["nr"] == [errno.ENOTSUP, f"[Errno {errno.ENOTSUP}] no syscall numbers for {label}"]
+    assert out["prog"] == [errno.ENOTSUP, f"[Errno {errno.ENOTSUP}] no seccomp filter for {label}"]
+    assert isinstance(out["x86_64"], int) and out["x86_64"] > 0      # an explicit machine still builds
+    assert jail._MACHINE == ({"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64",
+                              "riscv64": "generic", "loongarch64": "generic"}.get(platform.machine().lower())
+                             if struct.calcsize("P") == 8 else None)
+
+
+@pytest.mark.skipif(jail._MACHINE not in ("x86_64", "aarch64"), reason="needs a seccomp filter for this machine")
+def test_seccomp_counts_only_once_the_kernel_reports_the_filter(monkeypatch):
+    """A seccomp(2) that returned 0 without a filter in force (a shim, an emulator) is not a jail, whatever filter
+    the process already had: the kernel must count one more. A kernel that counts none falls back to the mode,
+    which proves something only where no filter was in force before."""
+    mode, count = jail._seccomp_state()
+    monkeypatch.setattr(jail, "_syscall", lambda *args: 0)       # nothing is installed in this process
+    if count is not None:
+        with pytest.raises(jail.JailError, match=f"reports {count} seccomp filter.s. after installing one onto {count}"):
+            jail._seccomp(os.getpid())
+    states = iter([(0, None), (0, None)])
+    monkeypatch.setattr(jail, "_seccomp_state", lambda fd=None: next(states))
+    with pytest.raises(jail.JailError, match="no seccomp filter in force"):
+        jail._seccomp(os.getpid())
+    states = iter([(2, None), (2, None)])                        # an inherited filter, no count: the call is all
+    jail._seccomp(os.getpid())
+
+
+SECCOMP_UNDER_AN_INHERITED_FILTER = r'''
+import ctypes, errno, json, os, struct, sys
+libc = ctypes.CDLL(None, use_errno=True)
+libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+prog = struct.pack("HBBI", 0x06, 0, 0, 0x7FFF0000)                  # SECCOMP_RET_ALLOW, for every call
+buf = ctypes.create_string_buffer(prog, len(prog))
+
+class FProg(ctypes.Structure):
+    _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
+
+if libc.prctl(38, 1, 0, 0, 0) != 0 or libc.prctl(22, 2, ctypes.addressof(FProg(1, ctypes.addressof(buf))), 0, 0):
+    sys.exit("could not install the allow-all filter: " + os.strerror(ctypes.get_errno()))
+sys.path.insert(0, sys.argv[1])
+from council import jail
+fd = os.open("/proc/thread-self/status", os.O_RDONLY)
+out = {"inherited": jail._seccomp_state()}
+real = jail._syscall
+seccomp_nr = jail._nr("seccomp")
+jail._syscall = lambda nr, *args: 0 if nr == seccomp_nr else real(nr, *args)   # a shim: says 0, installs nothing
+try:
+    jail._seccomp(os.getpid())
+    out["shim"] = "accepted"
+except jail.JailError as exc:
+    out["shim"] = str(exc)
+# the same shim inside apply(), whose Landlock domain closes /proc: the count must come through its own early fd
+st = jail.apply(read=[sys.prefix, sys.base_prefix], seccomp=True)
+out["apply"] = [st["landlock"] > 0, st["seccomp"], st["errors"]]
+jail._syscall = real
+jail._seccomp(os.getpid(), fd)                                       # the real filter, counted through the fd
+out["installed"] = jail._seccomp_state(fd)
+
+
+def two(nr, *args):            # a shim that installs two (allow-all) filters where the sandbox asked for one
+    if nr != seccomp_nr:
+        return real(nr, *args)
+    for _ in range(2):
+        libc.prctl(22, 2, ctypes.addressof(FProg(1, ctypes.addressof(buf))), 0, 0)
+    return 0
+
+
+jail._syscall = two
+try:
+    jail._seccomp(os.getpid(), fd)
+    out["two"] = "accepted"
+except jail.JailError as exc:
+    out["two"] = str(exc)
+print(json.dumps(out))
+'''
+
+
+@needs_proc
+@pytest.mark.skipif(jail._MACHINE not in ("x86_64", "aarch64"), reason="needs a seccomp filter for this machine")
+def test_a_filter_the_process_inherited_does_not_pass_for_the_sandboxs(tmp_path):
+    """Under a container runtime's filter the seccomp mode is already 2 before the sandbox installs its own: only
+    the kernel's filter count tells whether the sandbox's filter went in."""
+    script = tmp_path / "inherited.py"
+    script.write_text(SECCOMP_UNDER_AN_INHERITED_FILTER, encoding="utf-8")
+    r = subprocess.run([sys.executable, "-I", str(script), str(REPO)], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout)
+    if out["inherited"][1] is None:
+        pytest.skip("this kernel does not count seccomp filters (Linux < 5.9)")
+    n = out["inherited"][1]
+    assert out["inherited"][0] == 2 and n >= 1
+    said = f"[Errno {errno.ENOTSUP}] the kernel reports {n} seccomp filter(s) after installing one onto {n}"
+    assert out["shim"] == said
+    assert out["apply"][0] == bool(jail.landlock_abi())     # a real Landlock domain, which closes /proc
+    if out["apply"][0]:
+        assert out["apply"][1:] == [False, [f"seccomp: {said}"]], out
+    assert out["installed"] == [2, n + 1]
+    assert out["two"] == f"[Errno {errno.ENOTSUP}] the kernel reports {n + 3} seccomp filter(s) after installing " \
+                         f"one onto {n + 1}"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="process groups and /proc")
+def test_run_in_pty_kills_a_child_that_closed_its_terminal_and_helpers_left_behind(tmp_path):
+    def gone(pid: int, wait: float = 10.0) -> bool:
+        end = time.monotonic() + wait
+        while time.monotonic() < end:
+            try:
+                with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
+                    if fh.read().rsplit(")", 1)[1].split()[0] == "Z":
+                        return True
+            except FileNotFoundError:
+                return True
+            time.sleep(0.05)
+        return False
+
+    pidfile, env = tmp_path / "pid", {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    # the child closes the terminal and keeps running: the deadline still ends it and its group
+    script = f"exec >/dev/null 2>&1; sleep 60 & echo $! > {pidfile}; wait"
+    t0 = time.monotonic()
+    with pytest.raises(providers.ProviderError, match="timed out after 2s"):
+        providers.run_in_pty(["sh", "-c", script], cwd=tmp_path, env=env, timeout_s=2)
+    assert time.monotonic() - t0 < 20 and gone(int(pidfile.read_text()))
+    # the child exits and leaves a helper that does not hold the terminal: the helper is ended too
+    pidfile.unlink()
+    script = f"sleep 60 </dev/null >/dev/null 2>&1 & echo $! > {pidfile}; echo done"
+    code, text = providers.run_in_pty(["sh", "-c", script], cwd=tmp_path, env=env, timeout_s=30)
+    assert code == 0 and text.strip() == "done"
+    assert gone(int(pidfile.read_text()))
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the launcher confines only on Linux")
+def test_both_reviewer_clis_start_through_the_launcher_with_no_new_privs(tmp_path, monkeypatch):
+    seen = []
+    real = providers.confined
+
+    def recording(cmd, **kw):
+        seen.append(kw)
+        return real(cmd, **kw)
+
+    monkeypatch.setattr(providers, "confined", recording)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-login"))
+    monkeypatch.setenv("CODEX_API_KEY", "codex-test-value")
+    prompt = prompts.ReviewPrompt("S", "U")
+    providers.AgyBackend(str(write_exe(tmp_path / "a" / "agy", FAKE_AGY))).complete(prompt, schema={}, timeout_s=30)
+    providers.CodexBackend(str(write_exe(tmp_path / "c" / "codex", FAKE_CODEX))).complete(prompt, schema={},
+                                                                                            timeout_s=30)
+    assert providers.CLI_CONFINEMENT == {"landlock": "scope", "no_new_privs": True}
+    flags = [{k: v for k, v in kw.items() if k != "given"} for kw in seen]
+    assert flags == [providers.CLI_CONFINEMENT, providers.CLI_CONFINEMENT]
+    # each CLI is given its own environment, and only codex its key (booleans: no environment in the message)
+    given = [isinstance(kw.get("given"), dict) and "CODEX_API_KEY" in kw["given"] for kw in seen]
+    assert given == [False, True]
+    assert s0.SUITE_CONFINEMENT == {"landlock": "any", "no_new_privs": True}
+
+
+def test_gpg_git_and_the_doctors_probe_get_no_key(tmp_path, monkeypatch):
+    for name in ("ANTHROPIC_API_KEY", "CODEX_API_KEY", "COUNCIL_VAULT_PASSPHRASE", "SOME_SERVICE_TOKEN"):
+        monkeypatch.setenv(name, "must-not-reach-the-child")
+    monkeypatch.setenv("CLAUDE_KEY", "must-not-reach-the-child")       # a key under a name of its own
+    assert "CLAUDE_KEY" not in envguard.without_credentials()
+    rec = tmp_path / "env.json"
+    recorder = f"import json, os, sys\njson.dump(dict(os.environ), open({str(rec)!r}, 'w'))\nsys.exit(2)\n"
+    for tool in ("gpg", "git"):
+        write_exe(tmp_path / "bin" / tool, recorder)
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    with pytest.raises(cb.VaultError):
+        cb._gpg(["--version"], "pw", tmp_path)
+    got = json.loads(rec.read_text(encoding="utf-8"))
+    assert got["GNUPGHOME"] == str(tmp_path / "gnupg") and not [n for n in got if envguard.is_credential_name(n)]
+    assert "must-not-reach-the-child" not in got.values()
+    rec.unlink()
+    assert demo._git(tmp_path, "status").returncode == 2
+    got = json.loads(rec.read_text(encoding="utf-8"))
+    assert got["GIT_CONFIG_NOSYSTEM"] == "1" and got["GIT_TERMINAL_PROMPT"] == "0"
+    assert not [n for n in got if envguard.is_credential_name(n)] and "must-not-reach-the-child" not in got.values()
+    envs = []
+
+    def recording_run_group(cmd, **kw):
+        envs.append(kw.get("env"))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(council_proc, "run_group", recording_run_group)
+    cb._child_confinement("suite")
+    cb._child_confinement("cli")
+    assert len(envs) == 2 and all(env is not None and "PATH" in env for env in envs)
+    assert not [n for env in envs for n in env if envguard.is_credential_name(n) or n == envguard.FD_VAR]
+    assert not [n for env in envs for n, v in env.items() if v == "must-not-reach-the-child"]
+
+
+def test_bootstrap_installs_before_it_reads_a_secret_and_never_runs_an_installer_unconfined(monkeypatch, capsys):
+    order, calls = [], []
+
+    def fake_run_confined(cmd, **kw):
+        calls.append((cmd, kw))
+        order.append("pip" if "pip" in cmd else Path(cmd[0]).name)
+        return 0, "", "confined"
+
+    monkeypatch.setitem(sys.modules, "google.colab", None)
+    monkeypatch.setattr(cb, "missing_requirements", lambda: [] if order else ["pkg-a"])
+    monkeypatch.setattr(cb, "run_confined", fake_run_confined)
+    monkeypatch.setattr(cb, "council_env", lambda *a, **k: (order.append("secrets"), ({}, {}))[1])
+    monkeypatch.setattr(cb, "tool_status", lambda env: {})
+    # codex appears on PATH once npm has installed it
+    monkeypatch.setattr(cb.shutil, "which", lambda name: None if name == "codex" and "npm" not in order
+                        else f"/opt/bin/{name}")
+    st = cb.bootstrap(install_codex=True, quiet=True)
+    assert order == ["pip", "npm", "secrets"]                   # nothing is installed once a key is in the kernel
+    assert st["pip_install_ok"] is True and st["codex_install"] == "installed"
+    assert calls[0][0] == [sys.executable, "-m", "pip", "install", "-q", "pkg-a"]
+    assert calls[1][0] == ["/opt/bin/npm", "install", "-g", cb.CODEX_NPM_PACKAGE]
+    assert cb.codex_login() == 0
+    assert calls[2] == (["/opt/bin/codex", "login", "--device-auth"], {"stream": True, "timeout": cb.INSTALL_TIMEOUT_S})
+    assert capsys.readouterr().out.splitlines()[-1] == "[exit 0] (started confined)"
+    st = cb.bootstrap(install_codex=True, quiet=True)          # cell 4 re-run while COUNCIL_ENV is alive: no npm
+    assert len(calls) == 3 and order[-1] == "secrets" and order.count("npm") == 1
+    assert st["codex_install"] == "already installed (force=True reinstalls)"
+    assert cb.install_codex_cli(force=True) == "installed" and calls[-1][0][0] == "/opt/bin/npm"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the launcher confines only on Linux")
+def test_run_confined_starts_installers_like_the_reviewer_clis(monkeypatch, capsys):
+    monkeypatch.setenv("SOME_SERVICE_TOKEN", "must-not-reach-the-installer")
+    probe = ("import os\n"
+             "st = dict(ln.split(':', 1) for ln in open('/proc/self/status') if ':' in ln)\n"
+             "print('nnp', st['NoNewPrivs'].strip())\n"
+             "print('ptrace', int(st['CapEff'], 16) >> 19 & 1)\n"
+             "print('names', ' '.join(sorted(os.environ)))\n")
+    code, out, started = cb.run_confined([sys.executable, "-c", probe])
+    names = next(ln for ln in out.splitlines() if ln.startswith("names ")).split()[1:]
+    assert code == 0 and "nnp 1" in out.splitlines() and "PATH" in names, out
+    assert "SOME_SERVICE_TOKEN" not in names and not [n for n in names if envguard.is_credential_name(n)], names
+    if os.geteuid() == 0:
+        assert "ptrace 0" in out.splitlines() and "without CAP_SYS_PTRACE" in started, (out, started)
+    if jail.landlock_abi():
+        assert "Landlock" in started, started
+    code, out, _ = cb.run_confined([sys.executable, "-c", probe], stream=True)
+    assert code == 0 and "nnp 1" in capsys.readouterr().out.splitlines()
+
+
+def _gone(pid: int, wait: float = 10.0) -> bool:
+    """The process has exited (gone, or a zombie no one has reaped yet)."""
+    end = time.monotonic() + wait
+    while time.monotonic() < end:
+        try:
+            with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
+                if fh.read().rsplit(")", 1)[1].split()[0] == "Z":
+                    return True
+        except (FileNotFoundError, ProcessLookupError):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the launcher confines only on Linux")
+@pytest.mark.parametrize("mode", ["capture", "stream", "inherit"])
+def test_run_confined_kills_what_the_command_leaves_behind_and_enforces_its_timeout(tmp_path, capsys, mode):
+    """Nothing an installer starts outlives run_confined: helpers are killed when the command exits, and a command
+    (or a helper holding its output) that runs past ``timeout`` is killed with its group and reported as exit 124."""
+    kw = {"capture": mode == "capture", "stream": mode == "stream"}
+    pidfile = tmp_path / "helper.pid"
+    # exits at once, leaving a helper that would hold the output open for a minute
+    left = f"(sleep 60; echo late) & echo $! > {pidfile}; echo started"
+    t0 = time.monotonic()
+    code, out, started = cb.run_confined(["/bin/sh", "-c", left], timeout=30, **kw)
+    assert code == 0 and time.monotonic() - t0 < 15 and started
+    assert _gone(int(pidfile.read_text())), "a helper outlived run_confined"
+    printed = capsys.readouterr().out
+    assert ("started" in out) is (mode != "inherit") and ("started" in printed) is (mode == "stream")
+    pidfile.unlink()
+    stuck = f"sleep 60 & echo $! > {pidfile}; echo started; wait"
+    t0 = time.monotonic()
+    code, out, _ = cb.run_confined(["/bin/sh", "-c", stuck], timeout=1.5, **kw)
+    assert code == cb.EXIT_TIMEOUT and time.monotonic() - t0 < 15
+    assert "[run_confined: no exit after 1.5 s; its process group was killed]" in out
+    assert _gone(int(pidfile.read_text())), "a helper outlived the timeout"
+
+
+def test_run_confined_warns_when_the_child_could_read_the_kernels_secrets(monkeypatch, capsys):
+    """On a host where the launcher cannot shut the child out (no Landlock, the kernel's capabilities), the probe
+    finds this kernel's memory open: once council_env() has read secrets, that is said, not hidden."""
+    seen: list[dict] = []
+
+    @contextmanager
+    def fake_confined(cmd, **kw):
+        st = {"ptrace": "unchanged", "landlock": "", "errors": [],
+              "reach": [{"pid": os.getpid(), "mem": True, "environ": True, "cmdline": True}]}
+        seen.append(kw)
+        yield list(cmd), lambda: st, ()
+
+    monkeypatch.setattr(council_proc, "confined", fake_confined)
+    monkeypatch.setattr(cb, "_SECRETS_READ", False)
+    assert cb.run_confined([sys.executable, "-c", "pass"])[0] == 0
+    assert "WARNING" not in capsys.readouterr().out                      # no secrets read: nothing to reach
+    fake_colab(monkeypatch, secrets={"ANTHROPIC_API_KEY": j("sk-ant-", "x" * 30)})
+    env, status = cb.council_env(("ANTHROPIC_API_KEY",), base={})
+    assert status == {"ANTHROPIC_API_KEY": "loaded"} and cb._SECRETS_READ is True
+    assert cb.run_confined([sys.executable, "-c", "pass"])[0] == 0
+    out = capsys.readouterr().out
+    assert "WARNING: the child could open this kernel's memory, which holds the council's secrets" in out
+    assert [{k: v for k, v in kw.items() if k != "given"} for kw in seen] == [{"landlock": "any",
+                                                                              "no_new_privs": True}] * 2
+    assert all(envguard.split_given(kw["given"])[1] == [] for kw in seen)         # the child is given no key
+    assert cb._reach_warning({"reach": [{"pid": os.getpid(), "mem": False}]}) == ""
+    assert cb._reach_warning({"reach": [{"pid": os.getpid() + 1, "mem": True}]}) == ""
+
+
+def test_installers_refuse_to_start_once_the_kernel_has_read_the_secrets(monkeypatch, capsys):
+    """A re-run of the bootstrap cell after council_env() (a failed install, say) must not start pip or npm next
+    to the council's secrets: they are refused with the way out. The sign-in still runs (it is the CLI the council
+    itself runs, confined, and the kernel is not dumpable by then)."""
+    calls = []
+    monkeypatch.setattr(cb, "run_confined", lambda cmd, **kw: calls.append((cmd, kw)) or (0, "", "confined"))
+    monkeypatch.setattr(cb.shutil, "which", lambda name: f"/opt/bin/{name}")
+    assert cb.pip_install(["pkg-a"]) == 0 and cb.install_codex_cli(force=True) == "installed"
+    assert [kw["timeout"] for _, kw in calls] == [cb.INSTALL_TIMEOUT_S] * 2           # none runs unbounded
+    monkeypatch.setattr(cb, "_SECRETS_READ", True)
+    calls.clear()
+    assert cb.pip_install(["pkg-a"]) == 1
+    assert "not starting pip install: this kernel has already read the council's secrets" in capsys.readouterr().out
+    assert cb.install_codex_cli(force=True).startswith("not starting npm install: ")
+    assert "Restart the runtime" in cb.install_codex_cli(force=True) and calls == []
+    assert cb.install_codex_cli() == "already installed (force=True reinstalls)"
+    assert cb.pip_install([]) == 0
+    assert cb.codex_login() == 0 and calls == [(["/opt/bin/codex", "login", "--device-auth"],
+                                                {"stream": True, "timeout": cb.INSTALL_TIMEOUT_S})]
+
+
+COUNCIL_ENV_DUMPABLE = r'''
+import ctypes, json, sys, types
+sys.path.insert(0, sys.argv[1])
+libc = ctypes.CDLL(None, use_errno=True)
+seen = []
+userdata = types.ModuleType("google.colab.userdata")
+userdata.get = lambda name: seen.append(libc.prctl(3, 0, 0, 0, 0)) or "placeholder-secret-value"   # PR_GET_DUMPABLE
+colab = types.ModuleType("google.colab")
+colab.userdata = userdata
+google = types.ModuleType("google")
+google.colab = colab
+sys.modules.update({"google": google, "google.colab": colab, "google.colab.userdata": userdata})
+before = libc.prctl(3, 0, 0, 0, 0)
+from council import colab_bootstrap as cb
+env, status = cb.council_env(("ANTHROPIC_API_KEY",), base={})
+print(json.dumps({"before": before, "while_reading": seen, "status": status}))
+'''
+
+
+@needs_proc
+def test_the_kernel_is_not_dumpable_before_it_reads_a_secret(tmp_path):
+    """council_env() makes the kernel non-dumpable before userdata hands it the first secret: a child without
+    CAP_SYS_PTRACE (an installer, a sign-in) can then not open its memory, even where no Landlock domain is."""
+    script = tmp_path / "kernel.py"
+    script.write_text(COUNCIL_ENV_DUMPABLE, encoding="utf-8")
+    r = subprocess.run([sys.executable, "-I", str(script), str(REPO)], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout)
+    assert out == {"before": 1, "while_reading": [0], "status": {"ANTHROPIC_API_KEY": "loaded"}}, out
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="a subreaper is Linux's")
+@pytest.mark.parametrize("escape", ["setsid", "setsid-double-fork"])
+def test_run_confined_kills_and_reaps_a_helper_that_left_the_group(tmp_path, escape, monkeypatch):
+    """A helper that leaves the command's process group (setsid) escapes the group kill. While the command runs the
+    kernel is its subreaper, so the helper is handed to the kernel when its parent exits, then killed and reaped;
+    the kernel's subreaper setting is restored, and its other children are left alone: those from before the call,
+    even one with no_new_privs (known by the snapshot alone, when start times cannot tell); one started before the
+    call with no_new_privs and handed to the kernel during it (known by its start time); and one the kernel started
+    during the call, which lacks the launcher's no_new_privs."""
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def subreaper() -> int:
+        v = ctypes.c_int(-1)
+        assert libc.prctl(ctypes.c_int(37), ctypes.byref(v), ctypes.c_ulong(0), ctypes.c_ulong(0),
+                          ctypes.c_ulong(0)) == 0
+        return v.value
+    if cb._no_new_privs(os.getpid()):
+        pytest.skip("this process has no_new_privs: its children cannot be told from the command's by that flag")
+    pidfile, started = tmp_path / "helper.pid", tmp_path / "late.started"
+    inner = f"echo $$ > {pidfile}; exec sleep 60" if escape == "setsid" else f"sleep 60 & echo $! > {pidfile}"
+    script = (f"setsid /bin/sh -c '{inner}' & for i in $(seq 200); do [ -s {pidfile} ] && [ -e {started} ] && "
+              "break; sleep 0.05; done")
+    bystanders = [subprocess.Popen(["sleep", "30"]),          # children of the kernel from before the call
+                  subprocess.Popen(["sleep", "30"], preexec_fn=lambda: libc.prctl(  # PR_SET_NO_NEW_PRIVS
+                      ctypes.c_int(38), ctypes.c_ulong(1), ctypes.c_ulong(0), ctypes.c_ulong(0), ctypes.c_ulong(0)))]
+    # a grandchild with no_new_privs, started before the call; its parent exits during it, handing it to the kernel
+    parent = subprocess.Popen([sys.executable, "-c", "import ctypes, subprocess, sys\n"
+                               "ctypes.CDLL(None).prctl(38, 1, 0, 0, 0)\n"
+                               "print(subprocess.Popen(['sleep', '30']).pid, flush=True)\nsys.stdin.read()\n"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    orphan = int(parent.stdout.readline())
+    time.sleep(0.05)                                          # a few clock ticks before the command starts
+    late: list[subprocess.Popen] = []
+
+    def start_late() -> None:                                 # another child of the kernel, started mid-call
+        for _ in range(200):
+            if pidfile.exists() and pidfile.read_text().strip():
+                break
+            time.sleep(0.05)
+        late.append(subprocess.Popen(["sleep", "30"]))
+        parent.stdin.close()
+        parent.wait()
+        for _ in range(100):                                  # the orphan is handed to the kernel, the subreaper
+            if (cb._proc_stat(orphan) or ("", 0, 0))[1] == os.getpid():
+                break
+            time.sleep(0.05)
+        started.touch()
+    try:
+        before = subreaper()
+        starter = threading.Thread(target=start_late)
+        starter.start()
+        code, out, _ = cb.run_confined(["/bin/sh", "-c", script], timeout=30)
+        starter.join(10)
+        helper = int(pidfile.read_text())
+        assert code == 0 and subreaper() == before and late, out
+        assert not os.path.exists(f"/proc/{helper}"), "the helper outlived run_confined, or is an unreaped zombie"
+        assert cb._no_new_privs(bystanders[1].pid) and cb._no_new_privs(orphan) and not cb._no_new_privs(late[0].pid)
+        assert [b.poll() for b in bystanders + late] == [None, None, None]
+        assert (cb._proc_stat(orphan) or ("", 0, 0))[:2] == ("S", os.getpid())    # alive, and the kernel's
+        # where start times cannot tell (a 10 ms tick), the snapshot taken before the command alone keeps the
+        # kernel's own child with no_new_privs
+        monkeypatch.setattr(cb, "_start_ticks", lambda pid: 0)
+        assert cb.run_confined(["/bin/sh", "-c", "exit 0"], timeout=30)[0] == 0
+        assert bystanders[1].poll() is None
+    finally:
+        for b in bystanders + late:
+            b.kill()
+            b.wait()
+        with contextlib.suppress(ProcessLookupError, ChildProcessError):
+            os.kill(orphan, signal.SIGKILL)
+            os.waitpid(orphan, 0)
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="a subreaper is Linux's")
+def test_run_confined_kills_a_deep_escaped_tree_a_whole_tree_at_a_time(tmp_path):
+    """An installer can leave a long chain behind, each process the parent of the next, in a session of its own.
+    Killed one level per pass over /proc, the chain outlasts the sweep's five seconds; killed a whole tree at a
+    time, none of it is alive or unreaped when run_confined returns."""
+    if cb._no_new_privs(os.getpid()):
+        pytest.skip("this process has no_new_privs: its children cannot be told from the command's by that flag")
+    depth = 1500
+    mark = "3600." + str(int.from_bytes(os.urandom(4), "big"))     # sleep takes a fraction: each member's tag
+    chain, ready, pids = tmp_path / "chain.sh", tmp_path / "ready", tmp_path / "pids"
+    chain.write_text(f'echo $$ >> {pids}\nif [ "$1" -gt 0 ]; then /bin/sh {chain} $(($1 - 1)) & else touch {ready}; '
+                     f'fi\nexec sleep {mark}\n', encoding="utf-8")
+    script = (f"setsid /bin/sh {chain} {depth - 1} & for i in $(seq 1200); do [ -e {ready} ] && break; sleep 0.05; "
+              "done; echo installed")
+
+    def tagged() -> list[int]:
+        found = []
+        for name in os.listdir("/proc"):
+            with contextlib.suppress(OSError):
+                if name.isdigit() and mark.encode() in Path(f"/proc/{name}/cmdline").read_bytes():
+                    found.append(int(name))
+        return found
+    try:
+        code, out, _ = cb.run_confined(["/bin/sh", "-c", script], timeout=120)
+        assert code == 0 and ready.exists() and "installed" in out, out[-2000:]
+        members = [int(x) for x in pids.read_text().split()]
+        assert len(members) == depth
+        assert tagged() == [], "members of the escaped chain outlived run_confined"
+        unreaped = [p for p in members if (cb._proc_stat(p) or ("", 0, 0))[:2] == ("Z", os.getpid())]
+        assert unreaped == [], f"{len(unreaped)} members are zombies run_confined did not reap"
+    finally:
+        for pid in tagged():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        if pids.exists():
+            for pid in (int(x) for x in pids.read_text().split()):
+                with contextlib.suppress(ChildProcessError):
+                    os.waitpid(pid, os.WNOHANG)
+
+
+def test_the_sweep_takes_only_what_started_below_an_escaped_helper():
+    """The sweep kills a whole tree under each escaped helper (pid -> (parent pid, start ticks), read from /proc
+    one process at a time). A process whose recorded parent pid has since gone to a newer process started before
+    that process, so it is no child of it and is left alone; children started in the same tick are taken."""
+    table = {500: (1, 900), 501: (500, 900), 502: (501, 950), 600: (500, 40), 601: (600, 41), 700: (1, 10)}
+    assert cb._tree(table, [500]) == {500: 900, 501: 900, 502: 950}
+    assert cb._tree(table, [502, 999]) == {502: 950}
+    assert cb._tree(table, []) == {}
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="a subreaper is Linux's")
+def test_run_confined_reaps_a_killed_helper_that_is_slow_to_exit(tmp_path, monkeypatch):
+    """A killed process can take a while to exit (a large address space to tear down, a wait the kernel must
+    finish first): the sweep keeps reaping what it killed until all of it is reaped, however quiet /proc is
+    meanwhile. Here waitpid reports the helper still running for its first 20 polls."""
+    if cb._no_new_privs(os.getpid()):
+        pytest.skip("this process has no_new_privs: its children cannot be told from the command's by that flag")
+    pidfile = tmp_path / "helper.pid"
+    script = (f"setsid /bin/sh -c 'echo $$ > {pidfile}; exec sleep 60' & for i in $(seq 200); do [ -s {pidfile} ] "
+              "&& break; sleep 0.05; done")
+    real, polls = os.waitpid, collections.Counter()
+
+    def slow(pid: int, flags: int):
+        if flags == os.WNOHANG and pidfile.exists() and str(pid) == pidfile.read_text().strip() and polls[pid] < 20:
+            polls[pid] += 1
+            return 0, 0
+        return real(pid, flags)
+    monkeypatch.setattr(os, "waitpid", slow)
+    code, out, _ = cb.run_confined(["/bin/sh", "-c", script], timeout=30)
+    helper = int(pidfile.read_text())
+    try:
+        assert code == 0 and polls[helper] == 20, (out, polls)
+        assert not os.path.exists(f"/proc/{helper}"), "the helper outlived run_confined, or is an unreaped zombie"
+    finally:
+        with contextlib.suppress(ProcessLookupError, ChildProcessError):
+            os.kill(helper, signal.SIGKILL)
+            real(helper, 0)
+
+
+def test_run_confined_warns_even_when_the_call_is_interrupted(monkeypatch, capsys):
+    """An interrupt (the stop button) while the command runs still kills it, and the warning about the kernel's
+    memory, if any, is printed before the interrupt goes on."""
+    @contextmanager
+    def fake_confined(cmd, **kw):
+        st = {"ptrace": "unchanged", "landlock": "", "errors": [],
+              "reach": [{"pid": os.getpid(), "mem": True, "environ": True, "cmdline": True}]}
+        yield list(cmd), lambda: st, ()
+
+    class Interrupted(subprocess.Popen):
+        calls = 0
+
+        def wait(self, timeout=None):
+            Interrupted.calls += 1
+            if Interrupted.calls == 1:
+                raise KeyboardInterrupt
+            return super().wait(timeout)
+
+    monkeypatch.setattr(council_proc, "confined", fake_confined)
+    monkeypatch.setattr(cb.subprocess, "Popen", Interrupted)
+    monkeypatch.setattr(cb, "_SECRETS_READ", True)
+    with pytest.raises(KeyboardInterrupt):
+        cb.run_confined([sys.executable, "-c", "import time; time.sleep(60)"])
+    assert "WARNING: the child could open this kernel's memory" in capsys.readouterr().out
+
+
+def test_doctor_shows_how_the_suite_and_the_reviewer_clis_start(monkeypatch):
+    monkeypatch.setitem(sys.modules, "google.colab", None)
+    st = cb.tool_status({"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/nonexistent"})
+    assert "child launcher" not in st
+    for key in ("suite launcher", "CLI launcher"):
+        assert st[key] and not st[key].startswith("launcher failed"), st
+    if sys.platform.startswith("linux") and os.geteuid() == 0:
+        assert "without CAP_SYS_PTRACE" in st["suite launcher"] and "without CAP_SYS_PTRACE" in st["CLI launcher"]
+        if jail.landlock_abi() >= 6:
+            assert "Landlock signal scope" in st["CLI launcher"] and "Landlock" in st["suite launcher"], st
 
 
 @pytest.mark.parametrize("args", [["--collect-only", "-q", "tests"], ["-q", "-k", "skip_me_not", "tests"]])
@@ -2025,8 +3953,12 @@ def test_stage0_warnings_rule_out_the_fast_path(make_project):
     assert res.path == "escalated" and res.exit_code == 0
     assert any("artifact_integrity WARN" in r for r in res.record["escalation"]["reasons"])
     dirty = s0.Stage0Report("routine")
-    dirty.add(s0.CheckResult("artifact_integrity", "WARN", "dirty tree", data={"git_head": "abc"}))
+    dirty.add(s0.CheckResult("artifact_integrity", "WARN", "dirty tree", data={"git_head": "abc", "git_compared": True}))
     assert runner.stage0_fast_path_warnings(dirty) == []
+    uncompared = s0.Stage0Report("routine")            # HEAD found, but the staged files were never compared with it
+    uncompared.add(s0.CheckResult("artifact_integrity", "WARN", "no compare",
+                                  data={"git_head": "abc", "git_compared": False}))
+    assert runner.stage0_fast_path_warnings(uncompared) == ["Stage 0 artifact_integrity WARN: no compare"]
     unguarded = s0.Stage0Report("routine")
     unguarded.add(s0.CheckResult("holdout_guard", "WARN", "no sealed hold-out declared"))
     assert runner.stage0_fast_path_warnings(unguarded) == [
@@ -2259,7 +4191,8 @@ def _hidden(text: str) -> str:
 def test_the_sandbox_child_runs_inside_the_kernel_jail(sandbox):
     r = sandbox.run("SELECT true")
     assert r.status == "confirmed" and r.settings["jail"].startswith("Landlock ABI ")
-    assert "seccomp" in r.settings["jail"] and "no capabilities" in r.settings["jail"]
+    parts = r.settings["jail"].split(", ")                 # "no seccomp" and a seccomp error also say "seccomp"
+    assert parts[1:3] == ["seccomp", "no capabilities"] and "seccomp:" not in r.settings["jail"], r.settings
     assert DuckDBSandbox.jail_status().startswith("Landlock ABI")
 
 
@@ -2874,6 +4807,578 @@ def test_reviewer_clis_get_an_allow_listed_environment():
     env["COUNCIL_AGY_ENV"] = "MODEL_PROXY_API_KEY,ANTHROPIC_API_KEY"
     assert set(providers.child_env("codex", env)) == base | {"CODEX_API_KEY", "CODEX_HOME", "MY_FLAG"}
     assert set(providers.child_env("agy", env)) == base | {"GEMINI_API_KEY", "GOOGLE_API_KEY"}
+    # nor under another name: an alias listed in COUNCIL_<PROVIDER>_ENV that holds one of those keys stays behind
+    judge, gemini = j("sk-ant-api03-", "J" * 30), j("AIza", "G" * 35)
+    env.update(ANTHROPIC_API_KEY=judge, GEMINI_API_KEY=gemini, CLAUDE_KEY=judge, MY_GEMINI=gemini,
+               MY_OWN=j("own-", "o" * 20), COUNCIL_CODEX_ENV="MY_FLAG,CLAUDE_KEY,MY_GEMINI,MY_OWN")
+    assert set(providers.child_env("codex", env)) == base | {"CODEX_API_KEY", "CODEX_HOME", "MY_FLAG", "MY_OWN"}
+    # ... a key of 16 or more characters: a listed copy of a shorter one cannot be told from a setting, so it goes
+    # (the launch record names that key as a way, test_a_short_gateway_key_both_clis_are_handed_is_no_way_for_either)
+    for pw, goes in ((j("vault-", "123456789"), True), (j("vault-", "1234567890"), False)):    # 15 and 16 characters
+        env.update(COUNCIL_VAULT_PASSPHRASE=pw, VAULT_PW=pw, COUNCIL_CODEX_ENV="VAULT_PW,CLAUDE_KEY")
+        assert set(providers.child_env("codex", env)) == (
+            base | {"CODEX_API_KEY", "CODEX_HOME"} | ({"VAULT_PW"} if goes else set())), len(pw)
+    # only keys count: the other CLI's project name under another name is no secret
+    env.update(GOOGLE_CLOUD_PROJECT="pm-maker-research-2026", MY_PROJECT="pm-maker-research-2026",
+               COUNCIL_CODEX_ENV="MY_PROJECT,GOOGLE_CLOUD_PROJECT")
+    assert set(providers.child_env("codex", env)) == base | {"CODEX_API_KEY", "CODEX_HOME", "MY_PROJECT"}
+    # one gateway key for both CLIs: each still gets its own variable, never the other's
+    gateway = j("gw-", "w" * 30)
+    env.update(CODEX_API_KEY=gateway, GEMINI_API_KEY=gateway, COUNCIL_CODEX_ENV="", COUNCIL_AGY_ENV="")
+    assert providers.child_env("codex", env)["CODEX_API_KEY"] == gateway
+    assert providers.child_env("agy", env)["GEMINI_API_KEY"] == gateway
+    assert "GEMINI_API_KEY" not in providers.child_env("codex", env)
+    # LC_* is for locale settings: one named like a credential (ssh's SendEnv LC_* forwards a token that way), or
+    # holding any key the council holds, stays behind; so does the copy of a CLI's own key
+    token = j("ghp_", "T" * 36)
+    env.update(GITHUB_TOKEN=token, LC_GITHUB_TOKEN=j("ghp_", "U" * 36), LC_GH=token, LC_PASSWORD="hunter2",
+               LC_GATEWAY=gateway, LC_TERMINAL="iTerm2", LC_TIME="en_GB.UTF-8")
+    for p in ("codex", "agy"):
+        got = set(providers.child_env(p, env))
+        assert {"LC_ALL", "LC_TERMINAL", "LC_TIME"} <= got, p
+        assert not {"LC_GITHUB_TOKEN", "LC_GH", "LC_PASSWORD", "LC_GATEWAY", "GITHUB_TOKEN"} & got, p
+    # at any length: a short vault passphrase is still one of the council's keys, and its LC_* copy stays behind
+    short = j("vault-", "12345")
+    env.update(COUNCIL_VAULT_PASSPHRASE=short, LC_VAULT=short)
+    assert envguard.is_secret("COUNCIL_VAULT_PASSPHRASE", short) and short not in envguard.key_values({"x": short})
+    for p in ("codex", "agy"):
+        got = providers.child_env(p, env)
+        assert "LC_VAULT" not in got and "COUNCIL_VAULT_PASSPHRASE" not in got and got["LC_TIME"] == "en_GB.UTF-8"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the launcher reports on Linux only")
+def test_a_reviewer_cli_counts_its_own_key_as_given_and_no_other(tmp_path, monkeypatch):
+    """Each reviewer CLI is handed its own key on purpose, so its launch record counts that key as given (no reach
+    to it is worth a note); every other key the council holds still counts."""
+    seen: list[dict] = []
+    real = providers.confined
+
+    @contextmanager
+    def spy(cmd, **kw):
+        with real(cmd, **kw) as (full, status, fds):
+            yield full, status, fds
+            seen.append(status())
+    monkeypatch.setattr(providers, "confined", spy)
+    monkeypatch.setenv("GEMINI_API_KEY", j("AIza", "G" * 35))
+    monkeypatch.setenv("CODEX_API_KEY", j("sk-codex-", "C" * 30))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", j("sk-ant-api03-", "J" * 30))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-login"))
+    token = j("ghp_", "T" * 36)                         # a key of the user's, forwarded the SendEnv LC_* way too
+    monkeypatch.setenv("GITHUB_TOKEN", token)
+    monkeypatch.setenv("LC_GH", token)
+    monkeypatch.setenv("LC_GITHUB_TOKEN", j("ghp_", "U" * 36))
+    prompt = prompts.ReviewPrompt("S" * 10, "U" * 10)
+    providers.AgyBackend(str(write_exe(tmp_path / "a" / "agy", FAKE_AGY))).complete(prompt, schema={}, timeout_s=30)
+    providers.CodexBackend(str(write_exe(tmp_path / "c" / "codex", FAKE_CODEX))).complete(prompt, schema={},
+                                                                                          timeout_s=30)
+    agy, codex = seen
+    mine = ["GITHUB_TOKEN", "LC_GITHUB_TOKEN"]          # LC_GH holds GITHUB_TOKEN's value: one key, two names
+    assert (agy["given"], agy["keys"]) == (["GEMINI_API_KEY"], sorted(["ANTHROPIC_API_KEY", "CODEX_API_KEY", *mine]))
+    assert (codex["given"], codex["keys"]) == (["CODEX_API_KEY"], sorted(["ANTHROPIC_API_KEY", "GEMINI_API_KEY",
+                                                                          *mine]))
+
+
+def _launch_record(monkeypatch, backend) -> tuple[dict, providers.Reply]:
+    """A reviewer CLI's launch status (:func:`council.proc.confined`) and reply: ``backend``, a real
+    :class:`~council.providers.AgyBackend` or :class:`~council.providers.CodexBackend` on a fake CLI, started
+    through the launcher."""
+    seen: list[dict] = []
+    real = providers.confined
+
+    @contextmanager
+    def spy(cmd, **kw):
+        with real(cmd, **kw) as (full, status, fds):
+            yield full, status, fds
+            seen.append(status())
+    with monkeypatch.context() as m:
+        m.setattr(providers, "confined", spy)
+        reply = backend.complete(prompts.ReviewPrompt("S" * 10, "U" * 10), schema={}, timeout_s=30)
+    assert len(seen) == 1
+    return seen[0], reply
+
+
+def _short_ways(reply) -> list[str]:
+    return [w.split(":")[0] for w in reply.meta.get("keys_within_reach") or [] if ": shorter than 16" in w]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the launcher reports on Linux only")
+def test_a_short_gateway_key_both_clis_are_handed_is_no_way_for_either(tmp_path, monkeypatch):
+    """One gateway key shorter than 16 characters (a local proxy's master key) in both CODEX_API_KEY and
+    GEMINI_API_KEY: each CLI is handed it under its own name, so the other CLI's variable, which holds the same
+    value, leads to nothing the CLI lacks. Each CLI's launch counts both names as given, so no way to the other
+    name is worked out, not even through the process above the council that holds both, and neither record names
+    it. A short key neither CLI is handed (the vault passphrase) still counts for both, and so does another short
+    key in the other CLI's variable, or the gateway key for codex on a ChatGPT sign-in, which is handed neither."""
+    gateway = j("gw-", "12345678")                      # 11 characters
+    vault = j("vault-", "123456")
+    held = {"CODEX_API_KEY": gateway, "GEMINI_API_KEY": gateway, "COUNCIL_VAULT_PASSPHRASE": vault}
+    for name, value in held.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-login"))
+    monkeypatch.setattr(envguard, "STATUS", dict(envguard.guard_process(), exposed=[]))
+    assert envguard.split_given({"CODEX_API_KEY": gateway, "LC_GW": gateway}, held) == (
+        {"COUNCIL_VAULT_PASSPHRASE": vault}, ["CODEX_API_KEY", "GEMINI_API_KEY"])
+    assert envguard.split_given({"LC_GW": gateway}, held) == (held, [])     # a short copy alone is no key handed
+    assert envguard.split_given({"MY_TOKEN": vault}, held) == (held, [])    # ... under a credential's name too
+    # any key handed under its own name, GOOGLE_API_KEY as well as the two above
+    assert envguard.split_given({"GOOGLE_API_KEY": gateway}, {"GOOGLE_API_KEY": gateway, "CODEX_API_KEY": gateway}
+                                ) == ({}, ["CODEX_API_KEY", "GOOGLE_API_KEY"])
+    part = {"CODEX_API_KEY": gateway, "COUNCIL_VAULT_PASSPHRASE": gateway[:6]}    # a key cut from a handed one
+    assert envguard.split_given({"CODEX_API_KEY": gateway}, part) == (
+        {"COUNCIL_VAULT_PASSPHRASE": gateway[:6]}, ["CODEX_API_KEY"])
+    # the process above the council was started with all three in its environment block (a wrapper script)
+    parent, read = os.getppid(), envguard._read_proc
+    block = b"".join(f"{n}={v}".encode() + b"\0" for n, v in held.items())
+    monkeypatch.setattr(envguard, "_read_proc",
+                        lambda pid, what: block if (pid, what) == (parent, "environ") else read(pid, what))
+    agy = providers.AgyBackend(str(write_exe(tmp_path / "a" / "agy", FAKE_AGY)))
+    codex = providers.CodexBackend(str(write_exe(tmp_path / "c" / "codex", FAKE_CODEX)), auth="api-key")
+    for backend in (agy, codex):
+        status, reply = _launch_record(monkeypatch, backend)
+        assert (status["given"], status["keys"]) == (["CODEX_API_KEY", "GEMINI_API_KEY"],
+                                                     ["COUNCIL_VAULT_PASSPHRASE"]), status
+        assert [h["environ"] for h in status["holders"] if h["pid"] == parent] == [["COUNCIL_VAULT_PASSPHRASE"]]
+        ways = reply.meta.get("keys_within_reach") or []
+        assert not [w for w in ways if "CODEX_API_KEY" in w or "GEMINI_API_KEY" in w], ways
+        assert _short_ways(reply) == ["COUNCIL_VAULT_PASSPHRASE"], ways
+    monkeypatch.setattr(envguard, "_read_proc", read)
+    # another short key in the other CLI's variable: each CLI is handed only its own, so the other one counts
+    other = j("gw-", "87654321")
+    monkeypatch.setenv("GEMINI_API_KEY", other)
+    (agy_status, agy_reply), (codex_status, codex_reply) = (_launch_record(monkeypatch, b) for b in (agy, codex))
+    assert (agy_status["given"], agy_status["keys"]) == (["GEMINI_API_KEY"],
+                                                         ["CODEX_API_KEY", "COUNCIL_VAULT_PASSPHRASE"])
+    assert (codex_status["given"], codex_status["keys"]) == (["CODEX_API_KEY"],
+                                                             ["COUNCIL_VAULT_PASSPHRASE", "GEMINI_API_KEY"])
+    assert _short_ways(agy_reply) == ["CODEX_API_KEY", "COUNCIL_VAULT_PASSPHRASE"]
+    assert _short_ways(codex_reply) == ["COUNCIL_VAULT_PASSPHRASE", "GEMINI_API_KEY"]
+    # codex on a stored ChatGPT sign-in is handed no CODEX_API_KEY, so the gateway key counts under both names
+    monkeypatch.setenv("GEMINI_API_KEY", gateway)
+    login = tmp_path / "login"
+    login.mkdir()
+    (login / "auth.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", str(login))
+    status, reply = _launch_record(monkeypatch, providers.CodexBackend(codex.executable))     # auth auto
+    assert reply.meta["auth"] == "chatgpt" and json.loads(
+        (Path(codex.executable).parent / "codex-log.json").read_text(encoding="utf-8"))["codex_api_key"] is None
+    assert (status["given"], status["keys"]) == ([], ["CODEX_API_KEY", "COUNCIL_VAULT_PASSPHRASE", "GEMINI_API_KEY"])
+    assert _short_ways(reply) == ["CODEX_API_KEY", "COUNCIL_VAULT_PASSPHRASE", "GEMINI_API_KEY"]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the launcher reports on Linux only")
+def test_a_cli_whose_own_key_is_the_judges_key_is_recorded_as_handed_it(tmp_path, monkeypatch):
+    """One key for the judge and both reviewer CLIs: each CLI gets its own variable all the same, so it holds the
+    judge's key. Its reply records that under ``council_keys_given``, and READ.md's isolation line says so instead
+    of only "no judge key". With a key of its own, a CLI's reply records nothing of the kind."""
+    one = j("sk-shared-", "S" * 30)
+    for name in ("ANTHROPIC_API_KEY", "CODEX_API_KEY", "GEMINI_API_KEY"):
+        monkeypatch.setenv(name, one)
+    monkeypatch.delenv("COUNCIL_VAULT_PASSPHRASE", raising=False)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-login"))
+    agy = providers.AgyBackend(str(write_exe(tmp_path / "a" / "agy", FAKE_AGY)))
+    codex_exe = write_exe(tmp_path / "c" / "codex", FAKE_CODEX)
+    codex = providers.CodexBackend(str(codex_exe), auth="api-key")
+    for backend in (agy, codex):
+        status, reply = _launch_record(monkeypatch, backend)
+        assert status["given"] == ["ANTHROPIC_API_KEY", "CODEX_API_KEY", "GEMINI_API_KEY"], status
+        assert reply.meta["council_keys_given"] == ["ANTHROPIC_API_KEY"], reply.meta
+    # codex on a ChatGPT sign-in is handed no CODEX_API_KEY, so it gets none of them
+    login = tmp_path / "login"
+    login.mkdir()
+    (login / "auth.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", str(login))
+    for auth in ("auto", "chatgpt"):
+        status, reply = _launch_record(monkeypatch, providers.CodexBackend(str(codex_exe), auth=auth))
+        assert reply.meta["auth"] == "chatgpt" and status["given"] == [], (auth, status, reply.meta)
+        assert "council_keys_given" not in reply.meta, (auth, reply.meta)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-login"))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", j("sk-ant-api03-", "J" * 30))
+    for backend in (agy, codex):
+        assert "council_keys_given" not in _launch_record(monkeypatch, backend)[1].meta
+    # the vault passphrase and Colab's token count the same way: agy's own key holds one of them, codex's does not
+    for name in ("COUNCIL_VAULT_PASSPHRASE", "MODEL_PROXY_API_KEY"):
+        monkeypatch.setenv("COUNCIL_VAULT_PASSPHRASE", j("vault-", "V" * 30))
+        monkeypatch.setenv("MODEL_PROXY_API_KEY", j("colab-", "M" * 30))
+        monkeypatch.setenv(name, j("AIza", "K" * 35))
+        monkeypatch.setenv("GEMINI_API_KEY", j("AIza", "K" * 35))
+        assert _launch_record(monkeypatch, agy)[1].meta["council_keys_given"] == [name]
+        assert "council_keys_given" not in _launch_record(monkeypatch, codex)[1].meta
+    rec = {"verdict": "PASS", "exit_code": 0, "path": "fast", "gate": "routine",
+           "council": {"version": "t", "schema": "t", "prompts": "t", "rubric_sha256": "0" * 64},
+           "bundle": {"title": "t", "required_metrics": []},
+           "reviews": {"Reviewer_Alpha": {"calls": [{"backend": "agy", "model": "m", "ok": True, "meta": {}}]},
+                       "Reviewer_Beta": {"calls": [{"backend": "codex", "model": "m", "ok": True,
+                                                    "meta": {"council_keys_given": ["ANTHROPIC_API_KEY"]}}]}}}
+    (isolation,) = [ln for ln in runner.render_read_md(rec).splitlines() if ln.startswith("- reviewer isolation: ")]
+    assert isolation.endswith("Stage 0's guard on every byte sent; Reviewer_Beta call 1 was handed the value of "
+                              "`ANTHROPIC_API_KEY` all the same, as its own key (`council_keys_given` in READ.json)")
+    assert "no Colab token); no reviewer CLI started; codex's" in isolation, isolation     # no call records a launch
+    rec["reviews"]["Reviewer_Beta"]["calls"][0]["meta"]["council_keys_given"] = ["X`|<img src=x>"]
+    (isolation,) = [ln for ln in runner.render_read_md(rec).splitlines() if ln.startswith("- reviewer isolation: ")]
+    assert "the value of `X'\\|<img src=x>` all the same" in isolation
+    # every call is named, a repair call too
+    rec["reviews"]["Reviewer_Beta"]["calls"] = [
+        {"backend": "codex", "model": "m", "ok": True, "meta": {}},
+        {"backend": "codex", "model": "m", "ok": True,
+         "meta": {"council_keys_given": ["ANTHROPIC_API_KEY"], "keys_within_reach": ["w"]}}]
+    (isolation,) = [ln for ln in runner.render_read_md(rec).splitlines() if ln.startswith("- reviewer isolation: ")]
+    assert isolation.endswith("Stage 0's guard on every byte sent; Reviewer_Beta call 2 was handed the value of "
+                              "`ANTHROPIC_API_KEY` all the same, as its own key (`council_keys_given` in READ.json); "
+                              "a way to the council's keys stayed open for Reviewer_Beta call 2 (`keys_within_reach` "
+                              "in READ.json)"), isolation
+
+
+# Reviewer CLIs whose output is not UTF-8, or whose last message cannot be read.
+GARBLED_CODEX = """
+    import sys
+    sys.stdin.read()
+    argv = sys.argv[1:]
+    with open(argv[argv.index("-o") + 1], "wb") as fh:
+        fh.write(b'{"verdict": "PASS", "note": "\\xff"}')
+"""
+GARBLED_AGY = """
+    import sys
+    sys.stdout.buffer.write(b"\\xff review\\n")
+"""
+DIRECTORY_FOR_LAST_MESSAGE = """
+    import os, sys
+    sys.stdin.read()
+    argv = sys.argv[1:]
+    os.mkdir(argv[argv.index("-o") + 1])
+"""
+LINK_FOR_LAST_MESSAGE = """
+    import os, sys
+    sys.stdin.read()
+    argv = sys.argv[1:]
+    out = argv[argv.index("-o") + 1]
+    with open(out + ".real", "w", encoding="utf-8") as fh:
+        fh.write('{"verdict": "PASS"}')
+    os.symlink(os.path.basename(out) + ".real", out)        # a link, even to a reply, is not followed
+"""
+FIFO_FOR_LAST_MESSAGE = """
+    import os, sys
+    sys.stdin.read()
+    argv = sys.argv[1:]
+    out = argv[argv.index("-o") + 1]
+    os.mkfifo(out)
+    with open(os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "fifo-path"), "w", encoding="utf-8") as fh:
+        fh.write(out)
+"""
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the launcher reports on Linux only")
+def test_a_cli_call_that_fails_after_it_started_keeps_how_it_started(tmp_path, monkeypatch):
+    """A reviewer CLI that fails once it has been launched (a non-zero exit, no output, a timeout, under a pty or
+    not, a last message that cannot be read, anything else) still records how it started: its confinement, the ways
+    to the council's keys it left open and the council keys it was handed under its own key; READ.md notes them as
+    for a call that returned a reply. Output that is not UTF-8 is replaced, not a failure. The handed keys are
+    worked out before the launch, so they are recorded where the launcher cannot run too, as are the keys that
+    count."""
+    one = j("sk-shared-", "S" * 30)
+    for name in ("ANTHROPIC_API_KEY", "CODEX_API_KEY", "GEMINI_API_KEY"):
+        monkeypatch.setenv(name, one)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.setenv("COUNCIL_VAULT_PASSPHRASE", j("vault-", "123456"))     # short: a way to it stays open
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-login"))
+    failing = write_exe(tmp_path / "f" / "codex", FAKE_CODEX)
+    (failing.parent / "FAIL").write_text("", encoding="utf-8")                  # exits 1, as on a 401
+    hangs = write_exe(tmp_path / "h" / "codex", FAKE_CODEX_HANGS)
+    empty = write_exe(tmp_path / "e" / "codex", "import sys\nsys.stdin.read()\n")    # exits 0, writes nothing
+    quota = write_exe(tmp_path / "q" / "agy", "import sys\nprint('quota exceeded')\nsys.exit(3)\n")
+    silent = write_exe(tmp_path / "s" / "agy", FAKE_AGY)                         # prints nothing without a tty
+    cases = [(providers.CodexBackend(str(failing), auth="api-key"), 30, "codex exec exited with status 1"),
+             (providers.CodexBackend(str(hangs), auth="api-key"), 2, "codex exec timed out"),
+             (providers.CodexBackend(str(empty), auth="api-key"), 30, "codex exec produced no final message"),
+             (providers.AgyBackend(str(quota)), 30, "agy exited with status 3"),
+             (providers.AgyBackend(str(silent), use_pty=False), 30, "agy produced no output"),
+             (providers.AgyBackend(str(hangs)), 2, "agy timed out"),
+             (providers.AgyBackend(str(hangs), use_pty=False), 2, "agy timed out"),
+             (providers.CodexBackend(str(write_exe(tmp_path / "d" / "codex", DIRECTORY_FOR_LAST_MESSAGE)),
+                                     auth="api-key"), 30,
+              "codex exec's last message could not be read: IsADirectoryError"),
+             (providers.CodexBackend(str(write_exe(tmp_path / "l" / "codex", LINK_FOR_LAST_MESSAGE)),
+                                     auth="api-key"), 30,
+              "codex exec's last message could not be read: OSError: [Errno 22] not a regular file"),
+             (providers.CodexBackend(str(write_exe(tmp_path / "b" / "codex", FAKE_CODEX)), auth="api-key",
+                                     max_output=8), 30,
+              "codex exec's last message could not be read: OSError: [Errno 27] larger than 8 bytes")]
+    prompt = prompts.ReviewPrompt("S" * 10, "U" * 10)
+
+    def launched(r: providers.CallResult, what: str) -> None:     # the record of a CLI the launcher started
+        assert r.meta["council_keys_given"] == ["ANTHROPIC_API_KEY"], (what, r.meta)
+        assert r.meta["confinement"] and r.meta["attempted"] is True, (what, r.meta)
+        assert "reported nothing" not in r.meta["confinement"] and "not confined" not in r.meta["confinement"]
+        if os.geteuid() == 0 and jail.landlock_abi() >= 6:
+            assert "Landlock signal scope" in r.meta["confinement"], (what, r.meta)
+        assert [w for w in r.meta["keys_within_reach"] if w.startswith("COUNCIL_VAULT_PASSPHRASE: shorter than 16")]
+        if r.backend == "codex":                    # its sign-in mode is kept as well
+            assert r.meta["auth"] == "api-key", (what, r.meta)
+
+    results = []
+    for backend, timeout_s, error in cases:
+        r = providers.invoke(backend, prompt, reviewer_id="Reviewer_Beta", schema={}, timeout_s=timeout_s)
+        assert not r.ok and error in r.error, r.error
+        launched(r, error)
+        results.append(r)
+    first = results[0]
+    assert (first.backend, first.meta["auth"]) == ("codex", "api-key")
+    assert [r.error for r in results if r.backend == "agy" and "timed out" in r.error] == [
+        "agy timed out after 2s"] * 2
+    # a FIFO left for the last message is not waited on
+    fifo = write_exe(tmp_path / "p" / "codex", FIFO_FOR_LAST_MESSAGE)
+    box: dict = {}
+    t = threading.Thread(target=lambda: box.update(r=providers.invoke(
+        providers.CodexBackend(str(fifo), auth="api-key"), prompt, reviewer_id="Reviewer_Beta", schema={},
+        timeout_s=30)), daemon=True)
+    t.start()
+    t.join(60)
+    if t.is_alive():                            # let the blocked read go, then fail
+        os.close(os.open((fifo.parent / "fifo-path").read_text(encoding="utf-8"), os.O_WRONLY | os.O_NONBLOCK))
+        t.join(30)
+        pytest.fail("a FIFO at codex's -o path blocked the call")
+    r = box["r"]
+    assert not r.ok and r.error.startswith(
+        "codex exec's last message could not be read: OSError: [Errno 22] not a regular file"), r.error
+    launched(r, r.error)
+    # whatever else goes wrong once the CLI was launched keeps the record too
+    ok = write_exe(tmp_path / "c" / "codex", FAKE_CODEX)
+    real_run = providers.run_group
+
+    def failing_run(exc: Exception):
+        def run(*args: object, **kwargs: object) -> subprocess.CompletedProcess:
+            real_run(*args, **kwargs)
+            raise exc
+        return run
+
+    def failing_cleaner(exc: Exception):
+        def clean(text: str) -> str:
+            raise exc
+        return clean
+
+    for exc, said in ((OSError(errno.EIO, "pipe lost"), "OSError: [Errno 5] pipe lost"),
+                      (RuntimeError("drain thread died"), "RuntimeError: drain thread died")):
+        with monkeypatch.context() as m:
+            m.setattr(providers, "run_group", failing_run(exc))
+            r = providers.invoke(providers.CodexBackend(str(ok), auth="api-key"), prompt,
+                                 reviewer_id="Reviewer_Beta", schema={}, timeout_s=30)
+        assert not r.ok and f"codex exec failed: {said}" in r.error, r.error
+        launched(r, r.error)
+    for exc, said in ((RuntimeError("cleaner broke"), "RuntimeError: cleaner broke"),
+                      (OSError(errno.EIO, "terminal lost"), "OSError: [Errno 5] terminal lost")):
+        with monkeypatch.context() as m:
+            m.setattr(providers, "clean_terminal_text", failing_cleaner(exc))
+            for use_pty in (True, False):
+                r = providers.invoke(providers.AgyBackend(str(silent), use_pty=use_pty), prompt,
+                                     reviewer_id="Reviewer_Alpha", schema={}, timeout_s=30)
+                assert not r.ok and f"agy failed: {said}" in r.error, (use_pty, r.error)
+                launched(r, r.error)
+    # bytes that are not UTF-8, in codex's last message or in agy's output without a pty, are replaced
+    for backend in (providers.CodexBackend(str(write_exe(tmp_path / "gc" / "codex", GARBLED_CODEX)), auth="api-key"),
+                    providers.AgyBackend(str(write_exe(tmp_path / "ga" / "agy", GARBLED_AGY)), use_pty=False)):
+        r = providers.invoke(backend, prompt, reviewer_id="Reviewer_Beta", schema={}, timeout_s=30)
+        assert r.ok and "\ufffd" in r.text, (backend.name, r.error, r.text)
+        launched(r, backend.name)
+    rec = {"verdict": "NEEDS_ESCALATION", "exit_code": 3, "path": "unresolved", "gate": "routine",
+           "council": {"version": "t", "schema": "t", "prompts": "t", "rubric_sha256": "0" * 64},
+           "bundle": {"title": "t", "required_metrics": []},
+           "reviews": {"Reviewer_Beta": {"calls": [first.to_dict()]}}}
+    md = runner.render_read_md(rec)
+    (isolation,) = [ln for ln in md.splitlines() if ln.startswith("- reviewer isolation: ")]
+    assert ("no Colab token); the line of each call whose CLI started says how it was confined (`started ...`); "
+            "codex's") in isolation, isolation
+    assert "; Reviewer_Beta call 1 was handed the value of `ANTHROPIC_API_KEY` all the same" in isolation
+    assert "a way to the council's keys stayed open for Reviewer_Beta call 1" in isolation
+    (line,) = [ln for ln in md.splitlines() if ln.startswith("- Reviewer_Beta call 1: ")]
+    assert "auth `api-key`, started " in line and "ok=False" in line
+    # where the launcher cannot run, the CLI starts unconfined; the handed key is still recorded, and the keys it
+    # was handed count as no way to them
+    monkeypatch.setattr(jail, "__file__", str(tmp_path / "missing" / "jail.py"))
+    handed = ("ANTHROPIC_API_KEY", "CODEX_API_KEY", "GEMINI_API_KEY")
+    status, reply = _launch_record(monkeypatch, providers.CodexBackend(str(ok), auth="api-key"))
+    assert status["errors"] == ["children are not confined on this platform"], status
+    assert status["given"] == list(handed) and "COUNCIL_VAULT_PASSPHRASE" in status["keys"], status
+    assert not set(handed) & set(status["keys"]), status
+    assert reply.meta["council_keys_given"] == ["ANTHROPIC_API_KEY"], reply.meta
+    assert not [w for w in reply.meta["keys_within_reach"] if any(n in w for n in handed)], reply.meta
+    assert reply.meta["confinement"] == "children are not confined on this platform", reply.meta
+    ways = reply.meta["keys_within_reach"]
+    assert [w for w in ways if w.startswith("memory (/proc/<pid>/mem): the child may hold CAP_SYS_PTRACE and is in "
+                                            "no Landlock domain")], ways
+    assert [w for w in ways if w.startswith("memory of ")
+            and w.endswith(": not checked, and the child is in no Landlock domain")], ways     # the shell above
+    # a short key the CLI gets under its own name is no way to the judge's copy of it either
+    short = j("k-", "12345678")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", short)
+    monkeypatch.setenv("CODEX_API_KEY", short)
+    status, reply = _launch_record(monkeypatch, providers.CodexBackend(str(ok), auth="api-key"))
+    assert status["given"] == ["ANTHROPIC_API_KEY", "CODEX_API_KEY"], status
+    assert reply.meta["council_keys_given"] == ["ANTHROPIC_API_KEY"], reply.meta
+    ways = reply.meta["keys_within_reach"]
+    assert not [w for w in ways if "ANTHROPIC_API_KEY" in w or "CODEX_API_KEY" in w], ways
+    assert [w for w in ways if w.startswith("COUNCIL_VAULT_PASSPHRASE: shorter than 16")], ways
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the launcher reports on Linux only")
+def test_a_cli_that_could_not_be_started_records_no_launch(tmp_path, monkeypatch):
+    """A reviewer CLI that never started (no pty device left, no process to be had) records no launch: no
+    confinement, no ways to the keys, no key handed; READ.md says no reviewer CLI started, and its scratch
+    directory is gone. A PermissionError before the launch still stops the run, as one before the call does."""
+    one = j("sk-shared-", "S" * 30)
+    for name in ("ANTHROPIC_API_KEY", "CODEX_API_KEY", "GEMINI_API_KEY"):
+        monkeypatch.setenv(name, one)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-login"))
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    agy = write_exe(tmp_path / "a" / "agy", FAKE_AGY)
+    codex = write_exe(tmp_path / "c" / "codex", FAKE_CODEX)
+    prompt = prompts.ReviewPrompt("S" * 10, "U" * 10)
+
+    def no_pty() -> tuple[int, int]:
+        raise OSError("out of pty devices")
+
+    def no_fork(*args: object, **kwargs: object) -> subprocess.Popen:
+        raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+
+    def denied() -> tuple[int, int]:
+        raise PermissionError(errno.EACCES, "Permission denied", "/dev/ptmx")
+
+    calls = []
+    for backend, patch, error in (
+            (providers.AgyBackend(str(agy)), (providers.pty, "openpty", no_pty), "OSError: out of pty devices"),
+            (providers.AgyBackend(str(agy), use_pty=False), (providers.subprocess, "Popen", no_fork),
+             "BlockingIOError: [Errno 11] Resource temporarily unavailable"),
+            (providers.CodexBackend(str(codex), auth="api-key"), (providers.subprocess, "Popen", no_fork),
+             "BlockingIOError: [Errno 11] Resource temporarily unavailable")):
+        with monkeypatch.context() as m:
+            m.setattr(*patch)
+            r = providers.invoke(backend, prompt, reviewer_id="Reviewer_Beta", schema={}, timeout_s=30)
+        assert (r.ok, r.error, r.meta) == (False, error, {"attempted": True}), (backend.name, r.error, r.meta)
+        calls.append(r.to_dict())
+    assert not (codex.parent / "codex-log.json").exists() and not list(scratch.iterdir())
+    rec = {"verdict": "NEEDS_ESCALATION", "exit_code": 3, "path": "unresolved", "gate": "routine",
+           "council": {"version": "t", "schema": "t", "prompts": "t", "rubric_sha256": "0" * 64},
+           "bundle": {"title": "t", "required_metrics": []},
+           "reviews": {"Reviewer_Beta": {"calls": calls}}}
+    (isolation,) = [ln for ln in runner.render_read_md(rec).splitlines() if ln.startswith("- reviewer isolation: ")]
+    assert "no Colab token); no reviewer CLI started; codex's" in isolation, isolation
+    assert "was handed the value" not in isolation and "stayed open" not in isolation, isolation
+    with monkeypatch.context() as m:
+        m.setattr(providers.pty, "openpty", denied)
+        with pytest.raises(PermissionError):
+            providers.invoke(providers.AgyBackend(str(agy)), prompt, reviewer_id="Reviewer_Alpha", schema={},
+                             timeout_s=30)
+
+
+DEEP_TREE_AGY = """
+    import os
+    for _ in range(1500):                   # deeper than Python 3.12's shutil.rmtree can walk
+        os.mkdir("d")
+        os.chdir("d")
+    print("review: fine")
+"""
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the launcher reports on Linux only")
+def test_what_a_cli_leaves_in_its_scratch_directory_costs_neither_the_call_nor_the_run(tmp_path, monkeypatch):
+    """A scratch directory that cannot be removed after a reviewer CLI call (a tree too deep to walk, a file the
+    CLI made immutable, a helper still writing there) stays behind: the call keeps its reply and its record, and
+    nothing is raised that would stop the run."""
+    # outside pytest's tree: were this test killed, pytest's own clean-up would meet the deep tree
+    scratch = Path(tempfile.mkdtemp(prefix="council-test-scratch-"))
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", j("sk-ant-api03-", "A" * 40))
+    monkeypatch.setenv("CODEX_API_KEY", j("sk-codex-", "C" * 40))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-login"))
+    prompt = prompts.ReviewPrompt("S" * 10, "U" * 10)
+    deep = providers.AgyBackend(str(write_exe(tmp_path / "a" / "agy", DEEP_TREE_AGY)), use_pty=False)
+    codex = providers.CodexBackend(str(write_exe(tmp_path / "c" / "codex", FAKE_CODEX)), auth="api-key")
+
+    def immutable(path: object, *args: object, **kwargs: object) -> None:       # as after chattr +i on a file
+        raise PermissionError(errno.EPERM, "Operation not permitted", str(path))
+
+    try:
+        r = providers.invoke(deep, prompt, reviewer_id="Reviewer_Alpha", schema={}, timeout_s=60)
+        assert r.ok and r.text.strip() == "review: fine", r.error
+        assert r.meta["confinement"] and "reported nothing" not in r.meta["confinement"], r.meta
+        with monkeypatch.context() as m:
+            m.setattr(shutil, "rmtree", immutable)
+            got = providers.run_parallel({"Reviewer_Alpha": (deep, prompt), "Reviewer_Beta": (codex, prompt)},
+                                         schema={}, timeout_s=60, lock_dir=None)
+        assert all(c.ok and c.meta["confinement"] for c in got.values()), {
+            k: (c.ok, c.error) for k, c in got.items()}
+        assert got["Reviewer_Beta"].text == '{"verdict": "PASS"}'
+    finally:        # deeper than shutil.rmtree, and so pytest's own clean-up, can walk
+        subprocess.run(["rm", "-rf", "--", str(scratch)], check=True, timeout=120)
+
+
+def test_a_cli_calls_scratch_directory_is_removed_when_the_call_ends(tmp_path, monkeypatch):
+    """Each reviewer CLI call removes its scratch directory itself when it ends, not whenever the object that made
+    it happens to be collected (an implicit clean-up, which warns, and which nothing promises to run soon)."""
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    made: list[tempfile.TemporaryDirectory] = []
+
+    class Held(tempfile.TemporaryDirectory):        # kept alive: no finalizer removes it in the call's stead
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)
+            made.append(self)
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", Held)
+    monkeypatch.setenv("CODEX_API_KEY", j("sk-codex-", "C" * 40))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-login"))
+    prompt = prompts.ReviewPrompt("S" * 10, "U" * 10)
+    calls = {"Reviewer_Alpha": providers.AgyBackend(str(write_exe(tmp_path / "a" / "agy", FAKE_AGY))),
+             "Reviewer_Beta": providers.CodexBackend(str(write_exe(tmp_path / "c" / "codex", FAKE_CODEX)),
+                                                     auth="api-key")}
+    for reviewer, backend in calls.items():
+        r = providers.invoke(backend, prompt, reviewer_id=reviewer, schema={}, timeout_s=60)
+        assert r.ok, (reviewer, r.error)
+    prefixes = {Path(t.name).name.split("-")[1] for t in made}
+    assert {"agy", "codex"} <= prefixes, sorted(t.name for t in made)
+    assert [t.name for t in made if os.path.exists(t.name)] == []
+    assert os.listdir(scratch) == []
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the launcher reports on Linux only")
+def test_agy_without_a_pty_reads_utf8_whatever_the_locale(tmp_path):
+    """agy's output read without a pty is UTF-8 under any locale, as under one: under an ASCII locale its UTF-8
+    comes back intact, and a byte that is not UTF-8 is replaced."""
+    exe = write_exe(tmp_path / "agy", """
+        import sys
+        sys.stdout.buffer.write("caf\\u00e9 \\u2713\\n".encode("utf-8") + b"\\xff tail\\n")
+    """)
+    code = textwrap.dedent(f"""
+        import locale, sys
+        sys.path.insert(0, {str(REPO)!r})
+        from council import prompts, providers
+        reply = providers.AgyBackend({str(exe)!r}, use_pty=False).complete(
+            prompts.ReviewPrompt("S", "U"), schema={{}}, timeout_s=60)
+        print(locale.getpreferredencoding(False))
+        print(ascii(reply.text))
+    """)
+    done = subprocess.run([sys.executable, "-X", "utf8=0", "-c", code], capture_output=True, text=True, timeout=120,
+                          env=dict(os.environ, LC_ALL="C", PYTHONCOERCECLOCALE="0", PYTHONUTF8="0"))
+    assert done.returncode == 0, done.stderr[-3000:]
+    encoding, text = done.stdout.splitlines()[-2:]
+    assert encoding.replace("-", "").lower() != "utf8", encoding        # the locale's encoding is not UTF-8
+    assert ascii("caf\u00e9 \u2713\n\ufffd tail")[1:-1] in text, text
+
+
+def test_a_short_key_counts_only_under_its_own_name():
+    """A key shorter than SECRET_MIN_LEN (a passphrase of ``1``) is matched by name only: by value it would name
+    every ``SHLVL=1``."""
+    key = j("sk-ant-api03-", "K" * 40)
+    env = {"COUNCIL_VAULT_PASSPHRASE": "1", "ANTHROPIC_API_KEY": key, "SHLVL": "1", "ALIAS": key, "PATH": "/bin"}
+    held = envguard.held_secrets(env)
+    assert held == {"COUNCIL_VAULT_PASSPHRASE": "1", "ANTHROPIC_API_KEY": key}
+    assert envguard.key_values(held) == {key}
+    assert envguard.without_credentials(env) == {"SHLVL": "1", "PATH": "/bin"}
+    assert envguard.split_given({"SHLVL": "1", "PATH": "/bin"}, held) == (held, [])
+    assert envguard.split_given({"COUNCIL_VAULT_PASSPHRASE": "1", "OTHER": key}, held) == (
+        {}, ["ANTHROPIC_API_KEY", "COUNCIL_VAULT_PASSPHRASE"])
 
 
 FAKE_CODEX_HANGS = """
@@ -2956,9 +5461,21 @@ REAL_CODEX = os.environ.get("COUNCIL_CODEX_BIN") or shutil.which("codex")
 
 @pytest.mark.skipif(not REAL_CODEX, reason="no real codex CLI (set COUNCIL_CODEX_BIN or put codex on PATH)")
 def test_codex_command_line_matches_the_real_cli(tmp_path):
+    """Checks the council's codex command line against the installed CLI's own help and configuration loader. The
+    CLI is started the way the council starts it (confined: no CAP_SYS_PTRACE, no_new_privs, a Landlock domain
+    where the kernel has one, no credential in its environment): in the notebook's self-test this is the
+    npm-installed codex, and the kernel running the suite may hold COUNCIL_ENV."""
+    started: list[dict] = []
+
+    def codex(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+        with council_proc.confined([REAL_CODEX, *args], no_new_privs=True) as (cmd, status, fds):
+            done = council_proc.run_group(cmd, timeout=60, pass_fds=fds,
+                                          env=env or {**envguard.without_credentials(), "NO_COLOR": "1"})
+            started.append(status())
+        return done
+
     def helptext(*args: str) -> str:
-        proc = subprocess.run([REAL_CODEX, *args, "--help"], capture_output=True, text=True, timeout=60,
-                              check=False, env={**os.environ, "NO_COLOR": "1"})
+        proc = codex(*args, "--help")
         assert proc.returncode == 0, proc.stderr
         return proc.stdout
 
@@ -2987,12 +5504,14 @@ def test_codex_command_line_matches_the_real_cli(tmp_path):
     env = dict(providers.child_env("codex"), NO_COLOR="1", CODEX_HOME=str(home))
     overrides = [x for i, a in enumerate(cmd) if a == "-c" for x in ("-c", cmd[i + 1])]
     assert len(overrides) == 4
-    ok = subprocess.run([REAL_CODEX, *overrides, "mcp", "list"], capture_output=True, text=True, timeout=60,
-                        env=env, check=False)
+    ok = codex(*overrides, "mcp", "list", env=env)
     assert ok.returncode == 0, ok.stderr
-    bad = subprocess.run([REAL_CODEX, "-c", 'shell_environment_policy.inherit="everything"', "mcp", "list"],
-                         capture_output=True, text=True, timeout=60, env=env, check=False)
+    bad = codex("-c", 'shell_environment_policy.inherit="everything"', "mcp", "list", env=env)
     assert bad.returncode != 0                            # the probe can tell a bad value from a good one
+    if sys.platform.startswith("linux"):
+        assert len(started) == 4 and all(st.get("no_new_privs") is True for st in started), started
+        if os.geteuid() == 0:
+            assert all(st.get("ptrace") in ("dropped", "not in the bounding set") for st in started), started
 
 
 def test_flock_is_exclusive_with_busy_and_timeout(tmp_path):
@@ -3214,6 +5733,97 @@ def test_an_unrequired_check_left_unverified_takes_the_fast_path_with_a_note(mak
     decision = md.split("## Decision", 1)[1].split("## Stage 0", 1)[0]
     assert "Notes:" in decision and note.format("Reviewer_Beta") in decision
     assert "Sent to the judge because:" not in decision
+
+
+class FailingJudge(providers.Backend):
+    """A judge with a key whose call fails after the prompt went out."""
+
+    name = "failing-judge"
+    model = None
+
+    def available(self):
+        return True, ""
+
+    def complete(self, prompt, *, schema, timeout_s):
+        raise providers.ProviderError("HTTP 529 overloaded")
+
+
+@pytest.mark.parametrize("judge", ["unavailable", "lock-busy", "failing", "no-connection", "refusal", "max_tokens"])
+def test_read_says_sent_to_the_judge_only_when_the_judge_answered(make_project, tmp_path, judge):
+    """Three headings: a call that came back, a call handed to the judge's backend that failed, and no call at
+    all (no key, or a provider lock that never freed). The provenance line says which, with the error; a reply
+    that came back refused or truncated keeps its served model and stop reason."""
+    import anthropic
+
+    p = make_project("iid")
+    bare = json.dumps(review(claims=[claim(domain="other", basis=[{"citation": "UNKNOWN", "application": "n/a"}])]))
+    backend = {"unavailable": lambda: demo.UnavailableJudge("routine"),
+               "lock-busy": FailingJudge, "failing": FailingJudge,
+               "no-connection": lambda: providers.AnthropicSynthesizer(client=FakeAnthropic(
+                   "{}", raise_exc=anthropic.APIConnectionError(request=_http_request()))),
+               "refusal": lambda: providers.AnthropicSynthesizer(client=FakeAnthropic("{}", stop_reason="refusal")),
+               "max_tokens": lambda: providers.AnthropicSynthesizer(client=FakeAnthropic("{}",
+                                                                                         stop_reason="max_tokens"))
+               }[judge]()
+    locks = tmp_path / "locks"
+    held = providers.FlockLock(locks / providers._lock_name(backend)).acquire() if judge == "lock-busy" else None
+    try:
+        res = runner.run_council(council_cfg(p, f"t-{judge}", lock_dir=locks, lock_timeout_s=0.3),
+                                 backends=stub_backends(lambda pr: bare, lambda pr: bare, backend), quiet=True)
+    finally:
+        if held is not None:
+            held.release()
+    assert (res.exit_code, res.verdict, res.path) == (3, "NEEDS_ESCALATION", "unresolved")
+    (call,) = res.record["escalation"]["calls"]
+    attempted = judge in ("failing", "no-connection", "refusal", "max_tokens")
+    came_back = judge in ("refusal", "max_tokens")
+    assert call["ok"] is False and call["meta"]["attempted"] is attempted
+    error = {"unavailable": "ANTHROPIC_API_KEY not found", "lock-busy": "lock busy: ",
+             "failing": "HTTP 529 overloaded", "no-connection": "could not reach the Anthropic API",
+             "refusal": "declined to adjudicate", "max_tokens": "truncated at max_tokens"}[judge]
+    assert error in call["error"]
+    assert (call["meta"].get("stop_reason"), bool(call["meta"].get("served_model"))) == (
+        (judge, True) if came_back else (None, False))
+    md = (res.run_dir / "READ.md").read_text(encoding="utf-8")
+    decision = md.split("## Decision", 1)[1].split("## Stage 0")[0]
+    headings = ("Sent to the judge because:", "Escalation needed because (the judge call failed):",
+                "Escalation needed because (judge not called):")
+    assert [h in decision for h in headings] == [False, attempted, not attempted]
+    assert ("- judge call failed: " in decision, "- judge not called: " in decision) == (attempted, not attempted)
+    (line,) = [ln for ln in md.splitlines() if ln.startswith("- judge call 1: ")]
+    assert ("served model `none (the call failed)`" in line) is (attempted and not came_back)
+    assert (f"served model `{call['meta'].get('served_model')}`, stop `{judge}`" in line) is came_back
+    assert ("not attempted (the prompt was never handed to the judge's backend)" in line) is (not attempted)
+    assert f"error: `{call['error'][:40]}" in line
+
+
+def test_read_keeps_file_names_and_error_text_it_did_not_write_inert():
+    """Staged file names (in the git note), a judge's error, the process guard's report and a launcher's report
+    reach READ.md as inert text: no raw HTML, image or link outside a code span."""
+    hostile = "<img src=x onerror=alert(1)>![b](http://e.example/x.png)"
+    rec = {"verdict": "NEEDS_ESCALATION", "exit_code": runner.EXIT_UNRESOLVED, "path": "unresolved",
+           "gate": "routine", "council": {"version": "t", "schema": "t", "prompts": "t", "rubric_sha256": "0" * 64},
+           "bundle": {"title": "t", "required_metrics": []},
+           "manifest": {"git": {"head": "a" * 40, "dirty_tracked_files": 1, "dirty": [hostile + ".py"]}},
+           "process_guard": hostile,
+           "reviews": {"Reviewer_Alpha": {"calls": [{"backend": "codex", "model": "m", "ok": True,
+                                                       "meta": {"confinement": hostile}}]}},
+           "escalation": {"model_for_gate": "m", "backend": "b", "reasons": ["r"],
+                          "calls": [{"ok": False, "error": hostile + " `x` |", "meta": {"attempted": True},
+                                     "elapsed_s": 0.1}]}}
+    read = runner.render_read_md(rec)
+    outside_code = re.sub(r"`[^`\n]*`", "", read)              # code spans render their content literally
+    assert "<img" not in outside_code and "![b](" not in outside_code
+    assert read.count("!\\[b\\]") == 3, read                   # the file name, the guard's and the launcher's report
+    assert f"error: `{hostile} 'x' \\|`" in read               # one code span: the backtick is gone
+    (isolation,) = [ln for ln in read.splitlines() if ln.startswith("- reviewer isolation: ")]
+    assert "stayed open" not in isolation
+    # a call that left a way to the council's keys open is named on the isolation line, not only in READ.json
+    rec["reviews"]["Reviewer_Beta"] = {"calls": [{"backend": "codex", "model": "m", "ok": True,
+                                                  "meta": {"keys_within_reach": [SHORT_KEY_WAY]}}]}
+    (isolation,) = [ln for ln in runner.render_read_md(rec).splitlines() if ln.startswith("- reviewer isolation: ")]
+    assert isolation.endswith("; a way to the council's keys stayed open for Reviewer_Beta call 1 "
+                              "(`keys_within_reach` in READ.json)"), isolation
 
 
 def test_an_evidence_free_pass_escalates_instead_of_passing(make_project):
@@ -4017,9 +6627,41 @@ def test_vault_wrong_passphrase_tampering_and_weak_passphrases(tmp_path):
     dest.write_bytes(bytes(blob))
     with pytest.raises(cb.VaultError, match="modified"):
         cb.unpack_oauth_vault(dest, home=tmp_path / "h2", passphrase=PW)
-    with pytest.raises(cb.VaultError, match="at least 12"):
-        cb.pack_oauth_vault(tmp_path / "w.enc", home=home, passphrase="short")
+    # 16 characters: a copy under another name counts as the key from that length on (envguard.key_values)
+    assert cb.VAULT_MIN_PASSPHRASE == envguard.SECRET_MIN_LEN == 16
+    for short in ("short", PW[:15]):
+        with pytest.raises(cb.VaultError, match="at least 16 characters to save a vault"):
+            cb.pack_oauth_vault(tmp_path / "w.enc", home=home, passphrase=short)
     assert not (tmp_path / "h1").exists() and not (tmp_path / "h2").exists()
+
+
+def test_a_vault_saved_under_the_former_minimum_opens_and_says_to_save_it_again(tmp_path, monkeypatch, capsys):
+    """The 16-character minimum is for saving a vault. One saved under the former 12-character minimum opens with
+    its passphrase, since decrypting checks it, and the API, the CLI and the notebook say to save it again."""
+    home = make_home(tmp_path)
+    old, dest = PW[:12], tmp_path / "old.enc"
+    monkeypatch.setattr(cb, "VAULT_MIN_PASSPHRASE", 12)        # as the code before this minimum packed it
+    cb.pack_oauth_vault(dest, home=home, passphrase=old)
+    monkeypatch.setattr(cb, "VAULT_MIN_PASSPHRASE", 16)
+    with pytest.raises(cb.VaultError, match="at least 16 characters to save a vault"):
+        cb.pack_oauth_vault(tmp_path / "new.enc", home=home, passphrase=old)
+    note = cb.vault_passphrase_note(old)
+    assert note == ("this vault's passphrase is shorter than 16 characters: set a COUNCIL_VAULT_PASSPHRASE of 16 or "
+                    "more and save the vault again (vault pack, or the notebook's last cell) to re-encrypt it")
+    assert sorted(m["name"] for m in cb.inspect_oauth_vault(dest, passphrase=old) if m["type"] == "file") == RESTORED
+    rep = cb.unpack_oauth_vault(dest, home=tmp_path / "r", passphrase=old)
+    assert sorted(rep["restored"]) == RESTORED and rep["passphrase_note"] == note
+    monkeypatch.setenv("COUNCIL_VAULT_PASSPHRASE", old)        # the CLI reads it as the notebook reads its secret
+    assert runner.main(["vault", "unpack", "--src", str(dest), "--home", str(tmp_path / "r2")]) == 0
+    assert f"  note: {note}" in capsys.readouterr().out
+    assert runner.main(["vault", "inspect", "--src", str(dest)]) == 0
+    assert f"  note: {note}" in capsys.readouterr().out
+    cb.pack_oauth_vault(dest, home=tmp_path / "r", passphrase=PW)        # saved again under a long enough one
+    assert cb.unpack_oauth_vault(dest, home=tmp_path / "r3", passphrase=PW)["passphrase_note"] is None
+    notebook = json.loads((REPO / "notebooks" / "pm_maker_council.ipynb").read_text(encoding="utf-8"))
+    cells = ["".join(c["source"]) for c in notebook["cells"]]
+    restore = next(c for c in cells if "unpack_oauth_vault(VAULT)" in c)
+    assert 'print("note:", report["passphrase_note"])' in restore
 
 
 @pytest.mark.skipif(shutil.which("gpg") is None, reason="gpg is not installed")
@@ -4128,8 +6770,10 @@ def test_a_vault_unpacking_would_refuse_never_replaces_a_good_one(tmp_path, monk
         (home / ".gemini" / name).write_text("{}" + " " * 900, encoding="utf-8")
     monkeypatch.setattr(cb, "VAULT_TOTAL_MAX", 1000)
     for skip in (False, True):                                  # skip_refused cannot leave the size limit out
-        with pytest.raises(cb.VaultRefused, match="skip_refused does not apply"):
+        with pytest.raises(cb.VaultTooLarge, match="skip_refused does not apply") as err:
             cb.pack_oauth_vault(dest, home=home, passphrase=PW, skip_refused=skip)
+        assert "pass skip_refused=True" not in str(err.value) and "--exclude NAME" in str(err.value)
+        assert not isinstance(err.value, cb.VaultRefused)
     assert dest.read_bytes() == good
     monkeypatch.undo()
     for name in ("big-a.json", "big-b.json"):
@@ -4163,6 +6807,188 @@ def test_vault_pack_cli_names_what_it_left_out(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "packed 4 file(s)" in out
     assert "  left out (default exclude, not OAuth state): .codex/sessions" in out.splitlines()
+
+
+def test_vault_pack_exclude_leaves_out_what_would_exceed_the_size_limit(tmp_path, monkeypatch, capsys):
+    home = make_home(tmp_path)
+    (home / ".gemini" / "antigravity-cache").mkdir()
+    (home / ".gemini" / "antigravity-cache" / "blob.bin").write_bytes(b"\0" * 4000)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv(cb.VAULT_PASSPHRASE_SECRET, PW)
+    monkeypatch.setitem(sys.modules, "google.colab", None)
+    monkeypatch.setattr(cb, "VAULT_TOTAL_MAX", 1000)
+    dest = tmp_path / "vault.enc"
+    assert runner.main(["vault", "pack", "--dest", str(dest), "--skip-refused"]) == 1
+    err = capsys.readouterr().err
+    assert "skip_refused does not apply" in err and "vault pack --exclude NAME" in err and not dest.exists()
+    assert "Largest entries: .gemini/antigravity-cache (3.9 KiB), .gemini/antigravity-cache/blob.bin (3.9 KiB)," in err
+    assert runner.main(["vault", "pack", "--dest", str(dest), "--exclude", "antigravity-cache"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert "  left out (--exclude): .gemini/antigravity-cache" in lines
+    assert "  left out (default exclude, not OAuth state): .codex/sessions" in lines
+    assert sorted(m["name"] for m in cb.inspect_oauth_vault(dest, passphrase=PW) if m["type"] == "file") == RESTORED
+
+
+def test_vault_exclude_passes_over_what_it_cannot_look_at(tmp_path, monkeypatch, capsys):
+    """An exclude that matched nothing sends the vault through the directories it left out, looking for the name
+    there. An entry it cannot look at (here a path longer than the system takes, under the default-excluded
+    sessions; for a user without root, a directory without search permission) is passed over: the name is still
+    reported as matching nothing, and the vault still packs."""
+    home = make_home(tmp_path)
+    sessions = home / ".codex" / "sessions"
+    fd = os.open(sessions, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for _ in range(24):                     # 24 names of 200 bytes: far past PATH_MAX (4096)
+            os.mkdir("d" * 200, dir_fd=fd)
+            below = os.open("d" * 200, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = below
+    finally:
+        os.close(fd)
+    try:
+        with pytest.raises(OSError) as err:     # what a plain lstat says about the deepest of them
+            os.lstat(sessions.joinpath(*["d" * 200] * 24))
+        assert err.value.errno == errno.ENAMETOOLONG
+        plan = cb.plan_vault(home, exclude=cb.DEFAULT_EXCLUDES + ("nosuchname",))
+        assert (plan.unmatched_excludes, plan.unlooked_links, plan.refused) == (["nosuchname"], [], []), plan
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv(cb.VAULT_PASSPHRASE_SECRET, PW)
+        monkeypatch.setitem(sys.modules, "google.colab", None)
+        code = runner.main(["vault", "pack", "--dest", str(tmp_path / "vault.enc"), "--exclude", "nosuchname"])
+        out = capsys.readouterr().out
+        assert code == 0 and "  --exclude nosuchname: matched nothing under ~/.codex, ~/.gemini" in out.splitlines()
+        assert sorted(m["name"] for m in cb.inspect_oauth_vault(tmp_path / "vault.enc", passphrase=PW)
+                      if m["type"] == "file") == RESTORED
+    finally:
+        shutil.rmtree(sessions / ("d" * 200))   # by file descriptor, whatever the depth
+
+
+def test_vault_exclude_takes_a_name_or_a_whole_tool_and_says_what_matched_nothing(tmp_path, monkeypatch, capsys):
+    """An exclude is an entry's own name, matched at any depth, or a whole vault directory. A path, an empty name or
+    a sign-in file is a usage error (exit 64), and an exclude that matched nothing is named, in the size refusal
+    too, which also names the largest entries."""
+    home = make_home(tmp_path)
+    bulky = home / ".gemini" / "antigravity" / "browser_profile"
+    bulky.mkdir(parents=True)
+    (bulky / "blob.bin").write_bytes(b"\0" * 4000)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv(cb.VAULT_PASSPHRASE_SECRET, PW)
+    monkeypatch.setitem(sys.modules, "google.colab", None)
+    monkeypatch.setattr(cb, "VAULT_TOTAL_MAX", 2000)
+    dest = tmp_path / "vault.enc"
+    with pytest.raises(cb.VaultTooLarge) as err:
+        cb.pack_oauth_vault(dest, home=home, passphrase=PW, exclude=cb.DEFAULT_EXCLUDES + ("antigravty",))
+    assert err.value.largest[:3] == [(".gemini/antigravity", 4000), (".gemini/antigravity/browser_profile", 4000),
+                                     (".gemini/antigravity/browser_profile/blob.bin", 4000)]
+    assert err.value.unmatched == ["antigravty"] and "These excludes matched nothing: antigravty." in str(err.value)
+    assert "Largest entries: .gemini/antigravity (3.9 KiB), " in str(err.value) and not dest.exists()
+
+    def pack(*names: str, skip_refused: bool = False) -> tuple[int, str, str]:
+        argv = ["vault", "pack", "--dest", str(dest)] + (["--skip-refused"] if skip_refused else [])
+        for n in names:
+            argv += ["--exclude", n]
+        code = runner.main(argv)
+        out = capsys.readouterr()
+        return code, out.out, out.err
+
+    for bad, why in ((".gemini/antigravity", "not a path"), (str(bulky), "not a path"), ("", "not a path"),
+                     ("..", "not a path"), ("auth.json", "sign-in file"), ("oauth_creds.json", "sign-in file"),
+                     ("google_accounts.json", "sign-in file")):
+        code, out, errtext = pack(bad)
+        assert code == 64 and why in errtext and not dest.exists(), (bad, errtext)
+    code, out, _ = pack(".gemini")                           # a whole tool: Gemini's state stays out
+    assert code == 0 and "  left out (--exclude): .gemini" in out.splitlines()
+    files = sorted(m["name"] for m in cb.inspect_oauth_vault(dest, passphrase=PW) if m["type"] == "file")
+    assert files == [".codex/auth.json", ".codex/config.toml"]
+    (home / ".codex" / "big.log").write_bytes(b"\0" * 10)
+    code, out, _ = pack("browser_profile", "big.log", "nosuchname")     # a name at any depth; a typo is named
+    lines = out.splitlines()
+    assert code == 0 and "  left out (--exclude): .gemini/antigravity/browser_profile" in lines
+    assert "  left out (--exclude): .codex/big.log" in lines
+    assert [ln for ln in lines if "matched nothing" in ln] == [
+        "  --exclude nosuchname: matched nothing under ~/.codex, ~/.gemini"]
+    assert "  left out (default exclude, not OAuth state): .codex/sessions" in lines
+    assert sorted(m["name"] for m in cb.inspect_oauth_vault(dest, passphrase=PW) if m["type"] == "file") == RESTORED
+    with pytest.raises(cb.VaultUsageError, match="sign-in file"):
+        cb.plan_vault(home, exclude=("auth.json",))
+    assert cb.plan_vault(home, exclude=(".codex", "nothing-here")).unmatched_excludes == ["nothing-here"]
+    assert cb.plan_vault(home, exclude=(".codex",)).excluded == [".codex"]
+    # a name that exists only under a directory already left out, excluded or refused, still matched something
+    code, out, _ = pack("antigravity", "browser_profile")
+    assert code == 0 and not [ln for ln in out.splitlines() if "matched nothing" in ln], out
+    (home / ".gemini" / "kalshi" / "deep").mkdir(parents=True)     # a directory the vault refuses by its name
+    (home / ".gemini" / "kalshi" / "deep" / "inner.txt").write_text("x")
+    (home / "elsewhere" / "only-there").mkdir(parents=True)
+    (home / ".codex" / "loop").symlink_to(home / "elsewhere")       # links are never followed, excluded or not
+    plan = cb.plan_vault(home, exclude=("antigravity", "browser_profile", "blob.bin", "inner.txt", "sessions",
+                                        ".codex", "auth-state", "loop2", "only-there"))
+    assert ".gemini/kalshi/: trading-credential path (nothing under it is packed)" in plan.refused
+    assert plan.excluded == [".codex", ".gemini/antigravity"]
+    assert plan.unmatched_excludes == ["auth-state", "loop2", "only-there"]      # the link under .codex: not walked
+    assert plan.unlooked_links == [".codex/loop"]       # ... and named, since only-there may be (and is) in it
+    for exclude in (("blob.bin",), ("antigravity", "blob.bin")):
+        plan = cb.plan_vault(home, exclude=exclude)
+        assert (plan.unmatched_excludes, plan.unlooked_links) == ([], []), exclude    # links named only then
+    for names in (("loop", "only-there"), ("only-there",)):
+        plan = cb.plan_vault(home, exclude=names)
+        assert (plan.unmatched_excludes, plan.unlooked_links) == (["only-there"], [".codex/loop"]), names
+        assert (".codex/loop" in plan.excluded) == ("loop" in names) != (".codex/loop: symlink" in plan.refused)
+    # a directory left out that is itself a link: what may lie inside is not called absent without naming it
+    os.remove(home / ".codex" / "loop")
+    moved = home / "elsewhere" / "antigravity"
+    (home / ".gemini" / "antigravity").rename(moved)
+    (home / ".gemini" / "antigravity").symlink_to(moved)
+    for names in (("antigravity", "browser_profile"), ("browser_profile",)):   # the link excluded, or refused
+        code, out, err = pack(*names, skip_refused=True)       # (.gemini/kalshi is refused too, from above)
+        assert code == 0, (out, err)
+        assert ("  left out (--exclude): .gemini/antigravity" in out.splitlines()) == ("antigravity" in names)
+        assert ("  left out (refused): .gemini/antigravity: symlink" in out.splitlines()) != ("antigravity" in names)
+        assert [ln for ln in out.splitlines() if "matched nothing" in ln] == [
+            "  --exclude browser_profile: matched nothing under ~/.codex, ~/.gemini (the vault does not look inside "
+            "links: .gemini/antigravity)"], (names, out)
+    with pytest.raises(cb.VaultTooLarge) as err:
+        (home / ".codex" / "huge.bin").write_bytes(b"\0" * 4000)
+        cb.pack_oauth_vault(dest, home=home, passphrase=PW, exclude=cb.DEFAULT_EXCLUDES + ("browser_profile",),
+                            skip_refused=True)
+    assert ("These excludes matched nothing (the vault does not look inside links: .gemini/antigravity): "
+            "browser_profile.") in str(err.value) and err.value.links == [".gemini/antigravity"]
+    os.remove(home / ".codex" / "huge.bin")
+    gemini = home / "elsewhere" / "gemini"                  # the whole ~/.gemini a link (to Drive, say)
+    (home / ".gemini").rename(gemini)
+    (home / ".gemini").symlink_to(gemini)
+    for names in ((".gemini", "antigravity"), ("antigravity",)):
+        plan = cb.plan_vault(home, exclude=names)
+        assert (plan.unmatched_excludes, plan.unlooked_links) == (["antigravity"], [".gemini"]), names
+
+
+def test_notebook_save_cell_labels_what_you_excluded(tmp_path, capsys):
+    """Cell 20 (save the sign-in state) labels the default exclusions 'not OAuth state' and yours 'excluded by
+    you', and names an exclude that matched nothing; run here with the call edited the way the size refusal says."""
+    nb = json.loads((REPO / "notebooks" / "pm_maker_council.ipynb").read_text(encoding="utf-8"))
+    cell = next("".join(c["source"]) for c in nb["cells"]
+                if c["cell_type"] == "code" and "rep = pack_oauth_vault(VAULT)" in "".join(c["source"]))
+    home = make_home(tmp_path)
+    (home / ".gemini" / "antigravity").mkdir()
+    (home / ".gemini" / "antigravity" / "blob.bin").write_bytes(b"\0" * 100)
+    dest = tmp_path / "vault.enc"
+    ns = {"IN_COLAB": True, "VAULT": dest, "VaultError": cb.VaultError, "DEFAULT_EXCLUDES": cb.DEFAULT_EXCLUDES,
+          "pack_oauth_vault": lambda v: cb.pack_oauth_vault(
+              v, home=home, passphrase=PW, exclude=cb.DEFAULT_EXCLUDES + ("antigravity", "typo-name")),
+          "inspect_oauth_vault": lambda v: cb.inspect_oauth_vault(v, passphrase=PW)}
+    exec(compile(cell, "cell-20", "exec"), ns)
+    lines = capsys.readouterr().out.splitlines()
+    assert "  left out (not OAuth state): .codex/sessions" in lines
+    assert "  left out (excluded by you): .gemini/antigravity" in lines
+    assert [ln for ln in lines if "matched nothing" in ln] == ["  exclude 'typo-name' matched nothing"]
+    assert lines[0].startswith("vault: 4 file(s) -> ")
+    (home / "drive").mkdir()                                # the same, with a link the vault left out
+    (home / ".gemini" / "linked").symlink_to(home / "drive")
+    ns["pack_oauth_vault"] = lambda v: cb.pack_oauth_vault(v, home=home, passphrase=PW, skip_refused=True,
+                                                           exclude=cb.DEFAULT_EXCLUDES + ("typo-name",))
+    exec(compile(cell, "cell-20", "exec"), ns)
+    lines = capsys.readouterr().out.splitlines()
+    assert [ln for ln in lines if "matched nothing" in ln] == [
+        "  exclude 'typo-name' matched nothing (the vault does not look inside links: .gemini/linked)"], lines
 
 
 def test_vault_cli_reports_errors_with_exit_1(tmp_path, capsys):
@@ -4539,6 +7365,83 @@ def test_demo_cli_runs_scenarios_offline(tmp_path, capsys):
     assert len(capsys.readouterr().out.splitlines()) == len(demo.SCENARIOS)
 
 
+@needs_proc
+def test_the_demo_holds_no_key_so_who_runs_it_does_not_change_its_paths(tmp_path, monkeypatch):
+    """Started from a shell that exported a key, the demo (which calls no provider) sets it aside, and any copy of it
+    under another name: the consensus scenario still takes the fast path, the header says how many variables were
+    set aside, and they come back afterwards."""
+    token = j("svc-", os.urandom(8).hex())
+    env = dict(os.environ, SOME_SERVICE_TOKEN=token, ANTHROPIC_KEY=token)       # a copy under another name, too
+    n = int(os.environ.get("GIT_CONFIG_COUNT") or 0)       # and one in git's configuration, which stays whole
+    env.update({"GIT_CONFIG_COUNT": str(n + 1), f"GIT_CONFIG_KEY_{n}": "hub.oauthtoken",
+                f"GIT_CONFIG_VALUE_{n}": token})
+    r = subprocess.run(["bash", "-c", '"$0" -m council demo --scenario consensus --brief --out "$1"; exit $?',
+                        sys.executable, str(tmp_path / "demo")], cwd=REPO, env=env, capture_output=True, text=True,
+                       timeout=600)
+    assert r.returncode == 0, (r.stdout[-3000:], r.stderr[-3000:])
+    assert ("Keys: none held (2 variable(s) holding a key set aside until the demo ends)." in r.stdout), \
+        r.stdout[:600]
+    row = next(ln for ln in r.stdout.splitlines() if ln.startswith("consensus "))
+    assert " fast-path " in row and row.endswith("OK"), row
+    kept = j("kept-", os.urandom(8).hex())
+    monkeypatch.setenv("SOME_SERVICE_TOKEN", kept)
+    monkeypatch.setenv("ANTHROPIC_KEY", kept)                               # its copy, under no credential name
+    monkeypatch.setenv("COUNCIL_VAULT_PASSPHRASE", "pw-1234")
+    monkeypatch.setenv("LC_PW", "pw-1234")                  # a short key's copy cannot be told from a setting
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock")              # named like a credential, holds none
+    monkeypatch.setenv("USE_AUTH_EPHEM", "1")
+    monkeypatch.setenv("GIT_DIR", "/elsewhere/.git")
+    monkeypatch.setenv("GIT_PREFIX", "research/")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", str(n + 1))
+    monkeypatch.setenv(f"GIT_CONFIG_KEY_{n}", "hub.oauthtoken")
+    monkeypatch.setenv(f"GIT_CONFIG_VALUE_{n}", kept)
+    with demo._set_aside() as (aside, git_aside):
+        assert aside == ["ANTHROPIC_KEY", "COUNCIL_VAULT_PASSPHRASE", "SOME_SERVICE_TOKEN"], aside
+        assert not set(aside) & set(os.environ) and os.environ["LC_PW"] == "pw-1234"
+        assert os.environ[f"GIT_CONFIG_VALUE_{n}"] == kept
+        if shutil.which("git"):                 # Stage 0's git starts with that configuration
+            got = subprocess.run(["git", "config", "--get", "hub.oauthtoken"], cwd=tmp_path, env=s0.git_env(),
+                                 capture_output=True, text=True)
+            assert (got.returncode, got.stdout == kept + "\n") == (0, True), got.stderr
+        assert git_aside == ["GIT_DIR", "GIT_PREFIX"] and not {"GIT_DIR", "GIT_PREFIX"} & set(os.environ)
+        assert os.environ["SSH_AUTH_SOCK"] == "/tmp/ssh-agent.sock" and os.environ["USE_AUTH_EPHEM"] == "1"
+    assert (os.environ["SOME_SERVICE_TOKEN"], os.environ["ANTHROPIC_KEY"]) == (kept, kept)
+    assert os.environ["COUNCIL_VAULT_PASSPHRASE"] == "pw-1234"
+    assert (os.environ["GIT_DIR"], os.environ["GIT_PREFIX"]) == ("/elsewhere/.git", "research/")
+
+
+@needs_proc
+def test_the_demo_run_by_a_git_alias_in_a_linked_worktree_reads_its_own_repositories(tmp_path):
+    """A git alias or hook in a linked worktree hands the demo that worktree's GIT_DIR. The demo sets it aside while
+    it runs, so each project is built in, and Stage 0 reads, a repository of its own: its paths and exit codes are
+    the same as from a plain shell, and the worktree's repository gets no commit."""
+    if shutil.which("git") is None:
+        pytest.skip("git unavailable")
+    hook, wt = tmp_path / "hookrepo", tmp_path / "hookwt"
+
+    def git(*args: str, cwd: Path = hook) -> str:
+        return subprocess.run(["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                               "-c", "commit.gpgsign=false", *args], capture_output=True, text=True,
+                              check=True).stdout.strip()
+    hook.mkdir()
+    (hook / "notes.md").write_text("notes\n", encoding="utf-8")
+    git("init", "-q")
+    git("add", "-A")
+    git("commit", "-q", "-m", "notes")
+    git("worktree", "add", "-q", str(wt))
+    before = git("for-each-ref"), git("rev-parse", "HEAD", cwd=wt)
+    alias = (f'!"{sys.executable}" -m council demo --scenario consensus,live-deploy --brief '
+             f'--out "{tmp_path / "demo"}"')
+    r = subprocess.run(["git", "-C", str(wt), "-c", f"alias.council-demo={alias}", "council-demo"],
+                       env=dict(os.environ, PYTHONPATH=str(REPO)), capture_output=True, text=True, timeout=600)
+    assert r.returncode == 0, (r.stdout[-3000:], r.stderr[-3000:])
+    assert "Inherited repository variables set aside too: GIT_DIR, GIT_PREFIX." in r.stdout, r.stdout[:800]
+    rows = {ln.split()[0]: ln for ln in r.stdout.splitlines() if ln.startswith(("consensus ", "live-deploy "))}
+    assert " fast-path " in rows["consensus"] and rows["consensus"].endswith("OK"), rows
+    assert rows["live-deploy"].endswith("OK"), rows
+    assert (git("for-each-ref"), git("rev-parse", "HEAD", cwd=wt)) == before
+
+
 def test_demo_refuses_to_overwrite_a_foreign_directory(tmp_path):
     victim = tmp_path / "consensus"
     victim.mkdir()
@@ -4776,13 +7679,18 @@ def test_package_metadata_is_consistent():
 
 
 _FAKE_GIT = """\
-import os, pathlib, sys
+import base64, os, pathlib, signal, sys, time
 args = sys.argv[1:]
-auth = any("extraheader=" in a for a in args)
+config = {os.environ.get(f"GIT_CONFIG_KEY_{i}"): os.environ.get(f"GIT_CONFIG_VALUE_{i}")
+          for i in range(int(os.environ.get("GIT_CONFIG_COUNT") or 0))}
+header = config.get("http.https://github.com/.extraheader")
+token = os.environ.get("FAKE_SECRET_GITHUB_TOKEN", "")
+right = "Authorization: Basic " + base64.b64encode(("x-access-token:" + token).encode()).decode()
+said = "" if header is None else "auth " if header == right else "WRONG-HEADER "
+if any("extraheader" in a or "Authorization" in a for a in args):
+    said += "HEADER-ON-COMMAND-LINE "
 with open(os.environ["FAKE_GIT_LOG"], "a") as fh:
-    fh.write(("auth " if auth else "") + " ".join(a for a in args if "extraheader=" not in a) + "\\n")
-while args[:1] == ["-c"]:
-    args = args[2:]
+    fh.write(said + " ".join(args) + "\\n")
 mode = os.environ["FAKE_GIT_MODE"]
 if args[:1] == ["-C"]:
     marker = pathlib.Path(args[1]) / ".git" / "council-ref"
@@ -4800,15 +7708,18 @@ if mode == "auth":
 if mode == "fail-if-called":
     sys.exit(print("unexpected clone", file=sys.stderr) or 99)
 (dest / ".git").mkdir(parents=True)
+if mode == "interrupt":                       # Ctrl-C in the notebook while the clone runs
+    os.kill(os.getppid(), signal.SIGINT)
+    time.sleep(20)
 if mode == "ok":
     (dest / "council").mkdir()
     (dest / "council" / "__init__.py").write_text("")
 """
 
 
-def test_notebook_clone_cell_recovers_and_hints_precisely(tmp_path):
-    """S5-09: the Colab clone cell (run here against a fake git and a fake google.colab) recovers from a ref without
-    council/, re-clones when REPO_REF changes, and names GITHUB_TOKEN only when the clone failed for lack of it."""
+def _clone_cell(tmp_path: Path) -> tuple[str, Path, Path]:
+    """The notebook's setup cell, set to clone into tmp_path, with a fake git and a fake google.colab for it to
+    run against: (the cell's source, the directory it clones into, the directory of the fakes)."""
     nb = json.loads((REPO / "notebooks" / "pm_maker_council.ipynb").read_text(encoding="utf-8"))
     cell = next("".join(c["source"]) for c in nb["cells"]
                 if c["cell_type"] == "code" and "REPO_REF = " in "".join(c["source"]))
@@ -4818,7 +7729,6 @@ def test_notebook_clone_cell_recovers_and_hints_precisely(tmp_path):
                      ('REPO_REF = "main"', 'REPO_REF = os.environ["TEST_REPO_REF"]')):
         assert cell.count(old) == 1, old
         cell = cell.replace(old, new)
-    (tmp_path / "cell.py").write_text("import google.colab\n" + cell, encoding="utf-8")
     fake = tmp_path / "fake"
     (fake / "bin").mkdir(parents=True)
     (fake / "bin" / "git").write_text(f"#!{sys.executable}\n" + _FAKE_GIT, encoding="utf-8")
@@ -4830,6 +7740,20 @@ def test_notebook_clone_cell_recovers_and_hints_precisely(tmp_path):
         "import os\nclass SecretNotFoundError(Exception):\n    pass\n"
         "def get(name):\n    if 'FAKE_SECRET_' + name not in os.environ:\n        raise SecretNotFoundError(name)\n"
         "    return os.environ['FAKE_SECRET_' + name]\n", encoding="utf-8")
+    return cell, repo_dir, fake
+
+
+def test_notebook_clone_cell_recovers_and_hints_precisely(tmp_path):
+    """S5-09: the Colab clone cell (run here against a fake git and a fake google.colab) recovers from a ref without
+    council/, re-clones when REPO_REF changes, and names GITHUB_TOKEN only when the clone failed for lack of it. The
+    token reaches git as a header in its environment, never on its command line, and nothing keeps it after."""
+    cell, repo_dir, fake = _clone_cell(tmp_path)
+    # after the cell: which of its globals still hold the clone token, or the header made from it
+    left = ("\n_t = os.environ.get('FAKE_SECRET_GITHUB_TOKEN', '')\n"
+            "_m = [_t, base64.b64encode(('x-access-token:' + _t).encode()).decode()] if _t else []\n"
+            "print('LEFT', sorted(k for k, v in list(globals().items()) if k not in ('_t', '_m') and "
+            "(k in ('token', 'basic', 'auth', 'done', 'header') or any(m in repr(v) for m in _m))))\n")
+    (tmp_path / "cell.py").write_text("import google.colab\n" + cell + left, encoding="utf-8")
     log = tmp_path / "git.log"
     token = "test-token-not-a-secret-123"
 
@@ -4855,6 +7779,89 @@ def test_notebook_clone_cell_recovers_and_hints_precisely(tmp_path):
     r = run("v2.0", "auth", FAKE_SECRET_GITHUB_TOKEN=token)
     assert r.returncode != 0 and "the GITHUB_TOKEN secret was refused" in r.stderr
     assert token not in r.stdout + r.stderr + log.read_text() and log.read_text().splitlines()[-1].startswith("auth ")
+    r = run("v3.0", "ok", FAKE_SECRET_GITHUB_TOKEN=token)    # a private repository: the token is used, then gone
+    assert r.returncode == 0 and "LEFT []" in r.stdout.splitlines(), r.stdout + r.stderr
+    assert [ln for ln in log.read_text().splitlines() if "clone --quiet" in ln][-1].startswith("auth clone ")
+    assert token not in r.stdout + r.stderr
+    assert "WRONG-HEADER" not in log.read_text() and "HEADER-ON-COMMAND-LINE" not in log.read_text()
+    clones = [ln for ln in log.read_text().splitlines() if "clone --quiet" in ln]
+    assert [ln.startswith("auth ") for ln in clones] == [False] * 5 + [True] * 2      # only with the secret set
+
+
+# The cell run the way IPython runs one: an exception it does not catch is kept (sys.last_traceback, for %debug
+# and %tb), and everything its frames hold stays alive with it. Then: which containers still alive, and which
+# frames of the kept traceback, hold the token or the header made from it. The needles are built in held()'s
+# own frame, which the scan leaves out.
+_LIKE_IPYTHON = """\
+import base64, gc, os, sys, types
+try:
+    exec(compile(open(sys.argv[1], encoding="utf-8").read(), "<cell>", "exec"), {"__name__": "__main__"})
+except BaseException as e:
+    sys.last_type, sys.last_value, sys.last_traceback, sys.last_exc = type(e), e, e.__traceback__, e
+    print("RAISED", type(e).__name__, str(e).splitlines()[0])
+
+
+def held():
+    token = os.environ["FAKE_SECRET_GITHUB_TOKEN"]
+    needles = (token, base64.b64encode(("x-access-token:" + token).encode()).decode())
+    me = sys._getframe()
+    gc.collect()
+    frames, tb = [], sys.last_traceback
+    while tb is not None:
+        frames.append(tb.tb_frame)
+        tb = tb.tb_next
+    found = []
+    for obj in gc.get_objects() + frames:
+        if obj is me or obj is needles:
+            continue
+        if isinstance(obj, types.FrameType):
+            where, items = "frame " + obj.f_code.co_name, list(obj.f_locals.values())
+        elif isinstance(obj, dict):
+            where, items = "dict", [*obj, *obj.values()]
+        elif isinstance(obj, (list, tuple, set, frozenset)):
+            where, items = type(obj).__name__, list(obj)
+        else:
+            continue
+        if any(isinstance(v, str) and any(n in v for n in needles) for v in items):
+            found.append(where)
+    return sorted(found)
+
+
+tb, kept = sys.last_traceback, []
+while tb is not None:
+    kept.append(tb.tb_frame.f_code.co_name)
+    tb = tb.tb_next
+print("KEPT", " ".join(kept))
+print("HELD", held())
+"""
+
+
+@pytest.mark.parametrize("how", ["interrupted", "git missing"])
+def test_notebook_clone_keeps_no_token_alive_when_it_breaks(tmp_path, how):
+    """A Ctrl-C while git clones, or a git that cannot start, ends the cell with an exception IPython keeps, with
+    every frame of its traceback. The clone raises it afresh once it has dropped the token and the header, so
+    nothing still alive holds either, and no half-made clone is left behind."""
+    cell, repo_dir, fake = _clone_cell(tmp_path)
+    (tmp_path / "cell.py").write_text("import google.colab\n" + cell, encoding="utf-8")
+    (tmp_path / "like_ipython.py").write_text(_LIKE_IPYTHON, encoding="utf-8")
+    log, token = tmp_path / "git.log", "test-token-not-a-secret-456"
+    empty = tmp_path / "no-git"
+    empty.mkdir()
+    env = {"PATH": str(fake / "bin") if how == "interrupted" else str(empty), "PYTHONPATH": str(fake),
+           "HOME": str(tmp_path), "TEST_REPO_REF": "v1.0", "FAKE_GIT_MODE": "interrupt", "FAKE_GIT_LOG": str(log),
+           "FAKE_SECRET_GITHUB_TOKEN": token}
+    r = subprocess.run([sys.executable, str(tmp_path / "like_ipython.py"), str(tmp_path / "cell.py")],
+                       cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+    out = r.stdout.splitlines()
+    if how == "interrupted":
+        assert "RAISED KeyboardInterrupt git clone interrupted" in out, r.stdout + r.stderr
+        assert log.read_text().startswith("auth clone ")          # the clone had the header when it was cut off
+    else:
+        assert ("RAISED RuntimeError git clone of https://github.com/nowl9/mc.git at 'v1.0' failed: "
+                "FileNotFoundError: No such file or directory") in out, r.stdout + r.stderr
+    assert "KEPT <module> <module> _clone" in out, r.stdout + r.stderr   # the clone's own frame is kept, emptied
+    assert "HELD []" in out, r.stdout + r.stderr
+    assert token not in r.stdout + r.stderr and not repo_dir.exists()
 
 
 def test_notebook_is_valid_and_covers_the_colab_flow():
@@ -4871,8 +7878,9 @@ def test_notebook_is_valid_and_covers_the_colab_flow():
         ast.parse("\n".join(ln[: len(ln) - len(ln.lstrip())] + "pass" if ln.lstrip().startswith(("!", "%"))
                              else ln for ln in src.splitlines()))
     text = "\n".join(code)
+    assert 'sh("codex"' not in text and "codex_login()" in text     # the sign-in runs confined, key-free
     for needle in ("mount_drive()", "unpack_oauth_vault(", "pack_oauth_vault(", "bootstrap(install_codex=",
-                   '"codex", "login", "--device-auth"', 'council("seal"', 'council("stage0"', 'council("demo"',
+                   'council("seal"', 'council("stage0"', 'council("demo"',
                    'council("review", BUNDLE, "--gate", GATE', '"--dry-run"', "READ.md", '"-m", "council"',
                    "GITHUB_TOKEN", "userdata", "COUNCIL_ENV, secrets_status = council_env()",
                    'handover(globals().get("COUNCIL_ENV") or os.environ)', "pass_fds=() if fd is None else (fd,)",

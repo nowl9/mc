@@ -21,6 +21,7 @@ permits. This module uses only the standard library, because the sandbox hands i
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import errno
 import json
@@ -31,8 +32,8 @@ import stat
 import struct
 import sys
 
-__all__ = ["JailError", "apply", "confine_child", "describe", "describe_child", "landlock_abi", "plan_read_rules",
-           "runtime_read_roots"]
+__all__ = ["PTRACE_RANK", "JailError", "apply", "confine_child", "describe", "describe_child", "expected_child",
+           "floor_status", "landlock_abi", "plan_read_rules", "probe_reach", "runtime_read_roots"]
 
 
 class JailError(OSError):
@@ -79,8 +80,19 @@ def _prctl(option: int, a2: int = 0, a3: int = 0, a4: int = 0, a5: int = 0) -> i
     return r
 
 
-_MACHINE = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}.get(
-    platform.machine().lower())
+# x86_64 has its own syscall table; aarch64, riscv64 and loongarch64 share the asm-generic one. Any other machine
+# (ppc64le, s390x, i686, armv7l, ...) numbers its syscalls differently: _nr refuses it rather than guess. So does
+# a 32-bit Python under a 64-bit kernel (i386 or armhf on x86_64 or aarch64, or x32): uname reports the kernel's
+# machine, but the process calls through a 32-bit syscall table and its seccomp_data.arch is not the 64-bit one.
+_POINTER_BITS = struct.calcsize("P") * 8
+_MACHINE = None if _POINTER_BITS != 64 else {
+    "x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64",
+    "riscv64": "generic", "loongarch64": "generic"}.get(platform.machine().lower())
+
+
+def _machine_label() -> str:
+    name = platform.machine() or "this machine"
+    return name if _POINTER_BITS == 64 else f"{name} with a {_POINTER_BITS}-bit userland"
 _AUDIT_ARCH = {"x86_64": 0xC000003E, "aarch64": 0xC00000B7}
 _NR = {  # name: (x86_64, aarch64 / asm-generic)
     "socket": (41, 198), "socketpair": (53, 199), "setsid": (112, 157), "setpgid": (109, 154),
@@ -106,8 +118,14 @@ _DENIED_CALLS = (
 )
 
 
-def _nr(name: str) -> int:
-    return _NR[name][0 if _MACHINE == "x86_64" else 1]
+def _nr(name: str, machine: str | None = None) -> int:
+    """``name``'s syscall number; ``machine`` is a :data:`_MACHINE` value (default: this machine's)."""
+    table = machine or _MACHINE
+    if table == "x86_64":
+        return _NR[name][0]
+    if table in ("aarch64", "generic"):
+        return _NR[name][1]
+    raise JailError(errno.ENOTSUP, f"no syscall numbers for {machine or _machine_label()}")
 
 
 # --------------------------------------------------------------------------- Landlock
@@ -297,9 +315,26 @@ def _drop_capabilities() -> None:
         _prctl(47, 4)                  # PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL
     except JailError:
         pass
-    hdr = _CapHeader(0x20080522, 0)    # _LINUX_CAPABILITY_VERSION_3
-    data = (_CapData * 2)()
-    _syscall(_nr("capset"), ctypes.addressof(hdr), ctypes.addressof(data))
+    _capset((_CapData * 2)())          # empty effective, permitted and inheritable sets
+
+
+def _capcall(name: str, data) -> None:
+    """capget(2) or capset(2) with a _LINUX_CAPABILITY_VERSION_3 header, through libc's wrapper (the syscall
+    numbers differ between machines), or the raw syscall where libc has none."""
+    hdr = _CapHeader(0x20080522, 0)
+    fn = getattr(_libc(), name, None)
+    if fn is None:
+        _syscall(_nr(name), ctypes.addressof(hdr), ctypes.addressof(data))
+        return
+    fn.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    if fn(ctypes.c_void_p(ctypes.addressof(hdr)), ctypes.c_void_p(ctypes.addressof(data))) != 0:
+        e = ctypes.get_errno()
+        raise JailError(e, os.strerror(e))
+
+
+def _capset(data) -> None:
+    _capcall("capset", data)
 
 
 _LD_W, _JEQ, _JGE, _RET = 0x20, 0x15, 0x35, 0x06
@@ -308,9 +343,10 @@ _RET_ALLOW, _RET_ERRNO, _RET_KILL = 0x7FFF0000, 0x00050000, 0x80000000
 
 def seccomp_program(self_pid: int, machine: str | None = None) -> bytes:
     """The classic-BPF filter :func:`apply` installs, as ``struct sock_filter`` bytes."""
+    label = machine or _machine_label()
     machine = machine or _MACHINE
     if machine not in _AUDIT_ARCH:
-        raise JailError(errno.ENOTSUP, f"no seccomp filter for {platform.machine()}")
+        raise JailError(errno.ENOTSUP, f"no seccomp filter for {label}")
     col = 0 if machine == "x86_64" else 1
     nr = {k: v[col] for k, v in _NR.items()}
     me = self_pid & 0xFFFFFFFF
@@ -368,13 +404,42 @@ class _SockFprog(ctypes.Structure):
     _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
 
 
-def _seccomp(self_pid: int) -> None:
+def _seccomp_state(status_fd: int | None = None) -> tuple[int, int | None]:
+    """This thread's seccomp mode (PR_GET_SECCOMP: 0 none, 2 filter) and, where the kernel counts them (Linux 5.9+:
+    ``Seccomp_filters`` in /proc/thread-self/status, read through ``status_fd`` if given, which stays readable once
+    a Landlock domain closes /proc), how many filters it has."""
+    mode = _prctl(21)
+    try:
+        if status_fd is None:
+            with open("/proc/thread-self/status", "rb") as fh:
+                data = fh.read()
+        else:
+            data = os.pread(status_fd, 1 << 16, 0)
+    except OSError:
+        return mode, None
+    m = re.search(rb"^Seccomp_filters:\s*(\d+)", data, re.M)
+    return mode, (int(m.group(1)) if m else None)
+
+
+def _seccomp(self_pid: int, status_fd: int | None = None) -> None:
+    """Install the sandbox's filter on every thread, and check the kernel took it: one more filter than before (a
+    filter inherited from a container runtime already sets the mode to 2). A seccomp(2) that returned 0 without
+    installing one (a shim, an emulator) is no jail. A kernel that counts no filters, under an inherited one, leaves
+    the call's own success as the only evidence."""
     code = seccomp_program(self_pid)
     buf = ctypes.create_string_buffer(code, len(code))
     fprog = _SockFprog(len(code) // 8, ctypes.addressof(buf))
+    mode, before = _seccomp_state(status_fd)
     # SECCOMP_SET_MODE_FILTER with SECCOMP_FILTER_FLAG_TSYNC: every thread of the process, or none
     if _syscall(_nr("seccomp"), 1, 1, ctypes.addressof(fprog)) != 0:
         raise JailError(errno.EBUSY, "a thread could not take the seccomp filter")
+    now, after = _seccomp_state(status_fd)
+    if before is not None and after is not None:
+        if after != before + 1:
+            raise JailError(errno.ENOTSUP, f"the kernel reports {after} seccomp filter(s) after installing one "
+                                           f"onto {before}")
+    elif mode != 2 and now != 2:                      # PR_GET_SECCOMP: 2 is SECCOMP_MODE_FILTER
+        raise JailError(errno.ENOTSUP, "the kernel reports no seccomp filter in force after installing one")
 
 
 # --------------------------------------------------------------------------- apply
@@ -400,6 +465,20 @@ def apply(*, read=(), read_files=(), write=(), sealed=(), sealed_roots=(), seale
         st["errors"].append(f"no kernel jail on {platform.system()}")
         return st
     n_threads = _threads()
+    status_fd = None
+    if seccomp:                 # opened before a Landlock domain closes /proc: the filter count is read through it
+        with contextlib.suppress(OSError):
+            status_fd = os.open("/proc/thread-self/status", os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        return _apply(st, status_fd, n_threads, read=read, read_files=read_files, write=write, sealed=sealed,
+                      sealed_roots=sealed_roots, sealed_regexes=sealed_regexes, landlock=landlock, seccomp=seccomp)
+    finally:
+        if status_fd is not None:
+            os.close(status_fd)
+
+
+def _apply(st: dict, status_fd: int | None, n_threads: int, *, read, read_files, write, sealed, sealed_roots,
+           sealed_regexes, landlock: bool, seccomp: bool) -> dict:
     try:
         _prctl(38, 1)                                  # PR_SET_NO_NEW_PRIVS
         st["no_new_privs"] = True
@@ -437,7 +516,7 @@ def apply(*, read=(), read_files=(), write=(), sealed=(), sealed_roots=(), seale
             st["errors"].append(f"Landlock: {exc}")
     if seccomp:
         try:
-            _seccomp(os.getpid())
+            _seccomp(os.getpid(), status_fd)
             st["seccomp"] = True
         except (JailError, AttributeError, OSError) as exc:
             st["errors"].append(f"seccomp: {exc}")
@@ -449,18 +528,22 @@ def apply(*, read=(), read_files=(), write=(), sealed=(), sealed_roots=(), seale
 # The project's test suite and the reviewer CLIs cannot run in the sandbox's jail (they need the network, the
 # project tree, their own sandboxes). What they must not do is read the memory of the council, of the notebook
 # kernel or of the shell, which hold the keys. Run as ``python -I -S jail.py --confine CONFIG -- COMMAND...``
-# (see council.proc.confined), this module takes CAP_SYS_PTRACE out of what COMMAND will hold and, where the
-# kernel has Landlock, puts it in a domain of its own: the kernel then refuses it ptrace access (/proc/<pid>/mem,
-# process_vm_readv) to every process outside the domain, whatever its user and capabilities.
+# (see council.proc.confined), this module takes CAP_SYS_PTRACE out of what COMMAND will hold, sets
+# no_new_privs where allowed (a setuid program cannot give it back) and, where the kernel has Landlock, puts it in
+# a domain of its own: the kernel then refuses it ptrace access (/proc/<pid>/mem, process_vm_readv) to every
+# process outside the domain, whatever its user and capabilities. Then it tries, as COMMAND will be, to open the
+# memory and environment block of the processes CONFIG names, and reports what it could open.
 CAP_SETPCAP, CAP_SYS_PTRACE, CAP_SYS_ADMIN = 8, 19, 21
 _FS_MAKE_BLOCK = 1 << 11
 _SCOPE_SIGNAL = 1 << 1
+# what a confined child keeps of CAP_SYS_PTRACE, from least to most: :func:`floor_status` keeps the lower of the
+# launcher's report and what the starting process can grant
+PTRACE_RANK = {"unchanged": 0, "not held": 1, "dropped": 2, "not in the bounding set": 2}
 
 
 def _capget():
-    hdr = _CapHeader(0x20080522, 0)
     data = (_CapData * 2)()
-    _syscall(_nr("capget"), ctypes.addressof(hdr), ctypes.addressof(data))
+    _capcall("capget", data)
     return data
 
 
@@ -469,13 +552,20 @@ def _held(data, cap: int, field: str) -> bool:
     return bool(getattr(data[idx], field) >> bit & 1)
 
 
+def _bset_has(cap: int) -> bool:
+    try:
+        return _prctl(23, cap) == 1                         # PR_CAPBSET_READ
+    except JailError:
+        return False
+
+
 def _lower_ptrace() -> str:
     """Take CAP_SYS_PTRACE out of the bounding, inheritable and ambient sets: what this process execs next does
-    not hold it (root included: root's programs get the bounding set). Returns 'dropped' or 'not held'."""
-    try:
-        in_bset = _prctl(23, CAP_SYS_PTRACE) == 1          # PR_CAPBSET_READ
-    except JailError:
-        in_bset = False
+    not hold it (root included: root's programs get the bounding set). Where that holds, take it out of this
+    process's own sets too, so what the launcher probes is what the command will reach. Returns 'dropped', 'not in
+    the bounding set' (nothing to drop) or 'not held' (an unprivileged process that cannot drop it: it stays in the
+    bounding set, so a setuid-root or file-capability program can still hand it out, unless no_new_privs is set)."""
+    was_in_bset = in_bset = _bset_has(CAP_SYS_PTRACE)
     if in_bset:
         try:
             _prctl(24, CAP_SYS_PTRACE)                      # PR_CAPBSET_DROP, needs CAP_SETPCAP
@@ -489,25 +579,29 @@ def _lower_ptrace() -> str:
         pass
     data = _capget()
     idx, bit = divmod(CAP_SYS_PTRACE, 32)
-    if _held(data, CAP_SYS_PTRACE, "inheritable"):
-        data[idx].inheritable &= ~(1 << bit) & 0xFFFFFFFF
-        hdr = _CapHeader(0x20080522, 0)
-        _syscall(_nr("capset"), ctypes.addressof(hdr), ctypes.addressof(data))
-    if not in_bset:
-        return "dropped"
-    if os.geteuid() != 0 and not _held(data, CAP_SYS_PTRACE, "permitted"):
-        return "not held"            # an unprivileged process: its programs gain it only through file capabilities
-    raise JailError(errno.EPERM, "CAP_SYS_PTRACE stays in the bounding set (no CAP_SETPCAP)")
+    if os.geteuid() != 0 and in_bset and _held(data, CAP_SYS_PTRACE, "permitted"):
+        raise JailError(errno.EPERM, "CAP_SYS_PTRACE is held and stays in the bounding set (no CAP_SETPCAP)")
+    if os.geteuid() == 0 and in_bset:
+        raise JailError(errno.EPERM, "CAP_SYS_PTRACE stays in the bounding set (no CAP_SETPCAP)")
+    fields = ("inheritable",) if in_bset else ("inheritable", "permitted", "effective")
+    if any(_held(data, CAP_SYS_PTRACE, f) for f in fields):
+        for f in fields:
+            setattr(data[idx], f, getattr(data[idx], f) & ~(1 << bit) & 0xFFFFFFFF)
+        _capset(data)
+    if in_bset:
+        return "not held"
+    return "dropped" if was_in_bset else "not in the bounding set"
 
 
 def _child_domain(abi: int, landlock: str) -> str:
     """Enter a Landlock domain that restricts nothing a test suite or a CLI needs: with ABI 6+, only signals to
     processes outside it; before that (``landlock='any'``), only the creation of block devices, which also
     stops mount(2) inside it. Either way the kernel refuses ptrace access to processes outside the domain."""
+    kind = _domain_kind(abi, landlock)
     if abi >= 6:
-        attr, kind = struct.pack("=QQQ", 0, 0, _SCOPE_SIGNAL), f"Landlock signal scope (ABI {abi})"
-    elif landlock == "any":
-        attr, kind = struct.pack("=Q", _FS_MAKE_BLOCK), f"Landlock domain (ABI {abi})"
+        attr = struct.pack("=QQQ", 0, 0, _SCOPE_SIGNAL)
+    elif kind:
+        attr = struct.pack("=Q", _FS_MAKE_BLOCK)
     else:
         return ""
     buf = ctypes.create_string_buffer(attr, len(attr))
@@ -519,13 +613,22 @@ def _child_domain(abi: int, landlock: str) -> str:
     return kind
 
 
+def _no_new_privs_set() -> bool:
+    try:
+        with open("/proc/self/status", encoding="utf-8") as fh:
+            return any(line.split()[1:2] == ["1"] for line in fh if line.startswith("NoNewPrivs:"))
+    except OSError:
+        return False
+
+
 def confine_child(*, landlock: str = "scope", no_new_privs: bool = False) -> dict:
     """Confine the calling process before it execs a trusted child. Never raises.
 
+    ``no_new_privs``: set it (PR_SET_NO_NEW_PRIVS), so no setuid or file-capability program the child runs gains
+    privileges, CAP_SYS_PTRACE included; it also lets a process without CAP_SYS_ADMIN enter a Landlock domain.
     ``landlock``: ``'scope'`` enters a domain only on ABI 6+ (signal scope, which leaves mount(2) alone, as a
     CLI that builds its own sandbox may need); ``'any'`` also uses a block-device domain on older ABIs; ``'none'``
-    skips Landlock. Entering a domain needs CAP_SYS_ADMIN or ``no_new_privs``, which is set only when
-    ``no_new_privs`` allows it (it stops setuid programs from gaining privileges)."""
+    skips Landlock. Entering a domain needs CAP_SYS_ADMIN or ``no_new_privs``."""
     st: dict = {"ptrace": "unchanged", "landlock": "", "no_new_privs": False, "errors": []}
     if platform.system() != "Linux":
         st["errors"].append(f"no confinement on {platform.system()}")
@@ -534,6 +637,12 @@ def confine_child(*, landlock: str = "scope", no_new_privs: bool = False) -> dic
         st["ptrace"] = _lower_ptrace()
     except (JailError, AttributeError, OSError) as exc:
         st["errors"].append(f"CAP_SYS_PTRACE: {exc}")
+    if no_new_privs:
+        try:
+            _prctl(38, 1)                                   # PR_SET_NO_NEW_PRIVS
+        except (JailError, AttributeError) as exc:
+            st["errors"].append(f"no_new_privs: {exc}")
+    st["no_new_privs"] = _no_new_privs_set()                # also true when this process inherited it
     if landlock == "none":
         return st
     abi = landlock_abi()
@@ -547,16 +656,9 @@ def confine_child(*, landlock: str = "scope", no_new_privs: bool = False) -> dic
         admin = _held(_capget(), CAP_SYS_ADMIN, "effective")
     except (JailError, AttributeError, OSError):
         admin = False
-    if not admin:
-        if not no_new_privs:
-            st["errors"].append("a Landlock domain needs no_new_privs here; none entered")
-            return st
-        try:
-            _prctl(38, 1)                                   # PR_SET_NO_NEW_PRIVS
-            st["no_new_privs"] = True
-        except (JailError, AttributeError) as exc:
-            st["errors"].append(f"no_new_privs: {exc}")
-            return st
+    if not admin and not st["no_new_privs"]:
+        st["errors"].append("a Landlock domain needs no_new_privs here; none entered")
+        return st
     try:
         st["landlock"] = _child_domain(abi, landlock)
     except (JailError, OSError) as exc:
@@ -564,14 +666,92 @@ def confine_child(*, landlock: str = "scope", no_new_privs: bool = False) -> dic
     return st
 
 
+def _domain_kind(abi: int, landlock: str) -> str:
+    if abi >= 6:
+        return f"Landlock signal scope (ABI {abi})"
+    return f"Landlock domain (ABI {abi})" if landlock == "any" and abi else ""
+
+
+def expected_child(*, landlock: str = "scope", no_new_privs: bool = False) -> dict:
+    """The most :func:`confine_child` can report in a launcher this process starts, worked out here from this
+    process's own capabilities, no_new_privs and the kernel's Landlock ABI. A child cannot change it, so
+    :func:`floor_status` holds the launcher's report to it. Linux; elsewhere nothing is granted."""
+    st: dict = {"ptrace": "unchanged", "landlock": "", "no_new_privs": False}
+    if platform.system() != "Linux":
+        return st
+    root = os.geteuid() == 0
+
+    def launcher_has(cap: int) -> bool:   # root's programs get the bounding set; others what is ambient
+        if root:
+            return _bset_has(cap)
+        try:
+            return _prctl(47, 1, cap) == 1                  # PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET
+        except JailError:
+            return False
+
+    if not _bset_has(CAP_SYS_PTRACE):
+        st["ptrace"] = "not in the bounding set"
+    elif launcher_has(CAP_SETPCAP):
+        st["ptrace"] = "dropped"
+    elif not root and not launcher_has(CAP_SYS_PTRACE):
+        st["ptrace"] = "not held"
+    st["no_new_privs"] = bool(no_new_privs) or _no_new_privs_set()
+    abi = landlock_abi() if landlock != "none" else 0
+    if abi and (abi >= 6 or landlock == "any") and (launcher_has(CAP_SYS_ADMIN) or st["no_new_privs"]):
+        st["landlock"] = _domain_kind(abi, landlock)
+    return st
+
+
+def floor_status(reported: dict, expected: dict) -> dict:
+    """The launcher's report, no better than ``expected`` (:func:`expected_child`): a report that claims more than
+    the starting process can grant did not come from a working launcher, and the claim is dropped."""
+    st = dict(reported)
+    errors = list(st.get("errors") or [])
+    got, most = st.get("ptrace"), expected.get("ptrace", "unchanged")
+    if PTRACE_RANK.get(got, 0) > PTRACE_RANK.get(most, 0):
+        errors.append(f"the launcher reported CAP_SYS_PTRACE {got!r}, more than this process can grant ({most!r})")
+        st["ptrace"] = most
+    if st.get("landlock") and not expected.get("landlock"):
+        errors.append(f"the launcher reported a {st['landlock']}, which this process cannot give it")
+        st["landlock"] = ""
+    if st.get("no_new_privs") and not expected.get("no_new_privs"):
+        errors.append("the launcher reported no_new_privs, which was not asked for")
+        st["no_new_privs"] = False
+    st["errors"] = errors
+    return st
+
+
+def probe_reach(pids) -> list[dict]:
+    """For each pid: could this process open its memory (``/proc/<pid>/mem``, what ptrace access gives), its
+    environment block (``/proc/<pid>/environ``) and its command line (``/proc/<pid>/cmdline``, which any process
+    may read unless ``/proc`` hides other processes)? Opens only; nothing is read. ``None`` when the process is
+    gone."""
+    out = []
+    for pid in pids:
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            continue
+        row: dict = {"pid": pid}
+        for what in ("mem", "environ", "cmdline"):
+            try:
+                os.close(os.open(f"/proc/{pid}/{what}", os.O_RDONLY | os.O_CLOEXEC))
+                row[what] = True
+            except (FileNotFoundError, ProcessLookupError):
+                row[what] = None
+            except OSError:
+                row[what] = False
+        out.append(row)
+    return out
+
+
 def describe_child(st: dict | None) -> str:
     if not st:
         return "not confined"
     parts = []
-    if st.get("ptrace") == "dropped":
+    if st.get("ptrace") in ("dropped", "not in the bounding set"):
         parts.append("without CAP_SYS_PTRACE")
     elif st.get("ptrace") == "not held":
-        parts.append("unprivileged")
+        parts.append("unprivileged" + ("" if st.get("no_new_privs") else " (a setuid program could give it "
+                                                                          "CAP_SYS_PTRACE)"))
     if st.get("landlock"):
         parts.append(f"in a {st['landlock']}")
     if st.get("errors"):
@@ -595,9 +775,10 @@ def _start_environ() -> dict:
 
 
 def _launch(argv: list[str]) -> int:
-    """``python -I -S jail.py --confine CONFIG -- COMMAND...``: :func:`confine_child`, record what holds in
-    CONFIG's ``status`` file, then exec COMMAND (searched on its own PATH) with the environment this process was
-    started with."""
+    """``python -I -S jail.py --confine CONFIG -- COMMAND...``: :func:`confine_child`, probe what the confined
+    process can open of the processes CONFIG's ``probe`` names (:func:`probe_reach`), write the status as one JSON
+    line to the pipe CONFIG's ``status_fd`` names and close it, then exec COMMAND (searched on its own PATH) with
+    the environment this process was started with. COMMAND never holds the pipe, so it cannot rewrite the report."""
     if len(argv) < 4 or argv[0] != "--confine" or argv[2] != "--":
         print("usage: jail.py --confine CONFIG -- COMMAND...", file=sys.stderr)
         return 64
@@ -606,13 +787,24 @@ def _launch(argv: list[str]) -> int:
     except ValueError:
         print("jail.py: CONFIG is not JSON", file=sys.stderr)
         return 64
-    st = confine_child(landlock=str(cfg.get("landlock", "scope")), no_new_privs=bool(cfg.get("no_new_privs")))
-    if cfg.get("status"):
+    if not isinstance(cfg, dict):
+        print("jail.py: CONFIG is not a JSON object", file=sys.stderr)
+        return 64
+    st = confine_child(landlock=str(cfg.get("landlock", "scope")), no_new_privs=cfg.get("no_new_privs") is True)
+    probe = cfg.get("probe")
+    if isinstance(probe, list):
+        st["reach"] = probe_reach(probe)
+    fd = cfg.get("status_fd")
+    if isinstance(fd, int) and not isinstance(fd, bool) and fd > 2:
         try:
-            with open(cfg["status"], "w", encoding="utf-8") as fh:
-                json.dump(st, fh)
+            view = memoryview((json.dumps(st) + "\n").encode("utf-8"))
+            while view:
+                view = view[os.write(fd, view):]
         except OSError:
             pass
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
     cmd = argv[3:]
     try:
         os.execvpe(cmd[0], cmd, _start_environ())

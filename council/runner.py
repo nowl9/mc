@@ -409,15 +409,17 @@ def repair_changes(rejected_text: str, repaired: Review, repaired_text: str) -> 
 
 
 def stage0_fast_path_warnings(report: Stage0Report) -> list[str]:
-    """Stage 0 WARNs that leave a two-reviewer PASS without its usual backing: no closed-oven guard, no git HEAD,
-    a hold-out window other than 30 days, a green baseline suite the tripwire could not fully watch or that could
-    have read the council's keys. A dirty working tree alone is not one of them: the per-file hashes pin the
-    reviewed code, and routine reviews of uncommitted work are the common case."""
+    """Stage 0 WARNs that leave a two-reviewer PASS without its usual backing: no closed-oven guard, no git HEAD
+    or no comparison of the staged files with it, a hold-out window other than 30 days, a green baseline suite the
+    tripwire could not fully watch or that could have read the council's keys. A dirty working tree alone is not
+    one of them: the per-file hashes pin the reviewed code, and routine reviews of uncommitted work are the common
+    case; but the reviewers must have been told which files differ (:func:`council.stage0_gates.git_status_note`
+    names them), so git must have compared every staged file (``git_compared``: none outside the repository)."""
     out = []
     for c in report.checks:
         if c.status != WARN:
             continue
-        if c.name == "artifact_integrity" and (c.data or {}).get("git_head"):
+        if c.name == "artifact_integrity" and (c.data or {}).get("git_compared"):
             continue
         out.append(f"Stage 0 {c.name} WARN: {c.detail}")
     return out
@@ -795,7 +797,7 @@ def _pipeline_body(cfg: CouncilConfig, bundle: Bundle, run_root: Path, run_dir: 
 
     # ---------------------------------------------------------------- blind parallel reviews
     say.section("Blind parallel reviews (Reviewer_Alpha || Reviewer_Beta)")
-    locks = cfg.lock_dir or provider_lock_dir()    # machine-wide: every run on this host queues on the same files
+    locks = cfg.lock_dir or provider_lock_dir()    # one per machine user: all of that user's runs queue on the same files
     state["sent"].append("the reviewer prompts")
     calls = run_parallel({rid: (backends[rid], prompts[rid]) for rid in REVIEWERS}, schema=reviewer_schema(),
                          timeout_s=cfg.review_timeout_s, lock_dir=locks, lock_timeout_s=cfg.lock_timeout_s,
@@ -981,8 +983,9 @@ def _judge(synth: Backend | None, prompt: ReviewPrompt, cfg: CouncilConfig, requ
                       lock_dir=locks, lock_timeout_s=cfg.lock_timeout_s, outbound_check=outbound)
         calls.append(call)
         _write_raw(run_dir / "raw" / ("synthesis.txt" if attempt == 1 else "synthesis.repair.txt"), call)
-        if not call.ok:
-            errors.append(f"judge call failed: {call.error}")
+        if not call.ok:     # "failed" once the prompt was handed to the judge's backend; before that, "not called"
+            attempted = (call.meta or {}).get("attempted")
+            errors.append(f"judge call failed: {call.error}" if attempted else f"judge not called: {call.error}")
             return None, None, errors, calls
         v = validate_synthesis(call.text, required)
         if v.ok:
@@ -1097,15 +1100,24 @@ def render_read_md(rec: dict) -> str:
               f"{_cell(rec['error'].get('message'), 600)} (traceback in READ.json)", ""]
     L += [f"- run `{rec.get('run_id')}`, {rec.get('started_utc')} to {rec.get('finished_utc')} "
           f"({rec.get('elapsed_s')} s)",
-          f"- git HEAD `{git.get('head') or 'n/a'}`" + (f" ({git_status_note(git)})" if git.get("head") else ""),
+          f"- git HEAD `{_code(git.get('head') or 'n/a')}`"
+          + (f" ({_cell(git_status_note(git), 900)})" if git.get("head") else ""),
           f"- council {rec['council']['version']}, schema `{rec['council']['schema']}`, prompts "
           f"`{rec['council']['prompts']}`, rubric sha256 `{rec['council']['rubric_sha256'][:16]}…`",
           f"- required metric checks: {', '.join(rec['bundle']['required_metrics']) or '(none)'}", ""]
     L += ["## Decision", ""] + [f"- {_cell(d, 700)}" for d in rec.get("decision", [])] + [""]
     esc = rec.get("escalation") or {}
     reasons = esc.get("reasons") or []
-    if reasons:     # the judge was called only if a call was made (not under --synth none or an outbound abort)
-        head = "Sent to the judge because:" if esc.get("calls") else "Escalation needed because (judge not called):"
+    if reasons:     # "sent" only once a call came back from the judge; a call handed to its backend that then
+        # failed (no connection, refused, timed out) is "failed"; no call at all (--synth none, an outbound
+        # abort, a judge without a key, a provider lock that never freed) is "not called"
+        calls = esc.get("calls") or ()
+        if any(c.get("ok") for c in calls):
+            head = "Sent to the judge because:"
+        elif any((c.get("meta") or {}).get("attempted") for c in calls):
+            head = "Escalation needed because (the judge call failed):"
+        else:
+            head = "Escalation needed because (judge not called):"
         L += [head, ""] + [f"- {_cell(anonymize(r), 500)}" for r in reasons] + [""]
     if rec.get("notes"):
         L += ["Notes:", ""] + [f"- {_cell(anonymize(n), 500)}" for n in rec["notes"]] + [""]
@@ -1193,26 +1205,42 @@ def render_read_md(rec: dict) -> str:
             L.append(f"- {rid} call {i + 1}: backend `{_code(c.get('backend'))}`, "
                      f"model `{_code(c.get('model') or 'default')}`, "
                      + (f"auth `{_code(auth)}`, " if auth else "")
-                     + (f"started {_code(jailed, 200)}, " if jailed else "")
+                     + (f"started {_cell(jailed, 200)}, " if jailed else "")
                      + f"ok={c.get('ok')}, {c.get('elapsed_s', 0):.1f} s, lock wait {c.get('lock_wait_s', 0):.1f} s, "
                      f"prompt sha256 `{str(c.get('prompt_sha256'))[:16]}…`")
     if any(((reviews.get(rid) or {}).get("calls") or [{}])[0].get("backend") in ("codex", "agy")
            for rid in REVIEWERS):
-        L.append("- reviewer isolation: the reviewer CLIs got an allow-listed environment (no judge key, no vault "
-                 "passphrase, no Colab token) and started confined (see each call); codex's read-only sandbox "
-                 "blocks writes and network for the agent's commands but not reads, so the hold-out's protection "
-                 "is Stage 0's guard on every byte sent")
+        calls = [(f"{rid} call {i + 1}", c.get("meta") or {}) for rid in REVIEWERS
+                 for i, c in enumerate((reviews.get(rid) or {}).get("calls", []))]
+        started = [who for who, meta in calls if meta.get("confinement")]
+        open_ways = [who for who, meta in calls if meta.get("keys_within_reach")]
+        shared = [(who, meta["council_keys_given"]) for who, meta in calls
+                  if isinstance(meta.get("council_keys_given"), list) and meta["council_keys_given"]]
+        L.append("- reviewer isolation: the reviewer CLIs get an allow-listed environment (no judge key, no vault "
+                 "passphrase, no Colab token); "
+                 + ("the line of each call whose CLI started says how it was confined (`started ...`)" if started
+                    else "no reviewer CLI started")
+                 + "; codex's read-only sandbox blocks writes and network for the agent's commands but not reads, "
+                 "so the hold-out's protection is Stage 0's guard on every byte sent"
+                 + "".join(f"; {who} was handed the value of {', '.join(f'`{_code(n)}`' for n in names)} all the "
+                           "same, as its own key (`council_keys_given` in READ.json)" for who, names in shared)
+                 + (f"; a way to the council's keys stayed open for {', '.join(open_ways)} (`keys_within_reach` in "
+                    "READ.json)" if open_ways else ""))
     if rec.get("process_guard"):
-        L.append(f"- process guard: {_code(rec['process_guard'], 300)}")
+        L.append(f"- process guard: {_cell(rec['process_guard'], 300)}")
     esc = rec.get("escalation")
     if esc:
         L.append(f"- escalation: model for this gate `{_code(esc.get('model_for_gate'))}`, "
                  f"backend `{_code(esc.get('backend'))}`")
         for i, c in enumerate(esc.get("calls", [])):
             meta = c.get("meta") or {}
-            served = meta.get("served_model") or c.get("model")
-            L.append(f"- judge call {i + 1}: ok={c.get('ok')}, served model `{_code(served)}`, "
-                     f"stop `{_code(meta.get('stop_reason', '-'))}`, {c.get('elapsed_s', 0):.1f} s")
+            if c.get("ok") or meta.get("attempted"):
+                served = meta.get("served_model") or ("none (the call failed)" if not c.get("ok") else c.get("model"))
+                what = f"served model `{_code(served)}`, stop `{_code(meta.get('stop_reason', '-'))}`"
+            else:           # the lock or the judge's own availability check stopped it: nothing left this process
+                what = "not attempted (the prompt was never handed to the judge's backend)"
+            L.append(f"- judge call {i + 1}: ok={c.get('ok')}, {what}, {c.get('elapsed_s', 0):.1f} s"
+                     + (f", error: `{_code(c.get('error'), 300)}`" if c.get("error") else ""))
     for rid, p in (rec.get("prompts") or {}).items():
         L.append(f"- prompt {rid}: {p['chars']:,} chars, sha256 `{p['sha256']}`")
     sums = (rec.get("manifest") or {}).get("sha256sum")
@@ -1303,6 +1331,12 @@ def build_parser() -> argparse.ArgumentParser:
     vp.add_argument("--method", choices=("fernet", "gpg"), default="fernet")
     vp.add_argument("--skip-refused", action="store_true",
                     help="leave refused files (keys, dotenv, trading credentials) out instead of aborting")
+    vp.add_argument("--exclude", action="append", default=[], metavar="NAME",
+                    help="also leave out files or directories with this name, at any depth, or a whole vault "
+                         "directory (.codex, .gemini); repeatable, added to the default exclusions. E.g. a bulky "
+                         "cache that would put the vault over its size limit (the refusal names the largest "
+                         "entries). A path or a sign-in file (auth.json, oauth_creds.json, google_accounts.json) "
+                         "is a usage error (exit 64); a name that matched nothing is reported")
     vu = vs.add_parser("unpack")
     vu.add_argument("--src", type=Path)
     vu.add_argument("--home", type=Path, help="restore under this home directory (default: ~)")

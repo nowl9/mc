@@ -55,7 +55,14 @@ judge are scripted stand-ins: their reviews are deterministic functions of the s
 judgment, and they follow the prompts' rules (a claim for every check reported true; the per-gate outcome rule).
 Each READ says it is not a live council run. Stand-ins are allowed at prestate-freeze and live-deploy only
 because the demo opts in from Python; `review` refuses them there. An audit hook blocks sockets and DNS for the
-demo's threads and counts any attempt; there are none.
+demo's threads and counts any attempt; there are none. The demo calls no provider, so it holds no key: while it
+runs it sets aside every key and every copy of one of 16 or more characters, whatever its name, except in git's
+configuration entries (`GIT_CONFIG_VALUE_<n>`, which Stage 0's git needs whole), and puts them back after (its
+first lines say how many variables). Held, a key in the environment the shell running the demo was itself
+started with (exported in a parent shell, `env KEY=... bash`, a shell a tool started) would put a
+`baseline_pytest` WARN on every scenario whose suite runs green (the suite could read the key from that shell's
+environment block), so `consensus` and `repaired-output` would go to the judge instead of taking the fast path.
+A key the shell exported after it started is not in that block.
 
 | scenario | gate | exit | path | what it shows |
 |---|---|---|---|---|
@@ -75,13 +82,34 @@ demo's threads and counts any attempt; there are none.
 
 `notebooks/pm_maker_council.ipynb` (saved without outputs) runs these steps in order:
 
-1. Clone the repository at `REPO_REF`. A private repository needs a read-only `GITHUB_TOKEN` secret, which is
-   sent as a header and never written to disk. A clone without `council/` is removed and the cell says to set
+1. Clone the repository at `REPO_REF`. A private repository needs a read-only `GITHUB_TOKEN` secret. git gets it
+   as a header in its environment (`GIT_CONFIG_KEY_n`, `GIT_CONFIG_VALUE_n`), not on its command line, which
+   any process on the machine can read, and never writes it to disk. The token and the header exist only inside
+   the function that clones, so neither is left in the kernel when the installers run. If the clone is
+   interrupted (Ctrl-C) or git cannot start, that function drops both before it raises, so the traceback IPython
+   keeps (`sys.last_traceback`) holds neither, and the half-made clone is removed. A clone without `council/` is
+   removed and the cell says to set
    `REPO_REF`; changing `REPO_REF` and running the cell again re-clones. A failed clone says why: no such ref,
    a missing or refused `GITHUB_TOKEN` (named only when the clone failed for lack of a sign-in), or git's error.
-2. `bootstrap()`.
+2. `bootstrap()`: installs what is missing before it reads any secret: pip, and the Codex CLI with npm, which is
+   skipped when codex is already on PATH, so a re-run starts no installer while `COUNCIL_ENV` is loaded. Once
+   `council_env()` has read the secrets, `pip_install()` and `install_codex_cli()` start no installer (an
+   installer runs code from the network): they say to restart the runtime and run the bootstrap cell again.
+   Each installer runs confined and without keys, in a session of its own, and times out after 30 minutes
+   (exit 124), as does `codex_login()`. Its whole process group is killed when it exits or times out. A helper
+   that left the group (`setsid`, a double fork) is caught too: for the length of the call the kernel is a child
+   subreaper, so such orphans become its children, and `run_confined` kills and reaps every one that was not
+   already its child, started after the installer did and carries the `no_new_privs` flag the launcher sets (if
+   the kernel carries that flag itself, the first two decide), with every process below it, a whole tree at a
+   time. That sweep is best effort, within five seconds: a process another service starts for the installer
+   (cron, a daemon it talks to) is not below it, and a tree that keeps forking faster than it is killed can
+   outlast it. The keys do not rest on the sweep. Then the bootstrap reads the secrets, and before it reads any,
+   `council_env()` makes the kernel non-dumpable (`PR_SET_DUMPABLE` 0), so a process without `CAP_SYS_PTRACE`
+   cannot open its memory. On a host where the launcher cannot shut a child out (no Landlock, and the child keeps the kernel's
+   capabilities), an installer or the sign-in started once the secrets are loaded could open the kernel's
+   memory; `run_confined` prints a warning when its probe finds that, even when the call is interrupted.
 3. Mount Drive and restore the OAuth vault.
-4. Run `codex login --device-auth` once.
+4. Sign in to Codex once (`codex_login()`, which runs `codex login --device-auth` confined and without keys).
 5. Run the tests and the dry-run demo.
 6. On your bundle: seal once, then Stage 0, `review --dry-run`, `review`, and show `READ.md` (copied to Drive).
 7. Pack the vault again.
@@ -89,7 +117,9 @@ demo's threads and counts any attempt; there are none.
 Colab secrets (key icon, notebook access on):
 
 - `ANTHROPIC_API_KEY`: the judge reads it from `google.colab.userdata`, falling back to the environment.
-- `COUNCIL_VAULT_PASSPHRASE`: at least 12 characters.
+- `COUNCIL_VAULT_PASSPHRASE`: at least 16 characters to save a vault, the length from which the council
+  recognizes a copy of a key under another name. A vault saved under a shorter passphrase (the minimum was 12
+  characters) still opens with it, and unpacking then says to save it again under a 16-character one.
 - Optional `CODEX_API_KEY`: run Codex on an API key instead of a ChatGPT sign-in. With both, the sign-in is
   used and the key is kept from codex. An `OPENAI_API_KEY` secret is not used: `codex exec` reads only
   `CODEX_API_KEY`.
@@ -100,7 +130,8 @@ builds `COUNCIL_ENV`), and handed to each `python -m council` process through a 
 process's environment block (see [Keys and the processes the council starts](#keys-and-the-processes-the-council-starts)).
 A Colab secret takes precedence over a variable of the same name already in the environment, which is only the
 fallback; the bootstrap says when the two differed. None is exported to the kernel's own environment, so the
-self-test and other cells never see them.
+self-test and other cells never see them. The self-test's check of the installed codex CLI starts it confined,
+the way the council does.
 
 Inside Colab, Reviewer_Alpha is `google.colab.ai`, which needs no sign-in of its own but does need its
 model-proxy token. colabtools reads that token as `MODEL_PROXY_API_KEY` from the environment, or else through
@@ -196,11 +227,11 @@ before anything staged is read, so a staged link into the hold-out is caught unr
 | `sample_policy` | a sample holds more than 100 rows in all its tables and views together (in every schema, not only `main`), has more than 64 of them, is unreadable, or has a view or macro that reads external files (a reader such as `read_*`, `parquet_*`, `*_scan` or `glob`, a URL, or a path scanned directly); a CSV/TSV file, or a target, diff or scorer judged by content (JSON lines, a JSON list of records, delimited rows of numbers), holds more than 100 data records whatever its suffix; a text file is not UTF-8; the payload as the reviewers would see it exceeds 1,000,000 bytes. A notebook's cells, doctest lines and calls with numeric arguments are code, not records. A diff counts per file and per side (the old or the new version, whichever holds more), and its sections for STATE.md, GRAVEYARD.md and the staged PRESTATED specs are exempt, as those files are |
 | `secret_scan` | 26 credential patterns or 6 privileged-file patterns match staged text, sample cells and view definitions included. The patterns cover PEM private-key headers (any PEM label inside PEM framing: letters, digits, dots and hyphens, as in `RSA`, `X9.62 EC` or `ML-DSA-65`; and PKCS#8's unlabelled header, which the spec's `BEGIN .* PRIVATE KEY` read literally would miss: the pattern needs a space on each side of `.*`, and that header has only one, between BEGIN and PRIVATE; code that only describes a header, such as a redaction regex or a format template, does not count), `sk-ant-` / `sk-proj-` keys, bearer tokens, cloud and VCS tokens, JWTs, URL credentials, Kalshi key ids and access headers, exchange account ids (a value with at least three digits, so neither a label such as `mm-quoter-v7` nor the next column of `SELECT trader_id, markout_5s` counts), wallets (not public contracts such as `PROXY_WALLET_FACTORY`) and mnemonics, and CLOB credentials. Key and env filenames count when quoted or written as a path (`"kalshi.key"`, `./prod.env`); a bare `kalshi.key` counts in prose and config files only, since in code `obj.key` and `self.env` are attributes. Findings are redacted. |
 | `holdout_references` | staged text names, opens or globs a sealed path: a literal path, a path split across adjacent or `+`-joined string literals (also across a backslash line continuation or a comment), or a glob that matches a sealed file |
-| `artifact_integrity` | a staged artifact differs from the expected manifest. At prestate-freeze and live-deploy, also when no git is present. At live-deploy, also when the manifest is missing or misses a PRESTATED spec or scorer. Every artifact's sha256 and `git rev-parse HEAD` are recorded. WARN when staged files differ from HEAD, are not in HEAD at all (new, uncommitted) or lie outside the repository; the reviewers are told which. |
-| `baseline_pytest` | the bundle's suite is not green, ran no passing test, or touched the hold-out: it runs under the oven audit hook, and an inotify tripwire on the sealed files catches native or subprocess reads (WARN when the suite is green but the tripwire could not watch every sealed file). Live-deploy also fails without a `[pytest]` table. It runs without the council's credentials (`ANTHROPIC_API_KEY`, `CODEX_API_KEY`, the vault passphrase, ...) and without any variable named like a credential (`*API_KEY*`, `*TOKEN*`, `*SECRET*`, `*PASSWORD*`, ...); `COUNCIL_PYTEST_ENV=NAME,...` lets named variables other than the council's own through. The report lists the withheld names, never their values. Nor can the suite read the keys from the council: they are not in the council's environment block (`/proc/<pid>/environ`), the council is not dumpable, and the suite starts without `CAP_SYS_PTRACE` and, where the kernel has Landlock, in a domain of its own (see [Keys and the processes the council starts](#keys-and-the-processes-the-council-starts)). WARN when a green suite could still have read a key: a credential value left in the council's environment block, a suite that kept `CAP_SYS_PTRACE` outside any Landlock domain, or a council left dumpable. |
+| `artifact_integrity` | a staged artifact differs from the expected manifest. At prestate-freeze and live-deploy, also when no git is present. At live-deploy, also when the manifest is missing or misses a PRESTATED spec or scorer. Every artifact's sha256 and `git rev-parse HEAD` are recorded. WARN when staged files differ from HEAD, are not in HEAD at all (new, uncommitted) or lie outside the repository; the reviewers' run context names the files that differ or are not in HEAD, and counts those outside. When git cannot compare the staged files with HEAD (it fails, times out, has no work tree, as with `core.bare`, an object on the way to a staged file does not hash to its id, HEAD's commit or a tree on the way is malformed, or `git ls-tree` lists a staged path otherwise than those trees hold it), a WARN at routine (it keeps the run off the fast path) and a FAIL at prestate-freeze and live-deploy; staged files outside the repository also keep a routine run off the fast path. Files are compared with HEAD by content, so git's index (stat data, `assume-unchanged`, `skip-worktree`, an fsmonitor hook) cannot hide an edit; a file git stores through a filter (LFS, CRLF conversion) counts as differing. git ignores replace refs (`git replace` can stand a tree holding the edits in for HEAD's; a fresh clone never gets it), even where the repository's config turns them back on (`core.useReplaceRefs`, which git before 2.42 let outrank `--no-replace-objects`). Nor can an object copied over another's in `.git` do it: git mostly reads objects without checking that they hash to their ids (`git show HEAD:path` reads a substituted commit or tree unchecked, `git ls-tree -r` a substituted subtree), so Stage 0 hashes HEAD's commit and every tree down to each staged file itself. It reads them as git does (a mode is octal digits, which git takes by their type bits: to git, `644` is a submodule and `120644` a link), counts a tree as malformed when an entry's name holds a `/` (a checkout writes it as that path, where `git show` reads another file) or repeats, and requires `git ls-tree -r HEAD -- <staged paths>` to list each staged path once, as the trees hold it. That listing reads the same trees, so it fails where git parses them otherwise (a commit git calls bogus; an entry out of git's order that makes the listing skip a staged path), though not where only a path lookup such as `git show HEAD:path` misses a file a checkout still writes, nor for another copy of an object elsewhere in `.git`. What Stage 0 checks is what HEAD's id pins, not what this repository writes from HEAD: an edited second copy of an object, filed under the same id in another pack or an alternate (git looks an object up first in the pack it last found one in; `git fsck` reports the copy), can make a checkout, `git archive` or local clone of HEAD here write other files, and a smudge filter in `.git/config` can do the same to a checkout or `git archive`. A push or a `git clone --no-local` delivers HEAD's files or fails; to be sure of a delivery, compare its files with the sha256s Stage 0 records. An inherited `GIT_DIR` or `GIT_WORK_TREE` (git exports them to the hooks and aliases it runs) that points git at a repository other than the one the project directory is in records no HEAD, never another repository's: a WARN at routine, a FAIL at the critical gates. Ones that name the project's own repository (a hook or alias in a linked worktree gets its `GIT_DIR`; `git submodule foreach` exports `GIT_DIR=.git`, a relative path read from the directory the council was started in) are set aside, and git finds the work tree from the project directory. The demo sets them aside while it runs, so it builds and reads its projects in repositories of their own whatever a hook or alias exported. |
+| `baseline_pytest` | the bundle's suite is not green, ran no passing test, or touched the hold-out: it runs under the oven audit hook, and an inotify tripwire on the sealed files catches native or subprocess reads (WARN when the suite is green but the tripwire could not watch every sealed file). Live-deploy also fails without a `[pytest]` table. It runs without the council's credentials (`ANTHROPIC_API_KEY`, `CODEX_API_KEY`, the vault passphrase, ...) and without any variable named like a credential (`*API_KEY*`, `*TOKEN*`, `*SECRET*`, `*PASSWORD*`, ...) or holding a key's value of 16 or more characters under another name (`ANTHROPIC_KEY`); `COUNCIL_PYTEST_ENV=NAME,...` lets named variables other than the council's own (or copies of them) through. The report lists the withheld names, never their values. Nor can the suite read the keys from the council: they are not in the council's environment block (`/proc/<pid>/environ`), nor is a copy of one of 16 characters or more, the council is not dumpable, and the suite starts without `CAP_SYS_PTRACE` and, where the kernel has Landlock, in a domain of its own (see [Keys and the processes the council starts](#keys-and-the-processes-the-council-starts)). WARN when the council holds a key and a green suite could still have read it: a key left in the council's environment block; the council's memory, or the memory or environment block of a process above it that holds the keys (the notebook kernel, your shell, a wrapper started with a key), as far as the launcher could open them once confined; the command line of a process above that holds a key; the memory of any other process above the council that the launcher could open; a suite outside any Landlock domain that kept `CAP_SYS_PTRACE` or could regain it through a setuid program; a council left dumpable; a launcher report something else wrote to; or a key of the council's own shorter than 16 characters, since a copy of it under another name cannot be told from a setting, so none is withheld or reported. Credential-named settings that hold no key (`SSH_AUTH_SOCK`, `COUNCIL_CODEX_AUTH`, a flag) never count, nor do keys `COUNCIL_PYTEST_ENV` hands the suite. |
 | `prompt_size` | a rendered prompt exceeds 1,250,000 bytes |
 | `prompt_secret_scan`, `prompt_holdout_scan` | the rendered prompts contain a secret or a sealed path |
-| `stage0_error` | Stage 0 could not finish (a staged file the OS will not read, a sealed hold-out that cannot be listed, an internal error): nothing has been shown safe, so the run is blocked like any other violation. A file that is not UTF-8 and a sample DuckDB cannot open are `sample_policy` FAILs instead; a git that fails is an `artifact_integrity` WARN (routine) or FAIL |
+| `stage0_error` | Stage 0 could not finish (a staged file the OS will not read, a sealed hold-out that cannot be listed, an internal error): nothing has been shown safe, so the run is blocked like any other violation. A file that is not UTF-8 and a sample DuckDB cannot open are `sample_policy` FAILs instead; a git that fails is an `artifact_integrity` WARN at routine and a FAIL at prestate-freeze and live-deploy |
 
 The escalation payload is scanned again just before it is sent. A hit aborts the run with exit 1, and nothing
 is sent. Every repair prompt, which quotes the reply it repairs, is scanned the same way, but a flagged one does
@@ -327,7 +358,12 @@ both. Before DuckDB starts, the child jails itself (`council/jail.py`):
   signals or abstract sockets outside the jail (ABI 6+). A sealed file inside a readable tree stays unreadable:
   the tree is opened up around it;
 - seccomp: no sockets, exec, new sessions or process groups, signals to other processes, ptrace, namespaces,
-  io_uring or rlimit increases.
+  io_uring or rlimit increases. The filter exists for x86_64 and aarch64 with a 64-bit Python. A 32-bit Python
+  under a 64-bit kernel gets none: it calls through another syscall table than the one `uname` names. The jail
+  reports seccomp only once the kernel counts one more filter on the process than before (`Seccomp_filters` in
+  `/proc/thread-self/status`, opened before Landlock closes `/proc`), so a filter it inherited, from a
+  container runtime say, does not pass for its own. A kernel that keeps no count (before 5.9) leaves the mode
+  (`PR_GET_SECCOMP`).
 
 Python snippets run only where Landlock is in force. Elsewhere (e.g. a kernel built without it) they are
 `blocked`, and SQL still runs on the locked connection. `python -m council doctor` reports which applies.
@@ -352,10 +388,12 @@ account alone:
   at least one work from the registry;
 - between them, the two reviews address all five literature mandates. A claim may say a mandate does not apply,
   and why;
-- Stage 0 raised no WARN: no declared hold-out, no git HEAD, a hold-out window other than 30 days, or a green
-  baseline suite that the sealed-file tripwire could not fully watch or that could have read the council's keys
-  all go to the judge. Staged files that differ from a known git HEAD, or are not in it, do not count, since the
-  per-file hashes pin the reviewed code.
+- Stage 0 raised no WARN: no declared hold-out, no git HEAD or a git that could not compare the staged files with
+  it (one without a work tree included), staged files outside the repository (git never compares them), a
+  hold-out window other than 30 days, or a green baseline suite that the sealed-file tripwire could not fully
+  watch or that could have read the council's keys all go to the judge. Staged files that differ from a known git
+  HEAD, or are not in it, do not count once git has compared them, since the per-file hashes pin the reviewed code
+  and the reviewers' run context names those files (up to ten of each kind, then how many more).
 
 Three checks name defects that are an automatic FAIL wherever they are found, required or not: an unweighted
 per-fill mean in place of `settle_cw` (`uses_settle_cw`), fills booked on touch or Q=0 assumed without queue
@@ -366,9 +404,16 @@ the check holds, not that the defect is there. Outside the required set (`requir
 does not keep a PASS off the fast path, and READ.md notes that the run did not establish it.
 
 The decision section of `READ.md` lists every condition that sent the run to the judge, under "Sent to the
-judge because:", and any such notes. When the run needed the judge but none was called (`--synth none`, or an
-escalation payload withheld by the outbound scan), the same list is headed "Escalation needed because (judge not
-called):".
+judge because:", and any such notes. That heading needs a judge call that came back. When the call was handed to
+the judge's backend but failed (no connection, refused, timed out), the same list is headed "Escalation needed
+because (the judge call failed):". When no call was made at all (`--synth none`, an escalation payload withheld by
+the outbound scan, a judge with no key, or a provider lock that never freed), it is headed "Escalation needed
+because (judge not called):". Each call records whether its prompt was handed to the judge's backend
+(`meta.attempted` in READ.json). A call that then failed to connect or was refused still counts as attempted, since
+this process cannot tell how much of it reached the provider. The decision lines say the same: "judge call failed:"
+or "judge not called:", with the reason. The provenance section shows each judge call's served model and stop
+reason, or "not attempted", and its error in a code span. A reply that came back refused (`stop_reason` `refusal`)
+or cut off (`max_tokens`) fails closed but keeps its served model and stop reason.
 
 ## Escalation and the READ report
 
@@ -424,8 +469,8 @@ terminal. Staged paths may not contain control characters.
 
 | role | transport | notes |
 |---|---|---|
-| Reviewer_Alpha | `google.colab.ai.generate_text(prompt, model_name=...)` in Colab; otherwise `agy -p PROMPT` | `agy` runs under a pseudo-terminal, since it prints nothing without one. Prompts over 100,000 bytes go through a `REVIEW_PROMPT.md` file in an empty work directory. |
-| Reviewer_Beta | `codex exec --sandbox read-only --ephemeral --output-schema council/schema.json --skip-git-repo-check --color never -o LAST [-m MODEL] -c model_reasoning_effort="high" -c shell_environment_policy.inherit="core" -` | The prompt goes on stdin and the working directory is empty. `--beta-auth auto` (the default) uses the ChatGPT sign-in (`codex login --device-auth`, stored in `$CODEX_HOME/auth.json`) when there is one, and then keeps `CODEX_API_KEY` from codex, which would otherwise override the sign-in; with no sign-in it uses `CODEX_API_KEY`. `chatgpt` and `api-key` force one or the other. `OPENAI_API_KEY` is never used. The mode is recorded in the READ provenance. The agent's shell commands inherit only codex's core variables. codex runs in its own process group, which is killed as a whole on timeout (the npm launcher and the native binary). |
+| Reviewer_Alpha | `google.colab.ai.generate_text(prompt, model_name=...)` in Colab; otherwise `agy -p PROMPT` | `agy` runs under a pseudo-terminal, since it prints nothing without one. Prompts over 100,000 bytes go through a `REVIEW_PROMPT.md` file in an empty work directory. Its output is read as UTF-8 whatever the locale, with bytes that are not UTF-8 replaced. |
+| Reviewer_Beta | `codex exec --sandbox read-only --ephemeral --output-schema council/schema.json --skip-git-repo-check --color never -o LAST [-m MODEL] -c model_reasoning_effort="high" -c shell_environment_policy.inherit="core" -` | The prompt goes on stdin and the working directory is empty. The reply is read from `LAST` only as a regular file, without following a link, and only up to 1,000,000 bytes, the cap on codex's output; anything else there fails the call. `--beta-auth auto` (the default) uses the ChatGPT sign-in (`codex login --device-auth`, stored in `$CODEX_HOME/auth.json`) when there is one, and then keeps `CODEX_API_KEY` from codex, which would otherwise override the sign-in; with no sign-in it uses `CODEX_API_KEY`. `chatgpt` and `api-key` force one or the other. `OPENAI_API_KEY` is never used. The mode is recorded in the READ provenance. The agent's shell commands inherit only codex's core variables. codex runs in its own process group, which is killed as a whole on timeout (the npm launcher and the native binary). |
 | Synthesizer (judge) | Anthropic Python SDK | `claude-sonnet-4-6` at routine and `claude-opus-4-6` forced at prestate-freeze and live-deploy (pinned by the spec). Server-side model fallback is not enabled, so the model that adjudicates is the model the gate names. The served model is recorded. |
 
 Alpha and Beta run in parallel threads, and each sees only its own prompt. Calls to one provider are serialized
@@ -433,51 +478,139 @@ by a `flock` on `LOCK_DIR/provider-<name>.lock`, which `flock(1)` also respects.
 machine user, so every council run on the host queues on the same subscription whatever its run root:
 `--lock-dir`, else `$COUNCIL_LOCK_DIR`, else `$XDG_RUNTIME_DIR/pm-maker-council/locks`, else
 `~/.cache/pm-maker-council/locks`. A call that times out but cannot be cancelled (a `google.colab.ai` request
-runs in a thread) keeps its provider lock until it really ends. Every prompt is checked before anything is
-sent: if one prompt is flagged, none is sent.
+runs in a thread) keeps its provider lock until it really ends. Every prompt is checked before anything is sent:
+if one prompt is flagged, none is sent. Each CLI call's scratch directory is removed when the call ends; what
+cannot be removed (a helper still writing there, a file made immutable, a tree too deep to walk) stays behind,
+and the call keeps its reply and its record.
 
 The reviewer CLIs get an allow-listed environment: `PATH`, `HOME`, locale, terminal, temporary-directory, XDG,
-CA-bundle and proxy variables, plus the provider's own (`CODEX_HOME` and `CODEX_API_KEY` for codex; the Gemini
-and Google Cloud variables for agy). `COUNCIL_CODEX_ENV` / `COUNCIL_AGY_ENV` (comma-separated names) add more,
-but never `ANTHROPIC_API_KEY`, Colab's model-proxy token (`MODEL_PROXY_API_KEY`), the vault passphrase or the
-other provider's credentials. In the tests, every
-transport is a fake: a fake
-`google.colab` module, a fake `agy` that prints only on a TTY, a fake `codex` that checks its argv, stdin and
+CA-bundle and proxy variables, plus the provider's own (`CODEX_HOME` and `CODEX_API_KEY` for codex; the Gemini and
+Google Cloud variables for agy). An `LC_*` variable goes only as a locale setting: one named like a credential, or
+holding the value of any key the council holds, stays behind (ssh's `SendEnv LC_*` is a common way to forward a
+token, `LC_GITHUB_TOKEN`). `COUNCIL_CODEX_ENV` / `COUNCIL_AGY_ENV` (comma-separated names) add more, but never
+`ANTHROPIC_API_KEY`, Colab's model-proxy token (`MODEL_PROXY_API_KEY`), the vault passphrase or the other
+provider's credentials, nor a variable of another name that holds one of their keys of 16 or more characters (a
+copy of a shorter key cannot be told from a setting, so a listed one goes, and the launch record names that key as
+a way). The provider's own variables go even when another variable holds the same key (one gateway key for both
+CLIs, or for a CLI and the judge, which READ.md then notes), except that codex gets no `CODEX_API_KEY` when it runs
+on a ChatGPT sign-in. Each CLI's launch record counts the keys it is handed as given, so a way to one of them is no
+finding. In the tests, every transport is a fake: a
+fake `google.colab` module, a fake `agy` that prints only on a TTY, a fake `codex` that checks its argv, stdin and
 working directory, and a fake Anthropic client. These paths have not been run against the live services.
 
 ### Keys and the processes the council starts
 
 A scrubbed environment is not enough on Linux. A child can read `/proc/<parent pid>/environ`, which holds
 the environment its parent was started with, whatever the parent removed later. On the kernel we measured
-(Linux 6.18), root can read it even without `CAP_SYS_PTRACE`. A child of the same user can often read the
-parent's memory too. So the council keeps the keys away from the children it does not control (the baseline suite, `agy`,
-`codex`) in three ways (`council/envguard.py`, `council/jail.py`):
+(Linux 6.18), root can read it even without `CAP_SYS_PTRACE`, and from inside a Landlock domain. A child of the
+same user can often read the parent's memory too. So the council keeps the keys away from the children it does
+not control (the baseline suite, `agy`, `codex`, and the installers the notebook runs) in these ways
+(`council/envguard.py`, `council/jail.py`):
 
 - **No key in the environment block.** The notebook's `council(...)` hands the keys to the council through a
   pipe (`envguard.handover`). The council reads them into `os.environ`, which lives in heap memory that
-  `/proc/<pid>/environ` does not show. Started from a terminal with the keys exported, the council first moves
-  them to the heap, then zeroes their values in its own environment block. `os.environ`, `getenv` and its
-  children keep them.
+  `/proc/<pid>/environ` does not show; a variable of another name that holds one of their values of 16 or more
+  characters (`ANTHROPIC_KEY` beside `ANTHROPIC_API_KEY`) is not handed on, and with one in git's configuration
+  (`GIT_CONFIG_VALUE_<n>`) neither is the rest of that configuration, so git still starts. Started from a
+  terminal with the keys exported, the council first moves them to the heap, then zeroes their values in its own
+  environment block, and those of any variable that holds a key's value of 16 or more characters under another
+  name. `os.environ`, `getenv` and its children keep them. A broken hand-over (a stale fd, a pipe still open for
+  writing, a malformed payload) is reported and never waited on.
 - **Not dumpable.** The council sets `PR_SET_DUMPABLE` to 0. A process of the same user without
-  `CAP_SYS_PTRACE` can then read neither its memory nor its `/proc` entries.
+  `CAP_SYS_PTRACE` can then not open its memory (`/proc/<pid>/mem`, `process_vm_readv`). It does not close the
+  environment block: on the kernel we measured, a root child that keeps `CAP_SYS_ADMIN` or `CAP_PERFMON` (the
+  confined suite does) still opens a non-dumpable process's `environ` and `maps`. Scrubbing, not
+  non-dumpability, keeps the keys out of the council's block, and the launcher's report says what it could open.
+  Its command line and status stay readable; they hold no key. In Colab, `council_env()` makes the notebook
+  kernel non-dumpable too, before it reads a secret.
 - **Confined children.** The suite and both CLIs start through `python -I -S council/jail.py --confine`. The
-  launcher takes `CAP_SYS_PTRACE` out of their bounding, inheritable and ambient sets. Where the kernel has
-  Landlock, it also puts them in a domain of their own, and the kernel then refuses them ptrace access
-  (`/proc/<pid>/mem`, `process_vm_readv`) to every process outside it, root included. That covers the council,
-  the notebook kernel (which holds `COUNCIL_ENV`) and your shell. The domain is a signal scope (Landlock ABI
-  6+), which restricts nothing else. On older ABIs, only the suite gets a domain, one that denies creating
-  block devices and so also stops `mount(2)`; the CLIs, whose own sandboxes may mount, get none. An
-  unprivileged suite gets `no_new_privs` with its domain (setuid programs then gain no privileges).
+  launcher takes `CAP_SYS_PTRACE` out of their bounding, inheritable and ambient sets, and out of its own sets.
+  It sets `no_new_privs`, so no setuid or file-capability program they run gains a privilege, `CAP_SYS_PTRACE`
+  included. Where the kernel has Landlock, it puts them in a domain of their own, and the kernel then refuses
+  them ptrace access (`/proc/<pid>/mem`, `process_vm_readv`) to every process outside it, root included. That
+  covers the council, the notebook kernel (which holds `COUNCIL_ENV`) and your shell. The domain is a signal
+  scope (Landlock ABI 6+), which restricts nothing else. On older ABIs, only the suite gets a domain, one that
+  denies creating block devices and so also stops `mount(2)`; the CLIs, whose own sandboxes may mount, get
+  none. With `no_new_privs`, a launcher without `CAP_SYS_ADMIN` (not root) enters the domain too. Codex's own
+  sandbox (bubblewrap in a user namespace, not a setuid helper) works under `no_new_privs`.
+- **A report the child cannot write.** The launcher, once confined, tries to open the memory and environment
+  block of the council and of every process above it, then writes what held to a pipe that only it and the
+  council hold, and closes its end before the command starts. The council caps the report at what it can grant
+  itself (a launcher cannot claim a domain the council could not give it), and a second line in the pipe marks
+  the report as tampered: only a process that reached the council's file descriptors could have written it.
+- **The processes that hold the keys.** The council is not the only one: the process that started it (the notebook
+  kernel, your shell) holds them too. So does any process above whose environment block holds a key (a shell or a
+  `bash` or `timeout` wrapper that was started with it, say from a parent shell that exported it), or whose
+  command line does (`timeout 2h env ANTHROPIC_API_KEY=... python -m council`), and that process's parent, which
+  passed it on. The council records them as the child starts, so one that exits during the run still counts. Each
+  one's memory and environment block counts, as far as the confined launcher could open it, and its command line
+  always does: any process may read it, whatever confines it. Any other process above whose memory the launcher
+  could open counts too, since the keys may have passed through it. A key is the value of one of the council's own
+  credentials (`ANTHROPIC_API_KEY`, `CODEX_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`,
+  `GOOGLE_APPLICATION_CREDENTIALS`, `COUNCIL_VAULT_PASSPHRASE`, `MODEL_PROXY_API_KEY`), at any length, or of
+  another credential-named variable, at 16 or more characters. Under any other name a shorter value is never
+  reported: a 10-character `PGPASSWORD` in your shell does not count, nor does a placeholder such as
+  `OPENAI_API_KEY=EMPTY` (the council never uses `OPENAI_API_KEY`), though children are kept from both all the
+  same. At 16 characters or more, a name that says it holds a key (`TOKEN`, `SECRET`, `PASSWORD`, `PASSPHRASE`,
+  `API_KEY`, `ACCESS_KEY`, `PRIVATE_KEY`, `AUTHORIZATION`) is one whatever its value looks like (a path, a host, a
+  web address), unless the name is a path variable's. Not keys: a path in a variable named for one (`*_FILE`,
+  `*_PATH`, `*_DIR`, `GOOGLE_APPLICATION_CREDENTIALS`), whether or not the file exists; in a variable whose name
+  says only `AUTH` or `CREDENTIAL`, author names, sockets and X authority files (`GIT_AUTHOR_NAME`,
+  `SSH_AUTH_SOCK`, `XAUTHORITY`), a host name or a bare web address (`NEXTAUTH_URL=http://localhost:3000`) and an
+  existing file's path; and short flags and settings (`USE_AUTH_EPHEM=1`, `COUNCIL_CODEX_AUTH=chatgpt`). Settings
+  are withheld from children all the same. A variable of any name that holds a key's value of 16 or more
+  characters holds that key: it is withheld, scrubbed and reported like the key
+  (`export ANTHROPIC_API_KEY="$ANTHROPIC_KEY"` leaves `ANTHROPIC_KEY` in the shell's block). A copy of a shorter
+  key cannot be told from a setting, so none is scrubbed or reported, and the suite is not kept from one (a
+  reviewer CLI is still kept from an `LC_*` copy that `COUNCIL_<PROVIDER>_ENV` does not list, see above): a key of
+  the council's own that is shorter than 16 characters counts as a way to the keys for every child not handed it
+  (`COUNCIL_VAULT_PASSPHRASE: shorter than 16 characters, ...`), which makes `baseline_pytest` a WARN; a child
+  handed the same value as a key of its own does not count it (one short gateway key in `CODEX_API_KEY` and
+  `GEMINI_API_KEY` is no way for a CLI handed it under its own name; codex on a ChatGPT sign-in is handed
+  neither, so both still count for it). An ancestor
+  holds a key when its block has the same name with the same value, or a variable of any name with that value of
+  16 or more characters. Which keys count is decided as the child starts, so nothing it does to files or variables
+  changes it; a key the child is handed on purpose (the suite's `COUNCIL_PYTEST_ENV`, a reviewer CLI's own key)
+  does not count for that child.
+- **Installers and other helpers without keys.** `bootstrap()` installs missing requirements and the Codex CLI
+  before it reads any secret, and once the kernel has read them, `pip_install()` and `install_codex_cli()`
+  refuse to start one. pip, npm and `codex_login()` (`codex login --device-auth`) start through the same
+  launcher, with `no_new_privs` and no credential-named variable, nor any variable holding a key's value of 16
+  or more characters, in their environment; a copy in git's configuration (`GIT_CONFIG_VALUE_<n>`) takes the
+  rest of that configuration with it, so git still starts. gpg (the vault), the demo's git and the doctor's
+  launcher probe get the same environment (gpg reads the vault passphrase it needs on its standard input, and
+  nothing else).
+- **git without keys.** Stage 0's git calls get an environment with no credential-named variable and no copy of
+  a key of 16 or more characters under another name, except in git's configuration entries (`GIT_CONFIG_COUNT`,
+  `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_VALUE_<n>`), which git needs whole; and they run no program a repository's
+  config names (no hook, no clean filter).
 
-`python -m council doctor` and the READ provenance report what held. The `baseline_pytest` check records it
-(`confinement`, `council_environ_exposed`, `keys_within_reach`), and each CLI reply records `confinement`. When
-the council holds keys and one of these ways to them stayed open for the suite, `baseline_pytest` is a WARN,
-which keeps the run off the fast path. What this does not cover:
+`python -m council doctor` shows how the suite and the CLIs would start here (its `suite launcher` and
+`CLI launcher` lines, from one run of the launcher with each setting), and the READ provenance reports what
+held. The `baseline_pytest` check records it (`confinement`, `council_environ_exposed`, `keys_within_reach`).
+Each CLI call that started records, whether it returned a reply or failed, `confinement`; `keys_within_reach`
+when a way to the keys stayed open; and `council_keys_given` when the CLI's own key has the value of the judge's
+key, the vault passphrase or Colab's token; a call whose CLI could not be started at all (no pty device or
+process to be had) records none of them. When the council holds keys and one of these ways stayed open for the
+suite, `baseline_pytest` is a WARN, which keeps the run off the fast path. A shell that was itself started with
+a key in its environment (exported in its parent shell, `env ANTHROPIC_API_KEY=... bash`, a shell a tool
+started) is such a way on the kernel we measured
+(`environment block of bash (pid N), which started the council with the keys: ANTHROPIC_API_KEY`); a key the
+shell exported after it started is in its memory, not in that block. Start the council from the notebook, or
+hand the keys over through the pipe, and never put a key on a command line. What this does not cover:
 - A root child keeps its other capabilities, and `CAP_SYS_ADMIN`, `CAP_BPF` or `CAP_SYS_MODULE` reach any
   memory through the kernel. On Colab everything runs as root, so a suite you do not trust needs a VM of its
   own.
 - The notebook kernel's own environment block is the one Colab started it with.
 - The CLIs' OAuth state on disk (`~/.codex`, `~/.gemini`) is readable by every process of the user.
+- A child that can write your files can leave code behind that a later council run executes: the council's own
+  source, Python's user site-packages, a shell startup file. Confinement covers what a child can read while the
+  council runs, not what it leaves on disk.
+- A process that already reaches the council's file descriptors can read the launcher's line and replace it
+  whole. Such a process can read the council's memory anyway; the report cannot vouch for a machine that is
+  already compromised.
+- A CLI whose own sandbox needs a setuid helper (rootless podman's `newuidmap`, say) cannot use it under
+  `no_new_privs`.
 
 ## OAuth vault (`council/colab_bootstrap.py`)
 
@@ -503,8 +636,17 @@ path outside it (on the VPS, say) is used as given.
 - **Left out:** bulky state that is not OAuth state (`sessions`, `log`, `logs`, `tmp`, `cache` and
   `history.jsonl`, at any depth) is not packed, and `vault pack` lists what it left out. A file over 50 MiB is
   refused. A vault over 200 MiB in all always aborts the pack, `skip_refused` or not, because unpacking would
-  refuse it. Before the new vault replaces the old one, its archive goes through the same checks as unpacking,
-  so a vault that could not be unpacked never overwrites one that can.
+  refuse it. The refusal names the largest entries; leave bulky files or directories out by name with
+  `vault pack --exclude NAME` (repeatable) or `pack_oauth_vault(exclude=DEFAULT_EXCLUDES + (...))`. A name
+  matches an entry's own name at any depth (`antigravity`, `browser_profile`), or a whole vault directory
+  (`.gemini` leaves Gemini's state out). A path (`.gemini/antigravity`) or a sign-in file (`auth.json`,
+  `oauth_creds.json`, `google_accounts.json`, the state the vault exists to carry) is a usage error (exit 64). An
+  exclude that matched nothing is reported, by `vault pack`, by the size refusal and by the notebook's save cell
+  (a name found only under a directory already left out, excluded or refused, matched something; the vault
+  never looks inside a link to a directory, so the report then names the links it left out, where the name may
+  be), which labels what you excluded "excluded by you" and the defaults "not OAuth state". Before the new vault
+  replaces the old one, its archive goes through the same checks as unpacking, so a vault that could not be
+  unpacked never overwrites one that can.
 - **Unpacking:** tries only the method the vault was packed with (`method="fernet"` by default; `"gpg"`, or
   `vault unpack --method gpg`, for a gpg vault), so a file without the council header never reaches gpg.
   A gpg vault counts only if gpg decrypted it with the passphrase and verified its integrity (MDC or AEAD).

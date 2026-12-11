@@ -40,6 +40,7 @@ from __future__ import annotations
 import bisect
 import csv
 import glob
+import hashlib
 import json
 import math
 import os
@@ -55,7 +56,7 @@ from collections import Counter
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 from . import envguard
 from .bundle import SAMPLE_MAX_ROWS, Bundle, Payload, StagedPath, load_payload, sha256_file
@@ -1330,29 +1331,270 @@ def parse_sha256sum(text: str) -> list[tuple[str, str]]:
     return out
 
 
+# SUDO_UID: run as root through sudo, git accepts a repository the invoking user owns (safe.directory).
+GIT_ENV_KEEP = frozenset({"PATH", "HOME", "XDG_CONFIG_HOME", "LANG", "LANGUAGE", "TMPDIR", "TZ", "SYSTEMROOT",
+                          "SUDO_UID"})
+# git's global pathspec settings: Stage 0 passes --literal-pathspecs, and git refuses to combine that with a glob or
+# case-blind one, so none of them is passed on.
+GIT_PATHSPEC_VARS = frozenset({"GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS",
+                               "GIT_ICASE_PATHSPECS"})
+
+
+def git_env(environ: dict[str, str] | None = None) -> dict[str, str]:
+    """The environment Stage 0 runs git with: what git reads (``PATH``, ``HOME`` and ``XDG_CONFIG_HOME`` for the
+    user's config, the locale, ``TMPDIR``, ``SUDO_UID``, ``GIT_*`` settings but the global pathspec ones,
+    :data:`GIT_PATHSPEC_VARS`), never a credential-named variable and no copy of a key of 16 or more characters
+    under another name (an ``LC_*`` variable ssh forwards; :func:`council.envguard.key_values`), except in git's
+    configuration entries (``GIT_CONFIG_COUNT``, ``GIT_CONFIG_KEY_<n>``, ``GIT_CONFIG_VALUE_<n>``), which git needs
+    whole (:func:`council.envguard.is_key_copy`). A repository's config can name programs for git to run; they
+    would get this environment, not the keys. ``GIT_NO_LAZY_FETCH`` keeps git from fetching an object a partial
+    clone lacks."""
+    src = os.environ if environ is None else environ
+    copies = envguard.key_values(envguard.held_secrets(src))
+    env = {k: v for k, v in src.items()
+           if (k in GIT_ENV_KEEP or k.startswith(("LC_", "GIT_"))) and k not in GIT_PATHSPEC_VARS
+           and not envguard.is_credential_name(k) and not envguard.is_key_copy(k, v, copies)}
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    return env
+
+
+def _git_error(proc: subprocess.CompletedProcess, default: str) -> str:
+    """git's own reason for a failure: its first ``fatal:`` or ``error:`` line (hints follow it), else its last
+    line, at most 200 characters."""
+    lines = [ln.strip() for ln in (proc.stderr or "").splitlines() if ln.strip()]
+    return next((ln for ln in lines if ln.startswith(("fatal:", "error:"))), lines[-1] if lines else default)[:200]
+
+
+# Where a repository, its work tree, index and object store are: git exports these to the hooks and aliases it runs,
+# and a shell can export them too. Config passed in the environment (GIT_CONFIG_COUNT, GIT_CONFIG_PARAMETERS:
+# safe.directory, url rewrites) is not one.
+GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_IMPLICIT_WORK_TREE", "GIT_PREFIX",
+                     "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES")
+# Those of them that hold one path, which git reads relative to its own working directory.
+_GIT_PATH_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY")
+
+
+def _inherited_repository(git: Callable[..., subprocess.CompletedProcess], env: dict[str, str]
+                          ) -> tuple[str | None, dict[str, str]]:
+    """Why the repository variables the council inherited (:data:`GIT_LOCATION_VARS`: a hook gets ``GIT_DIR``)
+    point git at another repository than the one it finds from the project directory (None when they do not, or
+    none is set), and the environment git runs with from then on. Variables that name the project's own repository
+    are set aside, so git finds the work tree from the project directory: a hook in a linked worktree gets that
+    worktree's ``GIT_DIR``, with which git takes the current directory for the top of the work tree. A relative
+    path is read from the council's working directory, where whoever exported it meant it: ``git submodule
+    foreach`` and ``git --git-dir=.git <alias>`` export ``GIT_DIR=.git`` for the directory they run the command
+    in, while git runs here in the project directory, which may lie below it."""
+    inherited = [k for k in GIT_LOCATION_VARS if k in env]
+    if not inherited:
+        return None, env
+    plain = {k: v for k, v in env.items() if k not in GIT_LOCATION_VARS}
+    try:
+        here = os.getcwd()
+    except OSError:                 # no working directory left: git then reads one from the project directory
+        here = ""
+    meant = {k: os.path.join(here, v) if k in _GIT_PATH_VARS and here and v and not os.path.isabs(v) else v
+             for k, v in env.items()}
+    where = ("rev-parse", "--absolute-git-dir", "--show-toplevel")
+    found = git(*where, environ=plain)
+    named = git(*where, environ=meant)
+
+    def repository(proc: subprocess.CompletedProcess) -> str | None:
+        lines = proc.stdout.splitlines() if proc.returncode == 0 else []
+        return os.path.realpath(lines[0]) if lines and lines[0] else None
+    if repository(found) == repository(named):          # the same repository, or none either way
+        return None, plain
+
+    def said(proc: subprocess.CompletedProcess, none: str) -> str:
+        return (" with the work tree ".join(proc.stdout.splitlines()) if proc.returncode == 0
+                else f"{none} ({_git_error(proc, 'no repository')})")
+    return (f"the inherited {', '.join(inherited)} {'points' if len(inherited) == 1 else 'point'} git at "
+            f"{said(named, 'no repository')}, not at the repository the project directory is in "
+            f"({said(found, 'none')}), whose HEAD alone pins the staged files"), env
+
+
+class _Untrusted(Exception):
+    """HEAD's objects do not show what HEAD holds: git could not read one, or one is not what its id says."""
+
+
+_TREE_MODE = re.compile(rb"[0-7]+")      # a tree entry's mode: octal digits, nothing else (tree-walk.c)
+
+
+def _canon_mode(mode: int) -> int:
+    """A tree entry's mode as git uses it (``canon_mode``): its type bits decide, so a regular file is 100644 or
+    100755, a link 120000, a directory 040000, and any other mode a gitlink (160000)."""
+    kind = mode & 0o170000
+    if kind == 0o100000:
+        return 0o100755 if mode & 0o100 else 0o100644
+    return kind if kind in (0o120000, 0o040000) else 0o160000
+
+
+def _head_entries(git: Callable[..., subprocess.CompletedProcess], root: Path, head: str, rels: list[str]
+                  ) -> dict[str, tuple[str, str, str]]:
+    """``rels`` (paths below the work tree's top, ``root``) as HEAD holds them: path -> (mode, type, object id),
+    as ``git ls-tree -r`` lists them; a path HEAD lacks, or holds as a directory, is left out.
+
+    HEAD's commit and each tree down to a path's directory are read here, and each must hash to the id it is read
+    by: git mostly reads an object without checking that (``git show HEAD:path`` reads a substituted commit or
+    tree unchecked, ``git ls-tree -r`` a substituted subtree), so an object copied over another's file in ``.git``
+    could stand an edited directory in for HEAD's, with no ref, replace ref or config changed. Each is read as git
+    reads it (``tree-walk.c``, ``commit.c``): a commit starts ``tree <id>``, and an entry's mode is octal digits,
+    which git takes by their type bits (to git, ``644`` is a gitlink and ``120644`` a link). A tree whose entries
+    git cannot read, or whose names hold a ``/`` (a checkout writes such an entry as that path, where ``git show``
+    reads another) or repeat, does not pin the files below it. Last, ``git ls-tree -r``, given the same paths, must
+    list each exactly as the trees hold it, once: it reads the same trees, so this fails where git parses them
+    otherwise (a commit git calls bogus; an entry out of git's order that makes the listing skip a path), though
+    not where only a path lookup (``git show HEAD:path``) misses a file a checkout still writes. Each of these
+    raises :class:`_Untrusted`. What is checked is what HEAD's id pins: an edited second copy of an object, filed
+    under the same id in another pack or an alternate, can still make a checkout from this repository write other
+    files (``git fsck`` reports it). A path's own object is not read: the working file is hashed and compared with
+    its id."""
+    algo = {40: "sha1", 64: "sha256"}.get(len(head))
+    if algo is None or not re.fullmatch(r"[0-9a-f]+", head):
+        raise _Untrusted(f"HEAD's id {head[:80]!r} is neither a SHA-1 nor a SHA-256 object id")
+    width = len(head) // 2
+
+    def read(oids: list[str], kind: str) -> dict[str, bytes]:
+        unique = list(dict.fromkeys(oids))
+        proc = git("cat-file", "--batch", cwd=root, input="".join(f"{o}\n" for o in unique).encode(), raw=True)
+        if proc.returncode != 0:
+            raise _Untrusted(_git_error(proc, "git cat-file failed"))
+        out, at, bodies = proc.stdout, 0, {}
+        for oid in unique:
+            end = out.find(b"\n", at)
+            header = out[at:end].decode("ascii", "replace").split() if end >= 0 else []
+            if len(header) != 3 or header[0] != oid or not header[2].isdigit():
+                said = " ".join(header[1:]) or "no answer"
+                raise _Untrusted(f"git could not read HEAD's {kind} {oid[:12]} ({said[:80]})")
+            size = int(header[2])
+            body = out[end + 1:end + 1 + size]
+            at = end + 2 + size
+            if len(body) != size:
+                raise _Untrusted(f"git cut HEAD's {kind} {oid[:12]} short")
+            if header[1] != kind:
+                raise _Untrusted(f"HEAD names {oid[:12]} as a {kind}, but it is a {header[1]}")
+            if hashlib.new(algo, f"{kind} {size}\0".encode() + body).hexdigest() != oid:
+                raise _Untrusted(f"HEAD's {kind} {oid[:12]} does not hash to its id: .git holds another object "
+                                 "under that name (git fsck reports it), so HEAD does not pin what git shows")
+            bodies[oid] = body
+        return bodies
+
+    def entries(oid: str, body: bytes) -> dict[bytes, tuple[int, str]]:
+        """A tree's entries: name -> (mode as git takes it, object id)."""
+        kids: dict[bytes, tuple[int, str]] = {}
+        at = 0
+        while at < len(body):
+            space = body.find(b" ", at)
+            nul = body.find(b"\0", space + 1) if space >= 0 else -1
+            mode, name, ref = body[at:space], body[space + 1:nul], body[nul + 1:nul + 1 + width]
+            if space < 0 or nul < 0 or len(ref) != width or not _TREE_MODE.fullmatch(mode) or not name:
+                raise _Untrusted(f"HEAD's tree {oid[:12]} is malformed: git cannot read its entries")
+            if b"/" in name or name in kids:
+                why = (f"two entries are named {os.fsdecode(name)!r}" if name in kids else
+                       f"an entry is named {os.fsdecode(name)!r}, which a checkout writes as that path")
+                raise _Untrusted(f"HEAD's tree {oid[:12]} is malformed: {why} (git fsck reports it), so HEAD does "
+                                 "not pin one version of the files below it")
+            kids[name] = (_canon_mode(int(mode, 8)), ref.hex())
+            at = nul + 1 + width
+        return kids
+
+    named = re.match(rb"tree ([0-9a-fA-F]{%d})\n" % len(head), read([head], "commit")[head])
+    if not named:
+        raise _Untrusted(f"HEAD's commit {head[:12]} is malformed: it does not start with its tree's id, so git "
+                         "cannot read it")
+    found: dict[str, tuple[str, str, str]] = {}
+    # directory -> (its tree's id, the paths below it), one depth at a time: each path is looked at once a level
+    level: dict[str, tuple[str, list[str]]] = {"": (named.group(1).decode().lower(), rels)}
+    while level:
+        trees = read([oid for oid, _ in level.values()], "tree")
+        below: dict[str, tuple[str, list[str]]] = {}
+        for d, (oid, under) in level.items():
+            kids = entries(oid, trees[oid])
+            prefix = f"{d}/" if d else ""
+            for rel in under:
+                name, deeper, _ = rel[len(prefix):].partition("/")
+                mode, ref = kids.get(os.fsencode(name), (0, ""))
+                if deeper:
+                    if mode == 0o40000:
+                        below.setdefault(prefix + name, (ref, []))[1].append(rel)
+                elif ref and mode != 0o40000:
+                    found[rel] = (f"{mode:06o}", "commit" if mode == 0o160000 else "blob", ref)
+        level = below
+    # git's own listing of the same objects must agree: exactly one entry per path, the one the trees hold
+    listed = git("ls-tree", "-r", "-z", "--full-tree", head, "--", *rels, cwd=root)
+    if listed.returncode != 0:
+        raise _Untrusted(_git_error(listed, "git ls-tree failed"))
+    shown: dict[str, list[tuple[str, ...]]] = {}
+    for entry in (e for e in listed.stdout.split("\0") if e):
+        meta, _, path = entry.partition("\t")
+        shown.setdefault(path, []).append(tuple(meta.split(" ")))
+
+    def said(listing: list[tuple[str, ...]]) -> str:
+        return " and ".join(" ".join(e[:2] + (e[2][:12],)) if len(e) == 3 else " ".join(e)[:60]
+                            for e in listing) or "nothing"
+    for rel in rels:
+        held = [found[rel]] if rel in found else []
+        if shown.get(rel, []) != held:
+            raise _Untrusted(f"git ls-tree lists {said(shown.get(rel, []))} at {rel} in HEAD, where HEAD's trees hold "
+                             f"{said(held)}, so HEAD does not pin one version of it")
+    return found
+
+
 def git_state(project_dir: Path, paths: Iterable[Path] = ()) -> dict:
     """git HEAD, which of ``paths`` (the staged files) differ from it, which are not in it at all (new, never
     committed) and how many lie outside the repository.
 
-    ``git status`` is not used: it refreshes the whole index, and to do that git re-reads (hashes) every tracked
-    file whose stat data is racily clean or has changed. In a project that commits its hold-out, that includes the
-    sealed files, and the armed audit hook cannot see a git child. So only ``rev-parse`` and a ``diff-index``
-    limited to the staged paths run. The paths are taken literally (no pathspec globs or magic), and Stage 0 has
-    already checked that none of them is sealed. ``--no-optional-locks`` keeps git from rewriting the index.
-    ``diff-index`` does not refresh stat data, so a file it lists is compared by content before it counts."""
-    def git(*args: str, cwd: Path = project_dir) -> subprocess.CompletedProcess:
-        return subprocess.run(["git", "--no-optional-locks", "--literal-pathspecs", "-C", str(cwd), *args],
-                              capture_output=True, text=True, timeout=30)
+    Each staged file HEAD has is compared by content: HEAD's object ids come from its trees, each of which, from
+    HEAD's commit down to a staged file's directory, must hash to its own id and be well formed, with
+    ``git ls-tree`` listing the same (:func:`_head_entries`), and ``hash-object --no-filters`` hashes the working
+    files (a link's target, for a link HEAD stores as one). The index plays no part, so neither its stat data, nor
+    an ``assume-unchanged`` or ``skip-worktree`` bit, nor an fsmonitor hook can make an edited file look like
+    HEAD's. No program the repository's config names (a hook, a clean filter) runs, so a file git stores through a
+    filter (LFS, CRLF conversion) counts as differing. ``git status`` is not used: it refreshes the whole index, and
+    to do that git re-reads every tracked file whose stat data is racily clean or has changed. In a project that
+    commits its hold-out, that includes the sealed files, and the armed audit hook cannot see a git child. Only the
+    staged paths are read, and Stage 0 has already checked that none of them is sealed. git runs with
+    :func:`git_env`, without the council's keys, and ignores replace refs (``git replace`` can stand another tree in
+    for HEAD's, which a fresh clone never gets): ``--no-replace-objects``, and ``core.useReplaceRefs=false`` on its
+    command line, which outranks the repository's own config (git before 2.42 reads a repository's
+    ``core.useReplaceRefs=true`` after ``--no-replace-objects`` and turns them back on). Inherited repository
+    variables (``GIT_DIR`` from a hook) that point git at another repository than the project's leave no HEAD at all
+    rather than another repository's; ones that name the project's own repository (a relative one read from the
+    council's working directory) are set aside, so git finds the work tree from the project directory. A git that
+    cannot compare (no work tree, as with ``core.bare``; a failing or timed-out command; an object that does not
+    hash to its id; a malformed commit or tree) leaves ``dirty_error``, never a silent match."""
+    env = git_env()
+
+    def git(*args: str, cwd: Path = project_dir, input: str | bytes | None = None,
+            environ: dict[str, str] | None = None, raw: bool = False) -> subprocess.CompletedProcess:
+        # ``env`` is read at each call: once the inherited variables are settled, every later call runs with it
+        proc = subprocess.run(["git", "--no-optional-locks", "--no-replace-objects", "-c", "core.useReplaceRefs=false",
+                               "--literal-pathspecs", "-C", str(cwd), *args], input=input, capture_output=True,
+                              env=env if environ is None else environ, timeout=30,
+                              **({} if raw else {"encoding": "utf-8", "errors": "surrogateescape"}))
+        if raw:             # bytes on stdout; git's messages as text, as _git_error reads them
+            proc.stderr = proc.stderr.decode("utf-8", "surrogateescape")
+        return proc
     try:
+        elsewhere, env = _inherited_repository(git, env)
         head = git("rev-parse", "HEAD")
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"head": None, "error": f"git unavailable: {exc}"}
+    if elsewhere:
+        return {"head": None, "error": elsewhere}
     if head.returncode != 0:
-        return {"head": None, "error": (head.stderr.strip().splitlines() or ["not a git repository"])[-1][:200]}
-    top = git("rev-parse", "--show-toplevel").stdout.strip()
-    state: dict = {"head": head.stdout.strip(), "toplevel": top, "dirty_tracked_files": 0, "dirty": []}
-    if not top:
+        return {"head": None, "error": _git_error(head, "not a git repository")}
+    state: dict = {"head": head.stdout.strip(), "toplevel": "", "dirty_tracked_files": 0, "dirty": []}
+    try:
+        shown = git("rev-parse", "--show-toplevel")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        state["dirty_error"] = f"git unavailable: {exc}"
         return state
+    top = shown.stdout.strip() if shown.returncode == 0 else ""
+    if not top:                                     # a bare repository, or core.bare set in its config
+        state["dirty_error"] = ("git has no work tree here, so nothing could be compared with HEAD: "
+                                + _git_error(shown, "rev-parse --show-toplevel printed nothing"))
+        return state
+    state["toplevel"] = top
     root = Path(os.path.realpath(top))
     rels: list[str] = []
     outside = 0
@@ -1367,29 +1609,42 @@ def git_state(project_dir: Path, paths: Iterable[Path] = ()) -> dict:
         return state
     rels = sorted(set(rels))
     try:
-        # ls-tree reads tree objects only, never a working file. diff-index skips a path HEAD lacks (a new file
-        # nobody committed yet), so those are listed here, or a reviewer would be told the code is HEAD's.
-        tree = git("ls-tree", "-r", "-z", "--name-only", "HEAD", "--", *rels, cwd=root)
-        if tree.returncode != 0:
-            state["dirty_error"] = (tree.stderr.strip().splitlines() or ["git ls-tree failed"])[-1][:200]
+        # Only HEAD's commit and trees are read here, never a working file. A path HEAD lacks (a new file nobody
+        # committed yet) is listed as such, or a reviewer would be told the code is HEAD's.
+        try:
+            in_head = _head_entries(git, root, state["head"], rels)   # path -> (mode, type, object id)
+        except _Untrusted as exc:
+            state["dirty_error"] = str(exc)
             return state
-        in_head = {c for c in tree.stdout.split("\0") if c}
         absent = [r for r in rels if r not in in_head]
         state.update(not_in_head_files=len(absent), not_in_head=absent[:50])
-        tracked = [r for r in rels if r in in_head]
-        diff = git("diff-index", "--name-only", "-z", "HEAD", "--", *tracked, cwd=root) if tracked else None
-        if diff is not None and diff.returncode != 0:
-            state["dirty_error"] = (diff.stderr.strip().splitlines() or ["git diff-index failed"])[-1][:200]
-            return state
-        dirty = []
-        for rel in (c for c in (diff.stdout if diff is not None else "").split("\0") if c):
+        dirty: list[str] = []
+        files: list[str] = []
+        for rel in (r for r in rels if r in in_head):
+            mode, kind, oid = in_head[rel]
             f = root / rel
-            if f.is_file() and not f.is_symlink():
-                blob = git("rev-parse", "--verify", "--quiet", f"HEAD:{rel}", cwd=root).stdout.strip()
-                now = git("hash-object", "--", rel, cwd=root)
-                if blob and now.returncode == 0 and now.stdout.strip() == blob:
-                    continue                                    # only touched: same content as HEAD
-            dirty.append(rel)
+            if kind != "blob":
+                dirty.append(rel)
+            elif mode == "120000":                              # HEAD has a link: compare where it points
+                now = git("hash-object", "--no-filters", "--stdin", cwd=root,
+                          input=os.readlink(f)) if f.is_symlink() else None
+                if now is None or now.returncode != 0 or now.stdout.strip() != oid:
+                    dirty.append(rel)
+            elif f.is_symlink() or not f.is_file():
+                dirty.append(rel)
+            else:
+                files.append(rel)
+        if files:
+            now = git("hash-object", "--no-filters", "--", *files, cwd=root)
+            if now.returncode != 0:
+                state["dirty_error"] = _git_error(now, "git hash-object failed")
+                return state
+            ids = now.stdout.split()
+            if len(ids) != len(files):
+                state["dirty_error"] = f"git hash-object returned {len(ids)} ids for {len(files)} files"
+                return state
+            dirty += [rel for rel, got in zip(files, ids, strict=True) if got != in_head[rel][2]]
+        dirty.sort()
     except (OSError, subprocess.TimeoutExpired) as exc:
         state["dirty_error"] = f"git unavailable: {exc}"
         return state
@@ -1403,11 +1658,18 @@ def git_status_note(git: dict) -> str | None:
         return None
     if git.get("dirty_error"):
         return "the staged files could not be compared with it"
+
+    def named(n: int, names: list[str]) -> str:
+        shown = names[:10]
+        more = n - len(shown)
+        return ", ".join(shown) + (f" and {more} more" if more > 0 else "")
     parts = []
     if git.get("dirty_tracked_files"):
-        parts.append(f"{git['dirty_tracked_files']} staged file(s) differ from it")
+        parts.append(f"{git['dirty_tracked_files']} staged file(s) differ from it: "
+                     f"{named(git['dirty_tracked_files'], git.get('dirty') or [])}")
     if git.get("not_in_head_files"):
-        parts.append(f"{git['not_in_head_files']} staged file(s) are not in it")
+        parts.append(f"{git['not_in_head_files']} staged file(s) are not in it: "
+                     f"{named(git['not_in_head_files'], git.get('not_in_head') or [])}")
     if git.get("outside_repo"):
         parts.append(f"{git['outside_repo']} staged file(s) lie outside its repository")
     return "; ".join(parts) or "the staged files match it"
@@ -1421,12 +1683,14 @@ def check_integrity(payload: Payload, bundle: Bundle, guard: HoldoutGuard, *, ga
     git = git_state(bundle.project_dir, [s.path for s in bundle.staged])
     status = PASS
     if not git.get("head"):
-        findings.append(f"git rev-parse HEAD failed: {git.get('error')}"
-                        + ("" if gate == "routine" else f" (gate {gate} requires a commit to pin the reviewed code)"))
+        findings.append(f"no git HEAD recorded: {git.get('error')}"
+                        + ("" if gate == "routine" else f" (gate {gate} requires a git HEAD to pin the reviewed code)"))
         status = WARN if gate == "routine" else FAIL
     elif git.get("dirty_error"):
-        findings.append(f"could not compare the staged files with git HEAD: {git['dirty_error']}")
-        status = WARN
+        findings.append(f"could not compare the staged files with git HEAD: {git['dirty_error']}"
+                        + ("" if gate == "routine" else f" (gate {gate} requires the reviewed code to be compared with "
+                                                        "the commit that pins it)"))
+        status = WARN if gate == "routine" else FAIL
     else:
         pinned = "HEAD alone does not identify the reviewed code (the per-file hashes do)"
         if git.get("dirty_tracked_files"):
@@ -1484,8 +1748,11 @@ def check_integrity(payload: Payload, bundle: Bundle, guard: HoldoutGuard, *, ga
               + (f"; expected manifest: {verified} OK" if bundle.manifest is not None else ""))
     manifest = {"git": git, "artifacts": artifacts,
                 "sha256sum": sha256sum_text((a["sha256"], a["path"]) for a in artifacts)}
+    # HEAD found and every staged file compared with it: a file outside the repository was never compared
+    compared = bool(git.get("head")) and not git.get("dirty_error") and not git.get("outside_repo")
     return CheckResult("artifact_integrity", status, detail, findings,
-                       {"git_head": git.get("head"), "artifacts": len(artifacts)}, time.monotonic() - t0), manifest
+                       {"git_head": git.get("head"), "git_compared": compared, "artifacts": len(artifacts)},
+                       time.monotonic() - t0), manifest
 
 
 # =========================================================================== 5. baseline pytest
@@ -1643,19 +1910,34 @@ _CREDENTIAL_NAME = envguard.CREDENTIAL_NAME
 
 
 def baseline_env(environ: dict[str, str] | None = None) -> tuple[dict[str, str], list[str]]:
-    """The environment for the baseline suite, and the names withheld from it (names only, never values)."""
+    """The environment for the baseline suite, and the names withheld from it (names only, never values).
+
+    Withheld: the council's own credentials, and any variable that holds one of their values of 16 characters or
+    more (:func:`council.envguard.key_values`), always; other credential-named variables, and variables of any
+    name that hold another key's value, unless ``COUNCIL_PYTEST_ENV`` (comma-separated names) lets them through. A
+    copy of a shorter key cannot be told from a setting, so it is not withheld: the suite's check reports such a
+    key instead (:func:`council.envguard.keys_within_reach`)."""
     src = os.environ if environ is None else environ
     let_through = {n.strip() for n in src.get("COUNCIL_PYTEST_ENV", "").split(",") if n.strip()}
+    keys = envguard.held_secrets(src)
+    council_values = envguard.key_values({n: v for n, v in keys.items() if n in COUNCIL_CREDENTIALS})
+    other_values = envguard.key_values(keys)
     env: dict[str, str] = {}
     withheld: list[str] = []
     for k, v in src.items():
         if k.startswith(("PYTEST_", "COUNCIL_")):
             continue
-        if k in COUNCIL_CREDENTIALS or (_CREDENTIAL_NAME.search(k) and k not in let_through):
+        if k in COUNCIL_CREDENTIALS or v in council_values or (
+                (_CREDENTIAL_NAME.search(k) or v in other_values) and k not in let_through):
             withheld.append(k)
             continue
         env[k] = v
     return env, sorted(withheld)
+
+
+# How the baseline suite starts (council.proc.confined): no CAP_SYS_PTRACE, no_new_privs, and a Landlock domain
+# on any ABI (a signal scope on 6+, a block-device domain before that).
+SUITE_CONFINEMENT: dict[str, Any] = {"landlock": "any", "no_new_privs": True}
 
 
 def run_baseline_pytest(project_dir: Path, args: list[str], guard: HoldoutGuard, *, timeout_s: float = 900.0,
@@ -1677,10 +1959,10 @@ def run_baseline_pytest(project_dir: Path, args: list[str], guard: HoldoutGuard,
                     "COUNCIL_SEALED_FILE": str(cfg), "COUNCIL_BLOCKED_LOG": str(log),
                     "COUNCIL_TALLY_FILE": str(tally)})
         with OvenTripwire(guard._real) as wire, \
-                confined([python or sys.executable, "-c", _PYTEST_BOOT], landlock="any",
-                         no_new_privs=True) as (cmd, confinement):
+                confined([python or sys.executable, "-c", _PYTEST_BOOT], given=env,
+                         **SUITE_CONFINEMENT) as (cmd, confinement, fds):
             try:
-                proc = run_group(cmd, cwd=project_dir, env=env, timeout=timeout_s)
+                proc = run_group(cmd, cwd=project_dir, env=env, timeout=timeout_s, pass_fds=fds)
             except subprocess.TimeoutExpired:
                 return CheckResult(name, FAIL, f"baseline pytest timed out after {timeout_s:.0f}s",
                                    elapsed_s=time.monotonic() - t0)
@@ -1720,9 +2002,9 @@ def run_baseline_pytest(project_dir: Path, args: list[str], guard: HoldoutGuard,
         return CheckResult(name, WARN, f"baseline suite green: {summary}; but the sealed-file tripwire is {tripwire}, "
                            "so a read by native code or a subprocess may have gone unrecorded (on Linux, raise "
                            "fs.inotify.max_user_watches)", [], data, elapsed)
-    if proc.returncode == 0 and reach:          # green, but the suite could read the council's keys through /proc
-        return CheckResult(name, WARN, f"baseline suite green: {summary}; but the suite could read the council's "
-                           f"credentials through /proc/<pid> ({len(reach)} way(s))", reach, data, elapsed)
+    if proc.returncode == 0 and reach:          # green, but a way to the council's keys stayed open for the suite
+        return CheckResult(name, WARN, f"baseline suite green: {summary}; but the suite could reach the council's "
+                           f"credentials ({len(reach)} way(s))", reach, data, elapsed)
     if proc.returncode == 0:
         return CheckResult(name, PASS, f"baseline suite green: {summary}; sealed-file tripwire {tripwire}"
                            + (f"; {len(withheld)} credential variable(s) withheld from it" if withheld else "")
