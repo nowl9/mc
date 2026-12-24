@@ -1,4 +1,4 @@
-"""The whip: finds the senators, seats one per family, keeps the bench, and paces their calls.
+"""The whip: finds the senators, seats one per family, counts the quorum, keeps the bench, and paces their calls.
 
 The roster comes from OpenRouter's live catalogue (``GET /api/v1/models``, cached in the ledger). A model may sit if it
 is free, or on the micro-budget list when paid seats are allowed, and can hold a plain text conversation. Frontier
@@ -8,13 +8,14 @@ may not.
 
 from __future__ import annotations
 
+import math
 import re
 import threading
 import time
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Collection, Iterable, Mapping, Sequence
 
 from .config import ConstitutionConfig, Quarter, SenateError
 from .ledger import Ledger, Midterms, Score, Seat, Swap
@@ -30,6 +31,7 @@ HEAVY_BILLIONS, LIGHT_BILLIONS = 200, 15
 CATALOGUE_FIELDS = ("id", "name", "created", "context_length", "architecture", "pricing", "top_provider",
                     "supported_parameters", "alias_target", "expiration_date", "endpoints")
 CHAT_ENDPOINT = "/api/v1/chat/completions"
+ROUNDING = 1e-9  # 0.56 * 25 must count as 14, but is a little more in floating point
 
 
 class WhipError(SenateError):
@@ -92,6 +94,10 @@ class Roster:
     def bench(self) -> list[Seat]:
         return self.by_status("bench")
 
+    def quorum(self, share: float) -> int:
+        """How many seats have to take part before the floor may pass a bill."""
+        return math.ceil(share * len(self.active) - ROUNDING)
+
 
 def org_of(model_id: str, aliases: Mapping[str, str]) -> str:
     """The family a model belongs to. ``~z-ai/glm-latest`` is z-ai's, and ``meta-llama`` is Meta's older prefix."""
@@ -99,10 +105,10 @@ def org_of(model_id: str, aliases: Mapping[str, str]) -> str:
     return aliases.get(prefix, prefix)
 
 
-def dearest_rates(pricing: Mapping[str, Any]) -> tuple[float, float] | None:
+def dearest_rates(pricing: Any) -> tuple[float, float] | None:
     """US dollars per million prompt and completion tokens, at the dearest rate that can apply.
 
-    None if the price is unknown or variable (OpenRouter writes -1), or if there is a fee per request.
+    None if the price is missing, unknown or variable (OpenRouter writes -1), or if there is a fee per request.
     """
     try:
         if float(pricing.get("request") or 0) != 0:
@@ -112,7 +118,7 @@ def dearest_rates(pricing: Mapping[str, Any]) -> tuple[float, float] | None:
         completions = [float(rate.get("completion", pricing["completion"])) for rate in rates]
     except (AttributeError, KeyError, TypeError, ValueError):
         return None
-    if min(*prompts, *completions, 0) < 0:
+    if not all(0 <= rate < math.inf for rate in (*prompts, *completions)):  # false for "not a number" as well
         return None
     return max(prompts) * 1_000_000, max(completions) * 1_000_000
 
@@ -142,7 +148,7 @@ def screen(entry: Mapping[str, Any], config: ConstitutionConfig, today: date) ->
     if expires and date.fromisoformat(expires[:10]) <= today:
         return f"retired on {expires[:10]}"
 
-    rates = dearest_rates(entry.get("pricing") or {})
+    rates = dearest_rates(entry.get("pricing"))
     card = ModelCard(
         model_id=model_id, org=org, name=entry.get("name") or model_id, created=int(entry.get("created") or 0),
         context_length=int(entry.get("context_length") or 0), prompt_price=rates[0] if rates else 0.0,
@@ -179,21 +185,22 @@ def rank(cards: Iterable[ModelCard]) -> list[ModelCard]:
     return sorted(ordered, key=lambda card: place[card.model_id])
 
 
-def apportion(ranked: Sequence[ModelCard], current: Sequence[Seat], max_seats: int) -> list[Seat]:
-    """Fit the roster to the catalogue. Sitting senators keep their seats while their model is still listed. Free
-    seats go to the best model of each family that has none. A senator unseated at the last midterms sits out."""
-    status = {seat.model_id: seat.status for seat in current}
+def apportion(ranked: Sequence[ModelCard], current: Sequence[Seat], max_seats: int,
+              sitting_out: Collection[str] = ()) -> list[Seat]:
+    """Fit the roster to the catalogue. Sitting senators keep their seats while their model is still listed. If there
+    are fewer seats than before, those who come first in ``current`` stay. Free seats go to the best model of each
+    family that has none, but not to those who are ``sitting_out``: they lost their seats at the last midterms."""
+    cards = {card.model_id: card for card in ranked}
+    sitting = [cards[seat.model_id] for seat in current if seat.status == "active" and seat.model_id in cards]
     seated: dict[str, str] = {}  # family -> model
-    sitting = [card for card in ranked if status.get(card.model_id) == "active"]
-    newcomers = [card for card in ranked if status.get(card.model_id) not in ("active", "unseated")]
-    for card in (*sitting, *newcomers):
+    for card in (*sitting, *(card for card in ranked if card.model_id not in sitting_out)):
         if len(seated) < max_seats:
             seated.setdefault(card.org, card.model_id)
 
     def standing(card: ModelCard) -> str:
         if seated.get(card.org) == card.model_id:
             return "active"
-        return "unseated" if status.get(card.model_id) == "unseated" else "bench"
+        return "unseated" if card.model_id in sitting_out else "bench"
 
     return [Seat(card.model_id, card.org, standing(card), place) for place, card in enumerate(ranked, 1)]
 
@@ -208,15 +215,16 @@ def merit_order(seats: Iterable[Seat], scores: Mapping[str, Score]) -> list[Seat
     return sorted(seats, key=standing)
 
 
-def elect(seats: Sequence[Seat], scores: Mapping[str, Score], count: int) -> tuple[list[Seat], list[Swap]]:
+def elect(seats: Sequence[Seat], scores: Mapping[str, Score], count: int,
+          newcomers: Collection[str] = ()) -> tuple[list[Seat], list[Swap]]:
     """Midterms: the ``count`` senators with the least merit give way to the bench, in the bench's order.
 
-    One seat per family still holds, so a senator keeps its seat if no bench model could legally take it. Senators
-    unseated at the previous midterms have sat out their term and return to the bench first.
+    One seat per family still holds, so a senator keeps its seat if no bench model could legally take it. The
+    ``newcomers`` keep theirs too: they have not sat in a session yet, so there is nothing to judge them by.
     """
-    roster = {seat.model_id: replace(seat, status="bench") if seat.status == "unseated" else seat for seat in seats}
+    roster = {seat.model_id: seat for seat in seats}
     swaps = []
-    active = [seat for seat in roster.values() if seat.status == "active"]
+    active = [seat for seat in roster.values() if seat.status == "active" and seat.model_id not in newcomers]
     for loser in reversed(merit_order(active, scores)[-count:] if count else []):
         held = {seat.org for seat in roster.values() if seat.status == "active" and seat != loser}
         bench = [seat for seat in roster.values() if seat.status == "bench" and seat.org not in held]
@@ -273,19 +281,25 @@ class Pacer:
         self._sleep = sleep
 
     def wait(self) -> None:
-        """Sleep until this call may start. Raises WhipError if today's requests are spent."""
-        slot = self._ledger.book_request(self._clock(), self._config.openrouter_spacing_seconds,
-                                         self._config.openrouter_daily_requests)
-        if slot is None:
+        """Sleep until this call may start, and count it. Raises WhipError if today's requests are spent."""
+        while True:
+            delay = self._ledger.book_slot(self._clock(), self._config.openrouter_spacing_seconds) - self._clock()
+            if delay > 0:
+                self._sleep(delay)
+            if not self._paused():  # a pause can begin while a call is waiting for its slot
+                break
+        if not self._ledger.count_request(self._clock(), self._config.openrouter_daily_requests):
             raise WhipError(f"today's {self._config.openrouter_daily_requests} OpenRouter requests are spent; "
                             "the count restarts at 00:00 UTC")
-        delay = slot - self._clock()
-        if delay > 0:
-            self._sleep(delay)
 
     def hold(self, until: float) -> None:
         """Start nothing before ``until``, in any process: the account has used up its requests for this minute."""
         self._ledger.hold_requests(min(until, self._clock() + 60))
+
+    def _paused(self) -> bool:
+        """Whether a pause is on. The last second does not matter, because clocks are not exact. What seems to last
+        longer than a minute is no pause: the clock was set back."""
+        return 1 < self._ledger.held_until() - self._clock() <= 60
 
 
 class Whip:
@@ -297,6 +311,7 @@ class Whip:
     def catalogue(self, now: datetime, *, refresh: bool = False) -> tuple[list[dict[str, Any]], datetime, str]:
         """The model list, its age and a warning. A list past its cache time is still used if OpenRouter is down."""
         models, fetched_at = self.ledger.cached_models()
+        refresh = refresh or self.ledger.models_outdated()
         if models and not refresh and now - fetched_at < timedelta(hours=self.config.model_cache_hours):
             return models, fetched_at, ""
         try:
@@ -319,19 +334,32 @@ class Whip:
         for entry in models:
             try:
                 verdict = screen(entry, self.config, now.date())
-            except (AttributeError, TypeError, ValueError) as exc:
+            except (ArithmeticError, AttributeError, TypeError, ValueError) as exc:
                 verdict = f"its catalogue entry cannot be read: {exc}"
             if isinstance(verdict, ModelCard):
                 cards.append(verdict)
             elif is_candidate(entry["id"], self.config):
                 excluded.append((entry["id"], verdict))
         ranked = rank(cards)
-        seats = self.ledger.update_seats(lambda current: apportion(ranked, current, self.config.max_seats),
-                                         Quarter.of(now))
+
+        def fit(current: list[Seat]) -> list[Seat]:
+            last = self.ledger.last_midterms()
+            sitting_out = {swap.unseated for swap in last.swaps} if last else set()
+            return apportion(ranked, merit_order(current, self.ledger.scores()), self.config.max_seats, sitting_out)
+
+        seats = self.ledger.update_seats(fit)
         return Roster(tuple(seats), {card.model_id: card for card in ranked}, tuple(sorted(excluded)), fetched_at,
                       (warning,) if warning else ())
 
     def hold_midterms(self, now: datetime, *, again: bool = False) -> Midterms | None:
         """Hold this quarter's midterms. None if they were already held and ``again`` is not set."""
-        return self.ledger.hold_midterms(lambda seats, scores: elect(seats, scores, self.config.midterm_seats),
-                                         Quarter.of(now), now, again=again)
+        quarter = Quarter.of(now)
+
+        def vote(seats: list[Seat], scores: dict[str, Score]) -> tuple[list[Seat], list[Swap]]:
+            last, senate = self.ledger.last_midterms(), self.ledger.last_senate()
+            if last and last.quarter != str(quarter):  # those who lost a seat then have sat out their term
+                seats = [replace(seat, status="bench") if seat.status == "unseated" else seat for seat in seats]
+            newcomers = {seat.model_id for seat in seats} - senate if senate else ()
+            return elect(seats, scores, self.config.midterm_seats, newcomers)
+
+        return self.ledger.hold_midterms(vote, quarter, now, again=again)

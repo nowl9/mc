@@ -13,11 +13,11 @@ How a ranked ballot counts when a bill is vetoed:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
 import threading
-from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -56,7 +56,7 @@ CREATE TABLE sessions (
     decided_by  TEXT NOT NULL,
     ruling      TEXT NOT NULL,
     dissent     TEXT NOT NULL,
-    record      TEXT NOT NULL               -- docket, tally, quorum, Court opinions and warnings, as JSON
+    record      TEXT NOT NULL               -- docket, senators, tally, Court opinions, warnings and so on, as JSON
 );
 
 CREATE TABLE bills (
@@ -134,6 +134,9 @@ SELECT senator,
   FROM facts
  GROUP BY senator;
 """
+
+
+SESSION_IN = "session in process "  # the key of a note in ``meta``
 
 
 class LedgerError(SenateError):
@@ -228,6 +231,15 @@ def stamp(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).isoformat(timespec="seconds")
 
 
+def alive(process: int) -> bool:
+    """Whether this process still runs. One that belongs to somebody else cannot be a senate that uses this ledger."""
+    try:
+        os.kill(process, 0)
+    except OSError:
+        return False
+    return True
+
+
 class Ledger:
     """One connection, one lock. Every write is a single ``BEGIN IMMEDIATE`` transaction, so a CLI call and several
     MCP servers can share the file."""
@@ -237,21 +249,21 @@ class Ledger:
         self._lock = threading.RLock()
         try:
             if self.path != ":memory:":
-                file = Path(self.path)
-                file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                # Questions and rulings can be private: only the owner may read them.
-                os.close(os.open(file, os.O_CREAT | os.O_RDWR, 0o600))
+                Path(self.path).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                # Questions and rulings can be private: only the owner may read them. A file that exists is left alone,
+                # because closing it again would drop the locks that this process holds on it through another Ledger.
+                with contextlib.suppress(FileExistsError):
+                    os.close(os.open(os.path.realpath(self.path), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
             self._db = sqlite3.connect(self.path, timeout=30, isolation_level=None, check_same_thread=False)
         except (OSError, sqlite3.Error) as exc:
-            raise LedgerError(f"cannot open the ledger {self.path}: {exc}") from exc
+            raise LedgerError(f"cannot use the ledger {self.path}: {exc}") from exc
+        self._db.row_factory = sqlite3.Row
         try:
-            self._db.row_factory = sqlite3.Row
-            self._db.execute("PRAGMA foreign_keys = ON")
+            self._rows("PRAGMA foreign_keys = ON")
             self._prepare("dry-run" if dry_run else "live")
-        except (LedgerError, sqlite3.Error) as exc:
+        except LedgerError:
             self._db.close()
-            raise LedgerError(str(exc) if isinstance(exc, LedgerError) else
-                              f"cannot open the ledger {self.path}: {exc}") from exc
+            raise
 
     def _prepare(self, kind: str) -> None:
         with self._transaction() as db:
@@ -265,7 +277,7 @@ class Ledger:
                 self._set_meta(db, "kind", kind)
             elif version != SCHEMA_VERSION:
                 raise LedgerError(f"{self.path} has ledger version {version}; this package reads {SCHEMA_VERSION}")
-            found = self._get_meta(db, "kind")
+            found = self._get_meta("kind")
             if found != kind:
                 raise LedgerError(f"{self.path} is a {found} ledger. Dry runs and live sessions must not share one: "
                                   "scripted votes would count towards real merit.")
@@ -274,25 +286,34 @@ class Ledger:
         with self._lock:
             self._db.close()
 
-    @contextmanager
-    def _transaction(self) -> Iterator[sqlite3.Connection]:
+    @contextlib.contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
+        """The database, for one thread at a time. What SQLite complains about leaves as a LedgerError."""
         with self._lock:
-            self._db.execute("BEGIN IMMEDIATE")
             try:
                 yield self._db
+            except sqlite3.Error as exc:
+                raise LedgerError(f"cannot use the ledger {self.path}: {exc}") from exc
+
+    @contextlib.contextmanager
+    def _transaction(self) -> Iterator[sqlite3.Connection]:
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                yield db
+                db.execute("COMMIT")
             except BaseException:
-                self._db.execute("ROLLBACK")
+                if db.in_transaction:  # a COMMIT that fails leaves it open, but a full disk has ended it
+                    db.execute("ROLLBACK")
                 raise
-            self._db.execute("COMMIT")
 
     def _rows(self, sql: str, args: Sequence[Any] = ()) -> list[sqlite3.Row]:
-        with self._lock:
-            return self._db.execute(sql, args).fetchall()
+        with self._connection() as db:
+            return db.execute(sql, args).fetchall()
 
-    @staticmethod
-    def _get_meta(db: sqlite3.Connection, key: str) -> str | None:
-        row = db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
-        return row[0] if row else None
+    def _get_meta(self, key: str) -> str | None:
+        rows = self._rows("SELECT value FROM meta WHERE key = ?", (key,))
+        return rows[0][0] if rows else None
 
     @staticmethod
     def _set_meta(db: sqlite3.Connection, key: str, value: str) -> None:
@@ -306,6 +327,7 @@ class Ledger:
             db.execute("DELETE FROM cached_models")
             db.executemany("INSERT OR REPLACE INTO cached_models VALUES (?, ?, ?)",
                            [(model["id"], json.dumps(model), stamp(fetched_at)) for model in models])
+            self._set_meta(db, "models_outdated", "")
 
     def cached_models(self) -> tuple[list[dict[str, Any]], datetime | None]:
         rows = self._rows("SELECT payload, fetched_at FROM cached_models")
@@ -316,38 +338,47 @@ class Ledger:
     def expire_models(self) -> None:
         """Have the next session fetch the list again. The old one stays as a fallback."""
         with self._transaction() as db:
-            db.execute("UPDATE cached_models SET fetched_at = ?", (stamp(datetime.fromtimestamp(0, timezone.utc)),))
+            self._set_meta(db, "models_outdated", "yes")
 
-    def book_request(self, now: float, spacing: float, daily_limit: int) -> float | None:
-        """Reserve the next OpenRouter slot and return its start (seconds since the epoch), or None if the day's
-        requests are spent.
+    def models_outdated(self) -> bool:
+        return bool(self._get_meta("models_outdated"))
 
-        The booking lives here, not in the process, because the limits belong to the account: a CLI call and the MCP
-        servers of several apps all draw on them.
-        """
+    # The pace and the count live here, not in the process, because OpenRouter's limits belong to the account: a CLI
+    # call and the MCP servers of several apps all draw on them. Times are in seconds since the epoch.
+
+    def book_slot(self, now: float, spacing: float) -> float:
+        """Reserve the next slot for a call to OpenRouter, and return its start."""
         with self._transaction() as db:
             booked = self.booked_until()
-            if booked - now > 3600:  # the clock was set back since the last booking
+            if booked - now > 60 + 100 * spacing:  # no queue is that long: the clock was set back
                 booked = now
             slot = max(now, booked)
-            day = datetime.fromtimestamp(slot, timezone.utc).date().isoformat()
-            used = db.execute("SELECT requests FROM openrouter_usage WHERE day = ?", (day,)).fetchone()
-            if used and used[0] >= daily_limit:
-                return None
             self._set_meta(db, "next_request_at", repr(slot + spacing))
-            db.execute("INSERT INTO openrouter_usage VALUES (?, 1) "
-                       "ON CONFLICT (day) DO UPDATE SET requests = requests + 1", (day,))
         return slot
 
+    def booked_until(self) -> float:
+        """The start of the next free slot."""
+        return float(self._get_meta("next_request_at") or 0)
+
     def hold_requests(self, until: float) -> None:
-        """Book nothing before ``until``: OpenRouter says the account has used up the current minute."""
+        """Pause every call until then: OpenRouter says that the account has used up the current minute."""
         with self._transaction() as db:
             self._set_meta(db, "next_request_at", repr(max(self.booked_until(), until)))
+            self._set_meta(db, "held_until", repr(until))
 
-    def booked_until(self) -> float:
-        """The start of the next free slot, in seconds since the epoch."""
-        with self._lock:
-            return float(self._get_meta(self._db, "next_request_at") or 0)
+    def held_until(self) -> float:
+        """The end of the latest pause. A slot before it is void, even if it was booked before the pause began."""
+        return float(self._get_meta("held_until") or 0)
+
+    def count_request(self, now: float, daily_limit: int) -> bool:
+        """Count a call that is about to start. False if the day's requests are spent."""
+        moment = datetime.fromtimestamp(now, timezone.utc)
+        with self._transaction() as db:
+            if self.requests_on(moment) >= daily_limit:
+                return False
+            db.execute("INSERT INTO openrouter_usage VALUES (?, 1) "
+                       "ON CONFLICT (day) DO UPDATE SET requests = requests + 1", (moment.date().isoformat(),))
+        return True
 
     def requests_on(self, moment: datetime) -> int:
         day = moment.astimezone(timezone.utc).date().isoformat()
@@ -364,19 +395,16 @@ class Ledger:
         db.execute("DELETE FROM seats")
         db.executemany("INSERT INTO seats VALUES (:model_id, :org, :status, :priority)", [asdict(s) for s in seats])
 
-    def update_seats(self, apportion: Callable[[list[Seat]], Sequence[Seat]], quarter: Quarter) -> list[Seat]:
-        """Replace the roster with ``apportion(current roster)``. The first call founds the senate."""
+    def update_seats(self, apportion: Callable[[list[Seat]], Sequence[Seat]]) -> list[Seat]:
+        """Replace the roster with ``apportion(current roster)``."""
         with self._transaction() as db:
             self._write_seats(db, apportion(self.seats()))
-            if self._get_meta(db, "founded") is None:
-                self._set_meta(db, "founded", str(quarter))
             return self.seats()
 
     def midterms_due(self, quarter: Quarter) -> bool:
-        """Due once in every quarter after the one in which the senate was founded."""
-        with self._lock:
-            founded = self._get_meta(self._db, "founded")
-        return founded is not None and Quarter.parse(founded) < quarter and not self._held_in(quarter)
+        """Due once in every quarter after the one of the first session."""
+        first = self._rows("SELECT quarter FROM sessions ORDER BY id LIMIT 1")
+        return bool(first) and Quarter.parse(first[0][0]) < quarter and not self._held_in(quarter)
 
     def _held_in(self, quarter: Quarter) -> bool:
         return bool(self._rows("SELECT 1 FROM midterm_history WHERE quarter = ?", (str(quarter),)))
@@ -395,11 +423,13 @@ class Ledger:
         return Midterms(str(quarter), stamp(now), tuple(swaps))
 
     def last_midterms(self) -> Midterms | None:
-        rows = self._rows("SELECT * FROM midterm_history ORDER BY id DESC LIMIT 1")
+        """The latest midterms. If they were held more than once in their quarter, this is the sum of all rounds."""
+        rows = self._rows("SELECT * FROM midterm_history WHERE quarter = "
+                          "(SELECT quarter FROM midterm_history ORDER BY id DESC LIMIT 1) ORDER BY id")
         if not rows:
             return None
-        return Midterms(rows[0]["quarter"], rows[0]["held_at"],
-                        tuple(Swap(**swap) for swap in json.loads(rows[0]["swaps"])))
+        return Midterms(rows[-1]["quarter"], rows[-1]["held_at"],
+                        tuple(Swap(**swap) for row in rows for swap in json.loads(row["swaps"])))
 
     # ---------------------------------------------------------------- sessions
 
@@ -427,6 +457,36 @@ class Ledger:
                      ids[ballot.challenged], ballot.challenge_reason, ballot.dissent_note, ids[ballot.barred],
                      ballot.problem))
         return ids[record.enacted]
+
+    def last_senate(self) -> set[str]:
+        """The senators of the latest session. Empty if there was none."""
+        rows = self._rows("SELECT record FROM sessions ORDER BY id DESC LIMIT 1")
+        return set(json.loads(rows[0][0]).get("senators", ())) if rows else set()
+
+    @contextlib.contextmanager
+    def in_session(self, question: str, now: datetime) -> Iterator[None]:
+        """Keep a note for as long as this process holds a session. A note without its process is all that is left of a
+        session that was broken off. The next session takes it away."""
+        key = f"{SESSION_IN}{os.getpid()}"
+        with self._transaction() as db:
+            for note in self._session_notes():
+                if not alive(note["process"]):
+                    db.execute("DELETE FROM meta WHERE key = ?", (f"{SESSION_IN}{note['process']}",))
+            self._set_meta(db, key, json.dumps({"convened_at": stamp(now), "question": question}))
+        try:
+            yield
+        finally:
+            with contextlib.suppress(LedgerError), self._transaction() as db:
+                db.execute("DELETE FROM meta WHERE key = ?", (key,))
+
+    def _session_notes(self) -> list[dict[str, Any]]:
+        return [{"process": int(row["key"].removeprefix(SESSION_IN)), **json.loads(row["value"])}
+                for row in self._rows("SELECT * FROM meta WHERE key LIKE ? ORDER BY value", (f"{SESSION_IN}%",))]
+
+    def unfinished_sessions(self) -> list[dict[str, Any]]:
+        """The sessions that have no ruling yet, and those that will never have one."""
+        return [{"convened_at": note["convened_at"], "question": note["question"],
+                 "state": "in session" if alive(note["process"]) else "broken off"} for note in self._session_notes()]
 
     def recent_sessions(self, limit: int = 5) -> list[dict[str, Any]]:
         """The latest sessions, newest first, each with the bill it enacted."""

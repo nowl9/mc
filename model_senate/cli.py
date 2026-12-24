@@ -40,14 +40,17 @@ def shared_options(**defaults: Any) -> argparse.ArgumentParser:
     return parser
 
 
-DEFAULTS = {"dry_run": False, "scenario": "consensus", "db": None, "constitution": None}
+DEFAULTS = {"dry_run": False, "scenario": None, "db": None, "constitution": None}
 
 
 def open_chamber(options: argparse.Namespace) -> Chamber:
+    if options.scenario and not options.dry_run:
+        raise SenateError("--scenario needs --dry-run: a live session has no script")
     config = load_constitution(options.constitution)
     path = resolve_db_path(config, options.db)
     if options.dry_run:
-        return open_dry_run(config, path if options.db else path.with_name("dry-run.db"), options.scenario)
+        return open_dry_run(config, path if options.db else path.with_name("dry-run.db"),
+                            options.scenario or "consensus")
     ledger = Ledger(path)
     floor = OpenRouter(config, Pacer(ledger, config), os.environ.get("OPENROUTER_API_KEY", ""))
     leaders = {"chatgpt": ChatGPT(config), "claude": Claude(config, os.environ.get("ANTHROPIC_API_KEY", "")),
@@ -88,11 +91,13 @@ def ask_text(result: Mapping[str, Any], command: Sequence[str]) -> str:
     if result["midterms"]:
         parts.append(midterms_text(result["midterms"]))
     if result["bill_id"]:
+        sooner = ", or as soon as the next question is asked," if result["next_question_signs_it"] else ""
         parts.append(f"This is bill {result['bill_id']}, by {result['author']}. It is signed on "
-                     f"{moment(result['veto_until'])}, or as soon as the next question is asked, unless you veto it:\n"
+                     f"{moment(result['veto_until'])}{sooner} unless you veto it:\n"
                      f"  {shlex.join([*command, 'veto', str(result['bill_id']), 'your reason'])}")
-    if result["warnings"]:
-        parts.append(f"Warnings\n{bullets(result['warnings'])}")
+    warnings = [warning for warning in result["warnings"] if warning != result["decision"]]
+    if warnings:
+        parts.append(f"Warnings\n{bullets(warnings)}")
     return "\n\n".join(parts)
 
 
@@ -107,8 +112,8 @@ def midterms_text(held: Mapping[str, Any] | None) -> str:
     if held is None:
         return "This quarter's midterms were already held."
     if not held["swaps"]:
-        return (f"Midterms of {held['quarter']}: every senator keeps its seat, because no model on the bench could "
-                "take one without giving a family two seats.")
+        return (f"Midterms of {held['quarter']}: every senator keeps its seat. A senator can only lose it to a model "
+                "from the bench whose family has no other seat, and not if it joined after the latest session.")
     swaps = [(swap["unseated"], swap["score"], swap["seated"]) for swap in held["swaps"]]
     return f"Midterms of {held['quarter']}\n" + table([("lost its seat", "merit", "gained it"), *swaps], right=(1,))
 
@@ -153,9 +158,14 @@ def status_text(result: Mapping[str, Any]) -> str:
         parts.append(f"Bench\n{bullets(result['bench'])}")
     else:
         parts.append("No senate has been seated yet. The first question or the roster command does that.")
+    if result["unfinished_sessions"]:
+        parts.append("Sessions without a ruling\n" + table(
+            [(moment(session["convened_at"]), session["state"], shorten(session["question"]))
+             for session in result["unfinished_sessions"]]))
     if result["pending_bills"]:
         parts.append("Bills that you can still veto\n" + table(
-            [(bill["bill_id"], bill["author"], f"until {moment(bill['veto_until'])}", shorten(bill["question"]))
+            [(bill["bill_id"], bill["author"], f"until {moment(bill['veto_until'])}"
+              + (" or the next question" if bill["next_question_signs_it"] else ""), shorten(bill["question"]))
              for bill in result["pending_bills"]]))
     sessions = [session for session in (result["last_session"], *result["earlier_sessions"]) if session]
     if sessions:
@@ -187,6 +197,15 @@ def read_context(options: argparse.Namespace) -> str:
     return "\n\n".join(filter(None, (options.context, text)))
 
 
+def tell(message: str) -> None:
+    """Print to stderr. When nobody reads it any more, as after ``2>&1 | head``, the command goes on without: a session
+    must not be lost along with its audience."""
+    try:
+        print(message, file=sys.stderr, flush=True)
+    except OSError:
+        sys.stderr = open(os.devnull, "w")
+
+
 def execute(options: argparse.Namespace) -> tuple[dict[str, Any], str, int]:
     """Run one command. Returns its result as JSON and as text, and the exit code."""
     chamber = open_chamber(options)
@@ -195,7 +214,7 @@ def execute(options: argparse.Namespace) -> tuple[dict[str, Any], str, int]:
 
         def report(message: str) -> None:
             seconds = int(chamber.clock() - started)
-            print(f"[{seconds // 60}:{seconds % 60:02}] {message}", file=sys.stderr, flush=True)
+            tell(f"[{seconds // 60}:{seconds % 60:02}] {message}")
 
         result = chamber.consult(options.question, read_context(options), report).summary()
         command = [Path(sys.executable).name, "-m", "model_senate.cli", *(["--dry-run"] if options.dry_run else []),
@@ -244,18 +263,22 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    if sys.stderr is None:  # it was closed, and print would send the progress to stdout instead
+        sys.stderr = open(os.devnull, "w")
     options = build_parser().parse_args(argv)
     if options.dry_run:
-        print(NOTICE, file=sys.stderr)
+        tell(NOTICE)
     try:
         result, text, code = execute(options)
     except SenateError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        tell(f"error: {exc}")
         return 1
     except KeyboardInterrupt:
-        print("interrupted", file=sys.stderr)
+        tell("interrupted")
         return 130
-    print(json.dumps(result, indent=2, ensure_ascii=False) if options.json else text)
+    if hasattr(sys.stdout, "reconfigure"):  # a ruling must not be lost to a terminal that cannot show a dash
+        sys.stdout.reconfigure(errors="backslashreplace")
+    print(json.dumps(result, indent=2) if options.json else text)
     return code
 
 

@@ -13,7 +13,7 @@ import re
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from . import prompts
 from .chamber import Chamber
@@ -55,10 +55,10 @@ FLAWED = ("Sprint", "Change all six parts at once. At two weeks for each part, o
 FLAW = "six parts at two weeks each take twelve weeks, not ten, so the plan misses the eleven-week deadline."
 EXCLUDED = ("openai/gpt-scripted:free", "google/gemma-scripted:free", "litware/quill-embed:free")
 
-LEADER = "contoso/harbor-large:free"  # its bill leads the vote in every scenario
-RATE_LIMITED, SELF_VOTER, CHALLENGER = (
-    "tailspin/glider-32b:free", "fabrikam/loom-70b:free", "litware/quill-120b:free")
-STILL_ANSWERING = ("contoso/harbor-large:free", "litware/quill-120b:free", "northwind/compass-300b:free")  # congestion
+# Who plays which part, for as long as it has a seat. The bill of the leader leads the vote in every scenario. The
+# self-voter also dissents on the Court.
+LEADER, CHALLENGER, SELF_VOTER, RATE_LIMITED = PARTS = (
+    "contoso/harbor-large:free", "litware/quill-120b:free", "fabrikam/loom-70b:free", "tailspin/glider-32b:free")
 
 PRINTED = re.compile(r"^===== (?P<title>[^\[\n]+) \[(?P<key>\w+)\] =====\n(?P<body>.*?)\n===== end of (?P=title) "
                      r"\[(?P=key)\] =====$", re.MULTILINE | re.DOTALL)
@@ -96,6 +96,7 @@ class ScriptedOpenRouter:
     """Stands in for the network: takes the client's HTTP requests and answers them in OpenRouter's format."""
 
     scenario: str
+    ledger: Ledger
 
     def __call__(self, method: str, url: str, headers: Mapping[str, str], body: bytes | None,
                  timeout: float) -> tuple[int, bytes]:
@@ -105,46 +106,60 @@ class ScriptedOpenRouter:
             return 200, b'{"data": {"free_model_daily_requests": {"used": 0, "limit": 1000, "remaining": 1000}}}'
         request = json.loads(body)
         model, (system, user) = request["model"], (message["content"] for message in request["messages"])
-        limited = model not in STILL_ANSWERING if self.scenario == "congestion" else model == RATE_LIMITED
+        seated = [seat.model_id for seat in self.ledger.seats() if seat.status == "active"]
+        cast = recast(seated)
+        if self.scenario == "congestion":
+            limited = model not in seated[:len(seated) // 2]  # half of a senate is no quorum
+        else:
+            limited = model == cast[RATE_LIMITED]
         if limited:
             return 429, json.dumps({"error": {"code": 429, "message": "Rate limit exceeded", "metadata": {
                 "limit_source": "upstream_provider_shared_pool", "provider_name": "scripted"}}}).encode()
-        reply = {"finish_reason": "stop", "message": {"role": "assistant", "content": self.reply(model, system, user)}}
+        reply = {"finish_reason": "stop",
+                 "message": {"role": "assistant", "content": self.reply(model, cast, system, user)}}
         return 200, json.dumps({"choices": [reply], "usage": {"cost": 0}}).encode()
 
-    def reply(self, model: str, system: str, user: str) -> str:
+    def reply(self, model: str, cast: Mapping[str, str], system: str, user: str) -> str:
         if system == prompts.VOTE:
-            return json.dumps(self.ballot(model, user))
+            return json.dumps(ballot(model, cast, user))
         if system == prompts.REVIEW:
-            return json.dumps(opinion(user, sound=model != CHALLENGER))
-        name, text = FLAWED if self.scenario == "challenge" and model == LEADER else PLANS[model]
+            return json.dumps(opinion(user, sound=model != cast[SELF_VOTER]))
+        name, text = FLAWED if self.scenario == "challenge" and model == cast[LEADER] else PLANS[model]
         return f"{name}. {text}"
 
-    def ballot(self, model: str, user: str) -> dict[str, Any]:
-        """Rank the plans in a fixed order. The labels are random, so a scripted senator has to read its paper too."""
-        plans = {body.split(".")[0]: label for label, body in printed(user)}
-        taste = ("Prototype", "Wait") if model == CHALLENGER else ("Stepwise", "Sprint", "Prototype", "Wait")
-        choices = [plans[plan] for plan in (*taste, *plans) if plan in plans]
-        choices = [*dict.fromkeys(choices), None, None, None][:3]
-        if model == SELF_VOTER and "previous reply was rejected" not in user:
-            choices[0] = re.search(r"Your own bill is (\w+)", user)[1]
-        challenge = f"{plans['Sprint']}: {FLAW}" if model == CHALLENGER and "Sprint" in plans else ""
-        return {"1st_choice": choices[0], "2nd_choice": choices[1], "3rd_choice": choices[2],
-                "constitutional_challenge": bool(challenge), "challenge_reason": challenge,
-                "dissent_note": "The leading plans do not say who decides when the numbers are unclear."
-                if model == CHALLENGER else ""}
+
+def recast(seated: Sequence[str]) -> dict[str, str]:
+    """Who plays each part now. A model that has lost its seat leaves its part to one that has a seat but no part."""
+    understudies = iter([model for model in seated if model not in PARTS])
+    return {model: model if model in seated else next(understudies, model) for model in PARTS}
+
+
+def ballot(model: str, cast: Mapping[str, str], user: str) -> dict[str, Any]:
+    """Rank the plans in a fixed order. The labels are random, so a scripted senator has to read its paper too."""
+    plans = {body.split(".")[0]: label for label, body in printed(user)}
+    taste = ("Prototype", "Wait") if model == cast[CHALLENGER] else ("Sprint", PLANS[cast[LEADER]][0], "Prototype")
+    choices = [plans[plan] for plan in (*taste, *plans) if plan in plans]
+    choices = [*dict.fromkeys(choices), None, None, None][:3]
+    if model == cast[SELF_VOTER] and "previous reply was rejected" not in user:
+        choices[0] = re.search(r"Your own bill is (\w+)", user)[1]
+    challenge = f"{plans['Sprint']}: {FLAW}" if model == cast[CHALLENGER] and "Sprint" in plans else ""
+    return {"1st_choice": choices[0], "2nd_choice": choices[1], "3rd_choice": choices[2],
+            "constitutional_challenge": bool(challenge), "challenge_reason": challenge,
+            "dissent_note": "The leading plans do not say who decides when the numbers are unclear."
+            if model == cast[CHALLENGER] else ""}
 
 
 def opinion(user: str, *, sound: bool) -> dict[str, str]:
     """A justice's vote: against a bill whose challenge is right, unless this justice is scripted to dissent."""
-    texts = dict(printed(user))
-    bills = {label: body.split(".")[0] for label, body in texts.items() if label.startswith("Bill_")}
+    bills = {title: body.split(".")[0] for title, body in printed(user) if title.startswith("Bill_")}
     flawed = next((label for label, plan in bills.items() if plan == "Sprint"), None)
-    if flawed and sound:
-        other = next(label for label in bills if label != flawed)
-        return {"vote": other, "opinion": f"The challenge is right: {FLAW} The other plan has no such error."}
-    vote = flawed or next((label for label, plan in bills.items() if plan == "Stepwise"), next(iter(bills)))
-    return {"vote": vote, "opinion": "This plan names its assumption, and it can be corrected if that proves wrong."}
+    others = [label for label in bills if label != flawed]
+    if flawed and others and sound:
+        return {"vote": others[0], "opinion": f"The challenge is right: {FLAW} The other plan has no such error."}
+    if flawed:
+        return {"vote": flawed, "opinion": "The sum is wrong, but a week's delay costs less than a decision put off."}
+    vote = next((label for label, plan in bills.items() if plan == "Stepwise"), next(iter(bills)))
+    return {"vote": vote, "opinion": "This plan can be corrected at little cost if its assumption proves wrong."}
 
 
 @dataclass
@@ -173,13 +188,14 @@ class ScriptedLeader:
 
 def open_dry_run(config: ConstitutionConfig, db_path: str | Path, scenario: str,
                  start: datetime | None = None) -> Chamber:
-    """A senate of scripted models. The rules are the constitution's, except that at most SEATS senators sit."""
-    config = replace(config, max_seats=min(config.max_seats, SEATS))
+    """A senate of scripted models. The rules are the constitution's, except that at most SEATS senators sit and that
+    requests to nobody do not run out."""
+    config = replace(config, max_seats=min(config.max_seats, SEATS), openrouter_daily_requests=10**9)
     ledger = Ledger(db_path, dry_run=True)
     # The last dry run may have ended, by its own clock, later than now.
     clock = SimulatedTime(max(start or datetime.now(timezone.utc),
                               datetime.fromtimestamp(ledger.booked_until(), timezone.utc)))
     floor = OpenRouter(config, Pacer(ledger, config, clock=clock.time, sleep=clock.sleep), "scripted",
-                       send=ScriptedOpenRouter(scenario))
+                       send=ScriptedOpenRouter(scenario, ledger))
     return Chamber(config, ledger, floor, {name: ScriptedLeader(name) for name in LEADERS}, now=clock.now,
                    clock=clock.time, rng=random.Random(scenario), workers=1)

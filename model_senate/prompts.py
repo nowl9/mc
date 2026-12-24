@@ -83,8 +83,8 @@ give the corrected answer.
 Under the heading "## Minority Dissent", give the strongest objections fairly and briefly, from the material supplied. \
 If there are none, write "None recorded."
 
-Write nothing before the first heading or after the dissent. Do not mention labels such as Bill_2 or the names of \
-models: the reader has not seen them."""
+Write nothing before the first heading or after the dissent. Do not mention labels such as Bill_2, and do not say \
+which model wrote what: the reader has not seen the vote."""
 
 
 MAJORITY_OPINIONS, MINORITY_OPINIONS, OBJECTIONS = (
@@ -106,7 +106,7 @@ def docket(question: str, criteria: Sequence[str], context: str) -> str:
 
 
 def length_limit(max_chars: int) -> str:
-    return f"\n- Stay under {max_chars // 8} words. Whatever goes beyond {max_chars} characters is cut."
+    return f"\n- Stay under {max_chars // 8} words. The other senators only see the first {max_chars} characters."
 
 
 def fenced(title: str, body: str, key: str) -> str:

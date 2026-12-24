@@ -9,6 +9,7 @@ from __future__ import annotations
 import difflib
 import json
 import os
+import re
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,6 +31,7 @@ DEFAULT_ORG_ALIASES = {"meta-llama": "meta", "bytedance-seed": "bytedance"}
 
 # OpenRouter allows 20 requests a minute on ":free" models: one every 3 seconds.
 MIN_SPACING_SECONDS = 60 / 20
+LONGEST = 1_000_000  # the limit of every duration, in hours or seconds. Dates and timers overflow far beyond it.
 
 
 class SenateError(Exception):
@@ -128,8 +130,12 @@ class ConstitutionConfig:
         for quarter, leader in rotation.items():
             _require(leader in LEADERS, f"speaker_rotation.{quarter}: {leader!r} is not one of {', '.join(LEADERS)}")
         object.__setattr__(self, "speaker_rotation", rotation)
-        object.__setattr__(self, "excluded_prefixes",
-                           frozenset(p.strip().lower() for p in self.excluded_prefixes) | FRONTIER_LABS)
+        aliases = {**DEFAULT_ORG_ALIASES, **{_prefix("org_aliases", name): _prefix("org_aliases", family)
+                                             for name, family in self.org_aliases.items()}}
+        object.__setattr__(self, "org_aliases", aliases)
+        excluded = {_prefix("excluded_prefixes", name) for name in self.excluded_prefixes} | FRONTIER_LABS
+        # A lab that is excluded under one of its names is excluded under the other too.
+        object.__setattr__(self, "excluded_prefixes", frozenset(excluded | {aliases.get(p, p) for p in excluded}))
 
         for name in ("quorum", "supermajority"):
             _require(0 < getattr(self, name) <= 1, f"{name}: must be above 0 and at most 1")
@@ -144,14 +150,24 @@ class ConstitutionConfig:
             _require(getattr(self, name) > 0, f"{name}: must be above 0")
         for name in ("ballot_reprompts", "midterm_seats", "pocket_sign_hours", "max_cost_per_1m_tokens"):
             _require(getattr(self, name) >= 0, f"{name}: must not be negative")
+        for name in ("model_cache_hours", "pocket_sign_hours", "senator_timeout_seconds", "leader_timeout_seconds",
+                     "openrouter_spacing_seconds"):
+            _require(getattr(self, name) <= LONGEST, f"{name}: must be at most {LONGEST}")
 
     def speaker_for(self, quarter: Quarter) -> str:
         return self.speaker_rotation[quarter.key]
 
 
-def _require(condition: bool, message: str) -> None:
+def _require(condition: object, message: str) -> None:
     if not condition:
         raise ConfigError(message)
+
+
+def _prefix(rule: str, name: str) -> str:
+    """A lab's prefix in its plain form: ``Z-AI/*`` is ``z-ai``. A name that can match no model is an error."""
+    prefix = re.sub(r"/?\*?$", "", name.strip().lower())
+    _require(re.fullmatch(r"[a-z0-9][a-z0-9._-]*", prefix), f"{rule}: {name!r} is not a lab's prefix, such as 'z-ai'")
+    return prefix
 
 
 def _coerce(name: str, value: Any, default: Any) -> Any:

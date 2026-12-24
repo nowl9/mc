@@ -27,12 +27,12 @@ import threading
 import tomllib
 import urllib.error
 import urllib.request
-from functools import partial
+from functools import partial, wraps
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence, TypeVar
+from typing import Any, Callable, Iterator, Mapping, Sequence, TypeVar
 
 from .config import ConstitutionConfig, SenateError
-from .whip import ModelCard, Pacer, WhipError
+from .whip import ModelCard, Pacer
 
 T = TypeVar("T")
 
@@ -59,9 +59,42 @@ class ProviderError(SenateError):
         self.resume_at = resume_at
 
 
+CONTROL_CODES = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")  # all but the tab and the line feed
+
+
+def clean(text: str) -> str:
+    """Text that every later step can take. A reply can hold half an emoji, a null byte or codes that a terminal
+    obeys, and SQLite, a command line or the user's screen would choke on them."""
+    text = text.encode("utf-8", "replace").decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    return CONTROL_CODES.sub(" ", text).strip()
+
+
 def one_line(text: Any, limit: int = 300) -> str:
-    text = " ".join(str(text).split())
+    text = " ".join(clean(str(text)).split())
     return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+def misfit(name: str, key: str) -> str:
+    """What is wrong with a key that no HTTP header can carry. It must not get as far as a header, because the
+    libraries that refuse it quote it in their error."""
+    if re.fullmatch("[!-~]*", key):
+        return ""
+    return f"{name} holds a space, a line break or another character that no key has. Copy it again"
+
+
+def contained(complete: Callable[..., str]) -> Callable[..., str]:
+    """Let only ProviderErrors out of a model's call, so that a surprise costs one voice and not the session. The text
+    of the surprise is not repeated, because it could quote a key."""
+    @wraps(complete)
+    def call(*args: Any, **kwargs: Any) -> str:
+        try:
+            return complete(*args, **kwargs)
+        except ProviderError:
+            raise
+        except Exception as exc:
+            raise ProviderError("busy", f"an unexpected {type(exc).__name__}") from exc
+
+    return call
 
 
 def within(seconds: float, work: Callable[[], T]) -> T:
@@ -91,7 +124,9 @@ def within(seconds: float, work: Callable[[], T]) -> T:
 def send(method: str, url: str, headers: Mapping[str, str], body: bytes | None, timeout: float) -> tuple[int, bytes]:
     """One HTTP request. Returns the status and the body, whatever the status is."""
     request = urllib.request.Request(url, data=body, method=method, headers={
-        "Content-Type": "application/json", "User-Agent": "model-senate", **headers})
+        "Content-Type": "application/json", "User-Agent": "model-senate"})
+    for name, value in headers.items():
+        request.add_unredirected_header(name, value)  # or the key would follow a redirect to any other host
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return response.status, response.read()
@@ -100,11 +135,21 @@ def send(method: str, url: str, headers: Mapping[str, str], body: bytes | None, 
             return exc.code, exc.read()
 
 
+def without_thoughts(reply: str) -> str:
+    """Take out the model's reasoning, which some hosts leave at the head of the reply. If it never ends, there is no
+    answer. The opening tag can be missing, because it was part of the prompt: then a closing tag ends the reasoning
+    if a new line, the first word of the answer or nothing at all comes next. Otherwise a sentence mentions it."""
+    thoughts, tag, answer = reply.partition("</think>")
+    if thoughts.lstrip().startswith("<think>") or (
+            tag and "<think>" not in thoughts and re.match(r"\s*(\n|$)|[\w#*{]", answer)):
+        return answer
+    return reply
+
+
 class OpenRouter:
     """The senators. Every model call waits for its slot with the pacer first, so none can break the rate limit."""
 
     API = "https://openrouter.ai/api/v1"
-    THINKING = re.compile(r"\A\s*<think>.*?</think>", re.DOTALL)  # some hosts leave the model's reasoning in the text
 
     def __init__(self, config: ConstitutionConfig, pacer: Pacer, api_key: str,
                  send: Callable[..., tuple[int, bytes]] = send):
@@ -112,18 +157,22 @@ class OpenRouter:
         self._pacer = pacer
         self._key = api_key.strip()
         self._send = send
+        self._closed: ProviderError | None = None  # why this session makes no more free calls
 
     def missing(self) -> str:
-        return "" if self._key else ("OPENROUTER_API_KEY is not set, and the senators are OpenRouter models. "
-                                     "Create a key at https://openrouter.ai/settings/keys")
+        if not self._key:
+            return ("OPENROUTER_API_KEY is not set, and the senators are OpenRouter models. "
+                    "Create a key at https://openrouter.ai/settings/keys")
+        return misfit("OPENROUTER_API_KEY", self._key)
 
     def models(self) -> list[dict[str, Any]]:
         """The public catalogue. It needs no key, so it gets none."""
         return self._request("GET", "/models", key=False)["data"]
 
     def requests_left(self) -> int | None:
-        """How many free requests OpenRouter will still take today, or None if it does not say. An invalid key fails
-        here, before anything has been spent on the session."""
+        """How many free requests OpenRouter will still take today, or None if it does not say. Every session begins
+        with this call, so that an invalid key fails before anything has been spent."""
+        self._closed = None
         try:
             return int(self._request("GET", "/key")["data"]["free_model_daily_requests"]["remaining"])
         except ProviderError as exc:
@@ -133,12 +182,15 @@ class OpenRouter:
             pass
         return None
 
+    @contained
     def complete(self, card: ModelCard, system: str, user: str, *, json_reply: bool = False) -> str:
         limit = self._config.senator_max_tokens
         payload: dict[str, Any] = {
             "model": card.model_id,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-            "max_tokens": min(limit, card.max_output or limit)}
+            "max_tokens": min(limit, card.max_output or limit),
+            # The settings of an account can add a web search to every request, and that costs money on free models too.
+            "plugins": [{"id": "web", "enabled": False}]}
         if "reasoning" in card.parameters:
             payload["reasoning"] = {"effort": self._config.senator_reasoning_effort, "exclude": True}
         if json_reply and "response_format" in card.parameters:
@@ -149,20 +201,24 @@ class OpenRouter:
         for last_try in (False, True):
             try:
                 self._pacer.wait()
-            except WhipError as exc:
+            except SenateError as exc:  # today's requests are spent, or the ledger cannot count them
                 raise ProviderError("account", str(exc)) from exc
+            if self._closed:  # since this call began to wait
+                raise self._closed
             try:
                 return self._chat(payload)
             except ProviderError as exc:
-                if exc.kind == "account" and "provider" in payload:  # an empty balance stops the paid seats only
-                    raise ProviderError("refused", str(exc)) from exc
-                if last_try:
-                    raise
+                if exc.kind == "account":
+                    if "provider" in payload:  # an empty balance stops the paid seats only
+                        raise ProviderError("refused", str(exc)) from exc
+                    self._closed = exc
                 if exc.resume_at is not None:
-                    self._pacer.hold(exc.resume_at)
+                    self._pacer.hold(exc.resume_at)  # after the last try too, because it holds for every call
                 elif exc.kind == "refused" and "response_format" in payload:
                     del payload["response_format"]  # a host can reject JSON mode although the catalogue lists it
                 else:
+                    raise
+                if last_try:
                     raise
         raise AssertionError("unreachable")
 
@@ -189,7 +245,7 @@ class OpenRouter:
         if payload["model"].endswith(":free") and isinstance(cost, (int, float)) and cost > 0:
             raise ProviderError("account", f"OpenRouter charged ${cost:g} for {payload['model']}, which is listed as "
                                            "free. No more calls are made in this session. See "
-                                           "https://openrouter.ai/activity")
+                                           "https://openrouter.ai/activity and https://openrouter.ai/settings/plugins")
         content = choice["message"].get("content") or ""
         if isinstance(content, list):
             content = "".join(part.get("text") or "" for part in content)
@@ -198,7 +254,7 @@ class OpenRouter:
             raise ProviderError("refused", "the model's host blocked the reply")
         if finish == "length":
             raise ProviderError("unusable", f"the reply was cut off at {payload['max_tokens']} tokens")
-        text = self.THINKING.sub("", content).strip()
+        text = without_thoughts(content).strip()
         if finish == "error" or not text:
             raise ProviderError("unusable", "the reply was empty" if not text else "the reply broke off")
         return text
@@ -215,7 +271,7 @@ class OpenRouter:
             raise ProviderError("busy", f"OpenRouter cannot be reached: {one_line(exc)}") from exc
         try:
             body = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             body = None
         if not isinstance(body, dict):
             raise ProviderError("busy", f"OpenRouter answered with HTTP {status} and no JSON object")
@@ -230,12 +286,13 @@ class OpenRouter:
         meta = error.get("metadata") if isinstance(error.get("metadata"), dict) else {}
         code = error["code"] if isinstance(error.get("code"), int) else status
         limit = str(meta.get("limit_source") or "")
-        text = one_line(error.get("message") or f"HTTP {code}")
-        if self._key:
-            text = text.replace(self._key, "[key]")
+        text = str(error.get("message") or f"HTTP {code}")
+        text = one_line(text.replace(self._key, "[key]") if self._key else text)
         if meta.get("provider_name"):
             text += f" ({one_line(meta['provider_name'], 40)})"
 
+        if code in (401, 402) and not limit and (meta.get("provider_name") or meta.get("provider_code")):
+            return ProviderError("busy", f"the model's host rejected the call: {text}")  # so the account is fine
         if code == 401:
             return ProviderError("account", f"OpenRouter rejected OPENROUTER_API_KEY: {text}")
         if code == 402 and limit != "openrouter_in_flight_budget":
@@ -243,9 +300,8 @@ class OpenRouter:
         if code == 429 and (limit == "openrouter_free_tier_daily" or "per-day" in text):
             return ProviderError("account", f"OpenRouter's free requests for today are used up: {text}")
         if code == 429 and (limit == "openrouter_free_tier_per_minute" or "per-min" in text):
-            headers = meta.get("headers") if isinstance(meta.get("headers"), dict) else {}
             try:
-                resume_at = int(headers["X-RateLimit-Reset"]) / 1000 + 1  # it comes in milliseconds
+                resume_at = int(meta["headers"]["X-RateLimit-Reset"]) / 1000 + 1  # it comes in milliseconds
             except (KeyError, TypeError, ValueError):
                 resume_at = float("inf")  # the pacer caps the pause
             return ProviderError("busy", f"the account's requests for this minute are used up: {text}",
@@ -269,7 +325,9 @@ PASSED_ON = frozenset(
     "XDG_RUNTIME_DIR XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME CODEX_HOME "
     "CODEX_CA_CERTIFICATE".split())
 
+GRACE_SECONDS = 5  # how long a command that is told to end may take over it
 _running: set[subprocess.Popen] = set()
+_rooms: set[str] = set()
 _door = threading.RLock()  # guards the next name, so that no command slips in after stop_all; a signal can re-enter it
 _closed = False
 
@@ -279,19 +337,22 @@ def stop(process: subprocess.Popen) -> None:
     with contextlib.suppress(OSError):  # the group is gone
         os.killpg(process.pid, signal.SIGTERM)
         with contextlib.suppress(subprocess.TimeoutExpired):
-            process.wait(timeout=5)
+            process.wait(timeout=GRACE_SECONDS)
         os.killpg(process.pid, signal.SIGKILL)
-    process.wait()
 
 
 @atexit.register
 def stop_all() -> None:
-    """End every command, and start no more: this process is about to exit."""
+    """End every command, clear up after it, and start no more: this process is about to exit."""
     global _closed
+    with contextlib.suppress(ValueError):  # this is not the main thread
+        signal.signal(signal.SIGINT, signal.SIG_IGN)  # a second Ctrl-C must not cut this short
     with _door:
         _closed = True
     for process in list(_running):
         stop(process)
+    for room in list(_rooms):
+        shutil.rmtree(room, ignore_errors=True)
 
 
 def die_with_children(*also: signal.Signals) -> None:
@@ -302,7 +363,19 @@ def die_with_children(*also: signal.Signals) -> None:
         os._exit(128 + number)
 
     for number in (signal.SIGTERM, signal.SIGHUP, *also):
-        signal.signal(number, end)
+        if signal.getsignal(number) is not signal.SIG_IGN:  # nohup asks to outlive the terminal
+            signal.signal(number, end)
+
+
+@contextlib.contextmanager
+def empty_room() -> Iterator[str]:
+    """A folder of its own for a command to start in. It is gone afterwards, even if a signal ends this process."""
+    with tempfile.TemporaryDirectory(prefix="senate-") as room:
+        _rooms.add(room)
+        try:
+            yield room
+        finally:
+            _rooms.discard(room)
 
 
 def run(argv: Sequence[str], *, seconds: float, stdin: str = "", cwd: str = "/") -> tuple[int, str, str]:
@@ -312,26 +385,31 @@ def run(argv: Sequence[str], *, seconds: float, stdin: str = "", cwd: str = "/")
     process's stdin, which belongs to the MCP client when the senate runs as an MCP server.
     """
     environment = {name: value for name, value in os.environ.items() if name in PASSED_ON}
-    with _door:
-        if _closed:
-            raise ProviderError("account", "the senate is shutting down")
-        try:
-            process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                       cwd=cwd, env=environment, start_new_session=True, encoding="utf-8",
-                                       errors="replace")
-        except OSError as exc:
-            raise ProviderError("account", f"cannot start {argv[0]}: {exc.strerror}") from exc
-        except ValueError as exc:  # an argument that holds a null byte or half an emoji
-            raise ProviderError("refused", f"cannot pass this prompt to {argv[0]}: {one_line(exc)}") from exc
-        _running.add(process)
-    with process:
+
+    def start() -> subprocess.Popen:
+        with _door:
+            if _closed:
+                raise ProviderError("account", "the senate is shutting down")
+            try:
+                process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                           cwd=cwd, env=environment, start_new_session=True, encoding="utf-8",
+                                           errors="replace")
+            except OSError as exc:
+                raise ProviderError("account", f"cannot start {argv[0]}: {exc.strerror}") from exc
+            except ValueError as exc:  # an argument that holds a null byte or half an emoji
+                raise ProviderError("refused", f"cannot pass this prompt to {argv[0]}: {one_line(exc)}") from exc
+            _running.add(process)
+            return process
+
+    # Python handles signals in the main thread. Because the start has a thread of its own, a signal that tells this
+    # process to end has to wait at the door until the command is on the list.
+    with within(seconds, start) as process:
         try:
             output, errors = process.communicate(stdin, timeout=seconds)
         except subprocess.TimeoutExpired:
             raise ProviderError("timeout", f"no answer within {seconds:g} s") from None
         finally:
-            if process.returncode is None:
-                stop(process)
+            stop(process)  # if it has ended by itself, then what it left behind, such as an MCP server that agy started
             _running.discard(process)
     return process.returncode, output, errors
 
@@ -374,8 +452,9 @@ class ChatGPT:
             return "the Codex CLI has no ChatGPT login. Log in with: codex login"
         return ""
 
+    @contained
     def complete(self, system: str, user: str, *, court: bool = False) -> str:
-        with self._turn, tempfile.TemporaryDirectory(prefix="senate-") as room:
+        with self._turn, empty_room() as room:
             settings = (*self.SETTINGS, f'model_reasoning_effort="{COURT_EFFORT if court else ROUTINE_EFFORT}"',
                         *self._login_store())
             argv = [self._command, "exec", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check",
@@ -479,6 +558,7 @@ class Gemini:
             return "the Antigravity CLI is not signed in. Sign in with: agy login"
         return ""
 
+    @contained
     def complete(self, system: str, user: str, *, court: bool = False) -> str:
         try:
             return self._antigravity(system, user)
@@ -495,7 +575,7 @@ class Gemini:
         if size > self.PROMPT_LIMIT:
             raise ProviderError("refused", f"the prompt has {size} bytes, and agy reads {self.PROMPT_LIMIT} at most")
         as_argument = size < self.ARGUMENT_LIMIT
-        with tempfile.TemporaryDirectory(prefix="senate-") as room:
+        with empty_room() as room:
             agent, log = Path(room, ".agents/agents/senate.md"), Path(room, "agy.log")
             agent.parent.mkdir(parents=True)
             agent.write_text(self.AGENT + system, encoding="utf-8")
@@ -542,6 +622,8 @@ class Gemini:
 class Claude:
     """Claude through the Anthropic API. Unlike the other two it has no plan to run on: the key's account is billed."""
 
+    API = "https://api.anthropic.com"
+
     def __init__(self, config: ConstitutionConfig, api_key: str):
         self._config = config
         self._key = api_key.strip()
@@ -551,14 +633,20 @@ class Claude:
             return "ANTHROPIC_API_KEY is not set"
         if importlib.util.find_spec("anthropic") is None:
             return "the Anthropic SDK is not installed. Get it with: pip install anthropic"
-        return ""
+        return misfit("ANTHROPIC_API_KEY", self._key)
 
+    @contained
     def complete(self, system: str, user: str, *, court: bool = False) -> str:
         import anthropic
 
+        seconds = self._config.leader_timeout_seconds
+        os.environ.pop("ANTHROPIC_CUSTOM_HEADERS", None)  # a gateway's headers, which the SDK would send along
+
         async def ask() -> Any:
-            async with (anthropic.AsyncAnthropic(api_key=self._key) as client,
-                        asyncio.timeout(self._config.leader_timeout_seconds),
+            # The key goes to this address only, not to the one in ANTHROPIC_BASE_URL or to where a redirect leads.
+            http = anthropic.DefaultAsyncHttpxClient(follow_redirects=False)
+            async with (anthropic.AsyncAnthropic(api_key=self._key, base_url=self.API, http_client=http) as client,
+                        asyncio.timeout(seconds),
                         client.messages.stream(
                             model=self._config.claude_court_model if court else self._config.claude_model,
                             max_tokens=self._config.leader_max_tokens,
@@ -568,12 +656,14 @@ class Claude:
                             messages=[{"role": "user", "content": user}]) as stream):
                 return await stream.get_final_message()
 
-        try:
-            message = asyncio.run(ask())
+        try:  # in a thread of its own, because in a notebook this one already runs an event loop
+            message = within(seconds + 15, lambda: asyncio.run(ask()))
+        except ProviderError:
+            raise
         except TimeoutError:
-            raise ProviderError("timeout", f"no answer within {self._config.leader_timeout_seconds:g} s") from None
+            raise ProviderError("timeout", f"no answer within {seconds:g} s") from None
         except Exception as exc:  # not only anthropic.APIError: errors of its HTTP library come through as they are
-            raise ProviderError("busy", one_line(exc)) from exc
+            raise ProviderError("busy", one_line(str(exc).replace(self._key, "[key]"))) from exc
         text = "".join(block.text for block in message.content if block.type == "text").strip()
         if message.stop_reason not in ("end_turn", "stop_sequence") or not text:
             raise ProviderError("unusable", f"the reply is not complete (stop reason: {message.stop_reason})")
