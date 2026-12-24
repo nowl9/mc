@@ -1732,7 +1732,7 @@ def test_nobody_judges_their_own_bill(make, favourites, challenge, recused, just
 
 def test_the_courts_majority_decides_and_its_minority_dissents(make):
     senate = make()
-    senate.challenges["golf"] = "{alpha}: ITS TOTAL IS WRONG"
+    senate.challenges["golf"] = "{alpha}: its total is wrong"
     senate.opinions = {"charlie": "bravo", "delta": "bravo", "echo": "alpha", "claude": "bravo", "gemini": "alpha"}
     outcome = senate.ask()
     assert family(outcome.author) == "bravo" and outcome.ruling.startswith("[chatgpt] Plan B.")
@@ -1740,7 +1740,6 @@ def test_the_courts_majority_decides_and_its_minority_dissents(make):
     for name, text in (("charlie", outcome.ruling), ("claude", outcome.ruling), ("echo", outcome.dissent),
                        ("gemini", outcome.dissent), ("golf", "OPINION OF golf")):
         assert f"OPINION OF {name}" in text
-    assert "ITS TOTAL IS WRONG" in outcome.dissent
     assert outcome.summary()["decided_by"] == "court"
     assert outcome.summary()["court"]["votes"] == {
         model("charlie"): model("bravo"), model("delta"): model("bravo"), model("echo"): model("alpha"),
@@ -1820,6 +1819,20 @@ def test_the_speaker_gets_the_winning_bill_whole(make):
     senate.raw["alpha", "propose"] = ["Plan A for alpha-120b. " + "x" * 200 + " THE END"]
     ruling = senate.ask().ruling  # the scripted Speaker quotes what it gets
     assert "Plan A for alpha-120b. xxx" in ruling and "xxx THE END" in ruling
+
+
+@cases("challenge, is_dissent", {
+    "to the winner": ("{bravo}: ITS TOTAL", True),
+    "to a bill that lost": ("{alpha}: ITS TOTAL", False),
+    "to both": ("{alpha}: ITS TOTAL, and {bravo} has the same", True),
+})
+def test_only_a_challenge_to_the_ruling_is_a_dissent_from_it(make, challenge, is_dissent):
+    senate = make()
+    senate.challenges["golf"], senate.notes["foxtrot"] = challenge, "A NOTE"
+    senate.opinions = dict.fromkeys((*FAMILIES, "claude", "gemini"), "bravo")
+    outcome = senate.ask()
+    assert outcome.decided_by == "court" and family(outcome.author) == "bravo"
+    assert ("ITS TOTAL" in outcome.dissent) == is_dissent and "A NOTE" in outcome.dissent
 
 
 @cases("text, ruling", {
@@ -3449,7 +3462,7 @@ A_WEEK = "The sum is wrong, but a week's delay costs less than a decision put of
     "consensus": ("consensus", 7, [STEPWISE], [WHO_DECIDES]),
     "challenge": ("challenge", 7, [
         PROTOTYPE, f"The challenge is right: {dryrun.FLAW} The other plan has no such error."],
-        [A_WEEK, dryrun.FLAW, WHO_DECIDES]),
+        [A_WEEK, WHO_DECIDES]),
     "congestion": ("congestion", 7, [
         STEPWISE, "This plan can be corrected at little cost if its assumption proves wrong."], [WHO_DECIDES]),
     "no other plan": ("challenge", 1, [SPRINT, A_WEEK], ["None recorded."]),
