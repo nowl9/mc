@@ -671,10 +671,10 @@ class Session:
         opinions = court.opinions if court else ()
         majority = [opinion.opinion for opinion in opinions if opinion.vote == enacted]
         minority = [opinion.opinion for opinion in opinions if opinion.vote != enacted]
-        challenges = [charge(ballot) for ballot in ballots if ballot.challenged]
-        # Only those to the winning bill are objections to the ruling. The Speaker does not even see the other bills.
-        notes = [text for text in challenges if enacted in LABEL.findall(text)]
+        notes = [charge(ballot) for ballot in ballots if ballot.challenged]
         notes += [ballot.dissent_note for ballot in ballots if ballot.dissent_note]
+        # What only names bills that lost is no objection to the ruling, and the Speaker does not even see those bills.
+        notes = [text for text in notes if not (named := LABEL.findall(text)) or enacted in named]
         if self.speaker:
             request = prompts.decision(brief, winner, f"The winning bill was {enacted}. {decision}", majority, minority,
                                        notes, self.key())

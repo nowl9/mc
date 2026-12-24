@@ -206,7 +206,7 @@ class Senate:
         usual = " ".join([name for name in self.favourites if name in labels and name != call.who][:3])
         attempts = self.votes.get(call.who, [usual])
         ranking = attempts[min("previous reply was rejected" in call.user, len(attempts) - 1)].split()
-        return ballot_json(*(labels[name] for name in ranking), note=self.notes.get(call.who, ""),
+        return ballot_json(*(labels[name] for name in ranking), note=self.notes.get(call.who, "").format(**labels),
                            reason=self.challenges.get(call.who, "").format(**labels))
 
     def review(self, call: Call) -> str:
@@ -1821,18 +1821,19 @@ def test_the_speaker_gets_the_winning_bill_whole(make):
     assert "Plan A for alpha-120b. xxx" in ruling and "xxx THE END" in ruling
 
 
-@cases("challenge, is_dissent", {
+@pytest.mark.parametrize("means", ["challenges", "notes"])
+@cases("objection, is_dissent", {
     "to the winner": ("{bravo}: ITS TOTAL", True),
     "to a bill that lost": ("{alpha}: ITS TOTAL", False),
     "to both": ("{alpha}: ITS TOTAL, and {bravo} has the same", True),
+    "to no bill in particular": ("ITS TOTAL", True),
 })
-def test_only_a_challenge_to_the_ruling_is_a_dissent_from_it(make, challenge, is_dissent):
+def test_only_an_objection_to_the_ruling_is_a_dissent_from_it(make, means, objection, is_dissent):
     senate = make()
-    senate.challenges["golf"], senate.notes["foxtrot"] = challenge, "A NOTE"
-    senate.opinions = dict.fromkeys((*FAMILIES, "claude", "gemini"), "bravo")
+    senate.favourites = ["bravo", "alpha"]
+    getattr(senate, means)["golf"] = objection
     outcome = senate.ask()
-    assert outcome.decided_by == "court" and family(outcome.author) == "bravo"
-    assert ("ITS TOTAL" in outcome.dissent) == is_dissent and "A NOTE" in outcome.dissent
+    assert family(outcome.author) == "bravo" and ("ITS TOTAL" in outcome.dissent) == is_dissent
 
 
 @cases("text, ruling", {
