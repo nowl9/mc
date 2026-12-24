@@ -1,0 +1,3 @@
+# Only the MCP server needs mcp, and only Claude needs anthropic. The rest is Python's standard library.
+mcp>=1.21.1,<3
+anthropic>=0.125.0,<3
