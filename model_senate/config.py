@@ -1,0 +1,217 @@
+"""The constitution: every tunable rule of the senate and its default.
+
+Rules come from the defaults below unless a ``constitution.json`` overrides them. An unknown key or an impossible
+value is an error, so a typo cannot quietly leave a rule at its default.
+"""
+
+from __future__ import annotations
+
+import difflib
+import json
+import os
+from dataclasses import dataclass, field, fields
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Mapping
+
+DEFAULT_DB_PATH = "~/.local/share/model_senate/senate.db"
+DEFAULT_CONSTITUTION_PATH = "~/.config/model_senate/constitution.json"
+DB_ENV = "MODEL_SENATE_DB"
+CONSTITUTION_ENV = "MODEL_SENATE_CONSTITUTION"
+
+LEADERS = ("chatgpt", "claude", "gemini")
+LEADER_TITLES = {"chatgpt": "ChatGPT", "claude": "Claude", "gemini": "Gemini"}
+DEFAULT_ROTATION = {"Q1": "chatgpt", "Q2": "claude", "Q3": "gemini", "Q4": "chatgpt"}
+
+# These labs hold the Speaker's chair and Court seats, so they never sit on the floor, whatever the file says.
+FRONTIER_LABS = frozenset({"openai", "google", "anthropic"})
+# Labs that publish under two OpenRouter prefixes. One family gets one seat.
+DEFAULT_ORG_ALIASES = {"meta-llama": "meta", "bytedance-seed": "bytedance"}
+
+# OpenRouter allows 20 requests a minute on ":free" models: one every 3 seconds.
+MIN_SPACING_SECONDS = 60 / 20
+
+
+class SenateError(Exception):
+    """Something the user has to know about. The message says what happened and what to do."""
+
+
+class ConfigError(SenateError):
+    """The constitution is malformed."""
+
+
+@dataclass(frozen=True, order=True)
+class Quarter:
+    """A calendar quarter (UTC)."""
+
+    year: int
+    number: int
+
+    @classmethod
+    def of(cls, moment: datetime) -> Quarter:
+        moment = moment.astimezone(timezone.utc)
+        return cls(moment.year, (moment.month - 1) // 3 + 1)
+
+    @classmethod
+    def parse(cls, text: str) -> Quarter:
+        year, number = text.split("-Q")
+        return cls(int(year), int(number))
+
+    @property
+    def key(self) -> str:
+        return f"Q{self.number}"
+
+    def next_start(self) -> datetime:
+        """The first moment of the following quarter, when the next midterms fall due."""
+        if self.number == 4:
+            return datetime(self.year + 1, 1, 1, tzinfo=timezone.utc)
+        return datetime(self.year, self.number * 3 + 1, 1, tzinfo=timezone.utc)
+
+    def __str__(self) -> str:
+        return f"{self.year}-Q{self.number}"
+
+
+@dataclass(frozen=True)
+class ConstitutionConfig:
+    # The Speaker
+    speaker_rotation: Mapping[str, str] = field(default_factory=lambda: dict(DEFAULT_ROTATION))
+
+    # The floor
+    excluded_prefixes: frozenset[str] = FRONTIER_LABS
+    org_aliases: Mapping[str, str] = field(default_factory=lambda: dict(DEFAULT_ORG_ALIASES))
+    max_seats: int = 12
+    quorum: float = 0.60
+    supermajority: float = 0.60
+    ballot_reprompts: int = 1  # a ballot that breaks the rules is sent back this many times, then dropped
+
+    # Paid seats. Off by default, so that a session on the floor costs nothing.
+    allow_micro_budget_seats: bool = False
+    micro_budget_models: tuple[str, ...] = ("tencent/hy4-flash", "amazon/ergo-1.0")
+    max_cost_per_1m_tokens: float = 0.10  # US dollars, on the average of the input and the output price
+
+    # OpenRouter pacing
+    openrouter_spacing_seconds: float = 3.5
+    openrouter_daily_requests: int = 1000
+    model_cache_hours: float = 24.0
+
+    # Calls
+    senator_timeout_seconds: float = 240.0
+    leader_timeout_seconds: float = 300.0
+    senator_max_tokens: int = 32000  # includes the model's reasoning
+    senator_reasoning_effort: str = "high"
+    leader_max_tokens: int = 32000
+    max_bill_chars: int = 12000  # longer bills are cut, visibly, before they are printed on every ballot paper
+
+    # The Supreme Court
+    merit_justices: int = 3
+
+    # The Executive
+    pocket_sign_hours: float = 24.0
+    pocket_sign_on_next_query: bool = True
+
+    # Midterms
+    midterm_seats: int = 2
+
+    # Frontier leaders
+    chatgpt_command: str = "codex"
+    chatgpt_model: str = ""  # empty: the Codex CLI's default
+    gemini_command: str = "agy"
+    gemini_model: str = "gemini-4-neon-high"  # always named, because agy would reuse its last model, even a Claude
+    claude_model: str = "claude-sonnet-4-6"
+    claude_court_model: str = "claude-opus-4-6"
+
+    db_path: str = DEFAULT_DB_PATH
+
+    def __post_init__(self) -> None:
+        rotation = {**DEFAULT_ROTATION, **self.speaker_rotation}
+        _require(set(rotation) == set(DEFAULT_ROTATION), "speaker_rotation: keys must be Q1, Q2, Q3 and Q4")
+        for quarter, leader in rotation.items():
+            _require(leader in LEADERS, f"speaker_rotation.{quarter}: {leader!r} is not one of {', '.join(LEADERS)}")
+        object.__setattr__(self, "speaker_rotation", rotation)
+        object.__setattr__(self, "excluded_prefixes",
+                           frozenset(p.strip().lower() for p in self.excluded_prefixes) | FRONTIER_LABS)
+
+        for name in ("quorum", "supermajority"):
+            _require(0 < getattr(self, name) <= 1, f"{name}: must be above 0 and at most 1")
+        _require(self.supermajority > 0.5, "supermajority: must be above 0.5, or two bills could both hold one")
+        _require(self.openrouter_spacing_seconds >= MIN_SPACING_SECONDS,
+                 f"openrouter_spacing_seconds: must be at least {MIN_SPACING_SECONDS:g}, because OpenRouter allows "
+                 "20 requests a minute on :free models")
+        for name in ("max_seats", "openrouter_daily_requests", "senator_max_tokens", "leader_max_tokens",
+                     "max_bill_chars", "merit_justices"):
+            _require(getattr(self, name) >= 1, f"{name}: must be at least 1")
+        for name in ("model_cache_hours", "senator_timeout_seconds", "leader_timeout_seconds"):
+            _require(getattr(self, name) > 0, f"{name}: must be above 0")
+        for name in ("ballot_reprompts", "midterm_seats", "pocket_sign_hours", "max_cost_per_1m_tokens"):
+            _require(getattr(self, name) >= 0, f"{name}: must not be negative")
+
+    def speaker_for(self, quarter: Quarter) -> str:
+        return self.speaker_rotation[quarter.key]
+
+
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ConfigError(message)
+
+
+def _coerce(name: str, value: Any, default: Any) -> Any:
+    """Check a JSON value against the type of the field's default."""
+    def fail(expected: str) -> ConfigError:
+        return ConfigError(f"{name}: expected {expected}, got {json.dumps(value)}")
+
+    if isinstance(default, bool):
+        if not isinstance(value, bool):
+            raise fail("true or false")
+        return value
+    if isinstance(default, int):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise fail("a whole number")
+        return value
+    if isinstance(default, float):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise fail("a number")
+        return float(value)
+    if isinstance(default, str):
+        if not isinstance(value, str):
+            raise fail("text")
+        return value
+    if isinstance(default, (tuple, frozenset)):
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise fail("a list of text")
+        return type(default)(value)
+    if not isinstance(value, dict) or not all(isinstance(item, str) for item in value.values()):
+        raise fail("an object with text values")
+    return value
+
+
+def from_dict(data: Mapping[str, Any]) -> ConstitutionConfig:
+    if not isinstance(data, dict):
+        raise ConfigError("the constitution must be a JSON object")
+    defaults = ConstitutionConfig()
+    known = {f.name for f in fields(ConstitutionConfig)}
+    for name in data:
+        if name not in known:
+            close = difflib.get_close_matches(name, known, n=1)
+            raise ConfigError(f"unknown rule {name!r}" + (f"; did you mean {close[0]!r}?" if close else ""))
+    return ConstitutionConfig(**{name: _coerce(name, value, getattr(defaults, name)) for name, value in data.items()})
+
+
+def load_constitution(path: str | Path | None = None, environ: Mapping[str, str] = os.environ) -> ConstitutionConfig:
+    """Read ``path``, else ``$MODEL_SENATE_CONSTITUTION``, else ``~/.config/model_senate/constitution.json``.
+
+    The working directory is never searched: an MCP server starts in whatever project the user has open, and that
+    project must not be able to turn on paid seats.
+    """
+    named = path or environ.get(CONSTITUTION_ENV)
+    file = Path(named or DEFAULT_CONSTITUTION_PATH).expanduser()
+    if not named and not file.exists():
+        return ConstitutionConfig()
+    try:
+        return from_dict(json.loads(file.read_text(encoding="utf-8")))
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"{file}: {exc}") from exc
+
+
+def resolve_db_path(config: ConstitutionConfig, path: str | Path | None = None,
+                    environ: Mapping[str, str] = os.environ) -> Path:
+    return Path(path or environ.get(DB_ENV) or config.db_path).expanduser()

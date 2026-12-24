@@ -1,0 +1,580 @@
+"""The senate's lines to its models.
+
+* The senators: OpenRouter, with ``OPENROUTER_API_KEY``.
+* ChatGPT: ``codex exec``, with the ChatGPT login of the Codex CLI.
+* Gemini: ``agy -p``, with the Google login of the Antigravity CLI, or ``google.colab.ai`` inside Colab.
+* Claude: the Anthropic SDK, with ``ANTHROPIC_API_KEY``.
+
+Whatever goes wrong here leaves as a ProviderError, so that one model's failure costs its seat and not the session.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import atexit
+import contextlib
+import http.client
+import importlib.util
+import json
+import os
+import queue
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import threading
+import tomllib
+import urllib.error
+import urllib.request
+from functools import partial
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence, TypeVar
+
+from .config import ConstitutionConfig, SenateError
+from .whip import ModelCard, Pacer, WhipError
+
+T = TypeVar("T")
+
+# How hard the leaders think: framing and writing up are routine, a Court case is not.
+ROUTINE_EFFORT, COURT_EFFORT = "medium", "high"
+
+
+class ProviderError(SenateError):
+    """A model gave no usable answer. ``kind`` says what could help:
+
+    * ``busy``: congestion or an outage. Another model may answer, or this one later.
+    * ``timeout``: no answer in time.
+    * ``gone``: the endpoint was withdrawn, or the account's privacy settings exclude it.
+    * ``refused``: the model or its host will not take this request.
+    * ``unusable``: the reply was empty or cut off.
+    * ``account``: nothing on this account will work until the user acts, or until tomorrow.
+
+    ``resume_at`` (seconds since the epoch) is set when the whole account has to pause.
+    """
+
+    def __init__(self, kind: str, message: str, *, resume_at: float | None = None):
+        super().__init__(message)
+        self.kind = kind
+        self.resume_at = resume_at
+
+
+def one_line(text: Any, limit: int = 300) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+def within(seconds: float, work: Callable[[], T]) -> T:
+    """Run ``work`` under a wall-clock limit. The timeouts of HTTP libraries only limit the silence between two reads,
+    and OpenRouter breaks the silence with whitespace for as long as a model is thinking."""
+    done: queue.SimpleQueue[tuple[T | None, Exception | None]] = queue.SimpleQueue()
+
+    def run() -> None:
+        try:
+            done.put((work(), None))
+        except Exception as exc:
+            done.put((None, exc))
+
+    threading.Thread(target=run, daemon=True).start()
+    try:
+        result, error = done.get(timeout=seconds)
+    except queue.Empty:
+        raise ProviderError("timeout", f"no answer within {seconds:g} s") from None
+    if error is not None:
+        raise error
+    return result
+
+
+# -------------------------------------------------------------------- OpenRouter
+
+
+def send(method: str, url: str, headers: Mapping[str, str], body: bytes | None, timeout: float) -> tuple[int, bytes]:
+    """One HTTP request. Returns the status and the body, whatever the status is."""
+    request = urllib.request.Request(url, data=body, method=method, headers={
+        "Content-Type": "application/json", "User-Agent": "model-senate", **headers})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as exc:
+        with exc:
+            return exc.code, exc.read()
+
+
+class OpenRouter:
+    """The senators. Every model call waits for its slot with the pacer first, so none can break the rate limit."""
+
+    API = "https://openrouter.ai/api/v1"
+    THINKING = re.compile(r"\A\s*<think>.*?</think>", re.DOTALL)  # some hosts leave the model's reasoning in the text
+
+    def __init__(self, config: ConstitutionConfig, pacer: Pacer, api_key: str,
+                 send: Callable[..., tuple[int, bytes]] = send):
+        self._config = config
+        self._pacer = pacer
+        self._key = api_key.strip()
+        self._send = send
+
+    def missing(self) -> str:
+        return "" if self._key else ("OPENROUTER_API_KEY is not set, and the senators are OpenRouter models. "
+                                     "Create a key at https://openrouter.ai/settings/keys")
+
+    def models(self) -> list[dict[str, Any]]:
+        """The public catalogue. It needs no key, so it gets none."""
+        return self._request("GET", "/models", key=False)["data"]
+
+    def requests_left(self) -> int | None:
+        """How many free requests OpenRouter will still take today, or None if it does not say. An invalid key fails
+        here, before anything has been spent on the session."""
+        try:
+            return int(self._request("GET", "/key")["data"]["free_model_daily_requests"]["remaining"])
+        except ProviderError as exc:
+            if exc.kind == "account":
+                raise
+        except (KeyError, TypeError, ValueError):
+            pass
+        return None
+
+    def complete(self, card: ModelCard, system: str, user: str, *, json_reply: bool = False) -> str:
+        limit = self._config.senator_max_tokens
+        payload: dict[str, Any] = {
+            "model": card.model_id,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            "max_tokens": min(limit, card.max_output or limit)}
+        if "reasoning" in card.parameters:
+            payload["reasoning"] = {"effort": self._config.senator_reasoning_effort, "exclude": True}
+        if json_reply and "response_format" in card.parameters:
+            payload["response_format"] = {"type": "json_object"}
+        if not card.model_id.endswith(":free"):
+            payload["provider"] = self._price_cap(card)
+
+        for last_try in (False, True):
+            try:
+                self._pacer.wait()
+            except WhipError as exc:
+                raise ProviderError("account", str(exc)) from exc
+            try:
+                return self._chat(payload)
+            except ProviderError as exc:
+                if exc.kind == "account" and "provider" in payload:  # an empty balance stops the paid seats only
+                    raise ProviderError("refused", str(exc)) from exc
+                if last_try:
+                    raise
+                if exc.resume_at is not None:
+                    self._pacer.hold(exc.resume_at)
+                elif exc.kind == "refused" and "response_format" in payload:
+                    del payload["response_format"]  # a host can reject JSON mode although the catalogue lists it
+                else:
+                    raise
+        raise AssertionError("unreachable")
+
+    def _price_cap(self, card: ModelCard) -> dict[str, Any]:
+        """The last check before money is spent: a paid model must be on the user's list, and OpenRouter must not
+        route the call to a host that charges more than the whip saw."""
+        if not self._config.allow_micro_budget_seats or card.model_id not in self._config.micro_budget_models:
+            raise ProviderError("refused", f"{card.model_id} costs money and is not an approved micro-budget seat")
+        return {"max_price": {"prompt": round(card.prompt_price * 1.01, 6),
+                              "completion": round(card.completion_price * 1.01, 6)}}
+
+    def _chat(self, payload: Mapping[str, Any]) -> str:
+        body = self._request("POST", "/chat/completions", payload, seconds=self._config.senator_timeout_seconds)
+        try:
+            return self._read(body, payload)
+        except (AttributeError, IndexError, KeyError, TypeError) as exc:
+            raise ProviderError("busy", "OpenRouter's reply holds no answer") from exc
+
+    def _read(self, body: Mapping[str, Any], payload: Mapping[str, Any]) -> str:
+        choice = body["choices"][0]
+        if choice.get("error"):
+            raise self._failure(200, choice["error"])
+        cost = (body.get("usage") or {}).get("cost")
+        if payload["model"].endswith(":free") and isinstance(cost, (int, float)) and cost > 0:
+            raise ProviderError("account", f"OpenRouter charged ${cost:g} for {payload['model']}, which is listed as "
+                                           "free. No more calls are made in this session. See "
+                                           "https://openrouter.ai/activity")
+        content = choice["message"].get("content") or ""
+        if isinstance(content, list):
+            content = "".join(part.get("text") or "" for part in content)
+        finish = choice.get("finish_reason")
+        if finish == "content_filter":
+            raise ProviderError("refused", "the model's host blocked the reply")
+        if finish == "length":
+            raise ProviderError("unusable", f"the reply was cut off at {payload['max_tokens']} tokens")
+        text = self.THINKING.sub("", content).strip()
+        if finish == "error" or not text:
+            raise ProviderError("unusable", "the reply was empty" if not text else "the reply broke off")
+        return text
+
+    def _request(self, method: str, path: str, payload: Mapping[str, Any] | None = None, *, key: bool = True,
+                 seconds: float = 30.0) -> dict[str, Any]:
+        headers = {"Authorization": f"Bearer {self._key}"} if key else {}
+        data = json.dumps(payload).encode() if payload is not None else None
+        try:
+            status, raw = within(seconds, partial(self._send, method, self.API + path, headers, data, seconds))
+        except TimeoutError:
+            raise ProviderError("timeout", f"no answer within {seconds:g} s") from None
+        except (OSError, http.client.HTTPException) as exc:
+            raise ProviderError("busy", f"OpenRouter cannot be reached: {one_line(exc)}") from exc
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            raise ProviderError("busy", f"OpenRouter answered with HTTP {status} and no JSON object")
+        # The status proves nothing: once a host has accepted a call it is 200, and a failure arrives in the body.
+        if status >= 400 or body.get("error"):
+            raise self._failure(status, body.get("error"))
+        return body
+
+    def _failure(self, status: int, error: Any) -> ProviderError:
+        """What an OpenRouter error means for the senate. Only its message is kept: the rest can name the account."""
+        error = error if isinstance(error, dict) else {"message": error}
+        meta = error.get("metadata") if isinstance(error.get("metadata"), dict) else {}
+        code = error["code"] if isinstance(error.get("code"), int) else status
+        limit = str(meta.get("limit_source") or "")
+        text = one_line(error.get("message") or f"HTTP {code}")
+        if self._key:
+            text = text.replace(self._key, "[key]")
+        if meta.get("provider_name"):
+            text += f" ({one_line(meta['provider_name'], 40)})"
+
+        if code == 401:
+            return ProviderError("account", f"OpenRouter rejected OPENROUTER_API_KEY: {text}")
+        if code == 402 and limit != "openrouter_in_flight_budget":
+            return ProviderError("account", f"OpenRouter wants payment: {text}")
+        if code == 429 and (limit == "openrouter_free_tier_daily" or "per-day" in text):
+            return ProviderError("account", f"OpenRouter's free requests for today are used up: {text}")
+        if code == 429 and (limit == "openrouter_free_tier_per_minute" or "per-min" in text):
+            headers = meta.get("headers") if isinstance(meta.get("headers"), dict) else {}
+            try:
+                resume_at = int(headers["X-RateLimit-Reset"]) / 1000 + 1  # it comes in milliseconds
+            except (KeyError, TypeError, ValueError):
+                resume_at = float("inf")  # the pacer caps the pause
+            return ProviderError("busy", f"the account's requests for this minute are used up: {text}",
+                                 resume_at=resume_at)
+        if code == 404:
+            if meta.get("ineligibility_reasons") or re.search("data policy|privacy|guardrail", text, re.IGNORECASE):
+                text += ". Your settings at https://openrouter.ai/settings/privacy exclude this model"
+            return ProviderError("gone", text)
+        if code in (400, 403, 413, 422):
+            return ProviderError("refused", text)
+        return ProviderError("busy", text)
+
+
+# -------------------------------------------------------------------- the leaders' command-line tools
+
+# The commands get these variables and no others. A stray CODEX_API_KEY would silently replace the ChatGPT login with
+# paid API access, and no model should be able to read this process's keys.
+PASSED_ON = frozenset(
+    "PATH HOME USER LOGNAME SHELL LANG LC_ALL LC_CTYPE TZ TMPDIR HTTPS_PROXY HTTP_PROXY ALL_PROXY NO_PROXY "
+    "https_proxy http_proxy all_proxy no_proxy SSL_CERT_FILE SSL_CERT_DIR NODE_EXTRA_CA_CERTS DBUS_SESSION_BUS_ADDRESS "
+    "XDG_RUNTIME_DIR XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME CODEX_HOME "
+    "CODEX_CA_CERTIFICATE".split())
+
+_running: set[subprocess.Popen] = set()
+_door = threading.RLock()  # guards the next name, so that no command slips in after stop_all; a signal can re-enter it
+_closed = False
+
+
+def stop(process: subprocess.Popen) -> None:
+    """End a command and everything it started."""
+    with contextlib.suppress(OSError):  # the group is gone
+        os.killpg(process.pid, signal.SIGTERM)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=5)
+        os.killpg(process.pid, signal.SIGKILL)
+    process.wait()
+
+
+@atexit.register
+def stop_all() -> None:
+    """End every command, and start no more: this process is about to exit."""
+    global _closed
+    with _door:
+        _closed = True
+    for process in list(_running):
+        stop(process)
+
+
+def die_with_children(*also: signal.Signals) -> None:
+    """Take the commands along when this process is told to end. They run in sessions of their own, so the signal does
+    not reach them, and Python would exit without the ``atexit`` handlers. ``also`` names further signals to obey."""
+    def end(number: int, frame: Any) -> None:
+        stop_all()
+        os._exit(128 + number)
+
+    for number in (signal.SIGTERM, signal.SIGHUP, *also):
+        signal.signal(number, end)
+
+
+def run(argv: Sequence[str], *, seconds: float, stdin: str = "", cwd: str = "/") -> tuple[int, str, str]:
+    """Run a command and return its exit code, output and errors.
+
+    It runs in a session of its own, without a terminal, so it cannot stop to ask for a login. It never sees this
+    process's stdin, which belongs to the MCP client when the senate runs as an MCP server.
+    """
+    environment = {name: value for name, value in os.environ.items() if name in PASSED_ON}
+    with _door:
+        if _closed:
+            raise ProviderError("account", "the senate is shutting down")
+        try:
+            process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       cwd=cwd, env=environment, start_new_session=True, encoding="utf-8",
+                                       errors="replace")
+        except OSError as exc:
+            raise ProviderError("account", f"cannot start {argv[0]}: {exc.strerror}") from exc
+        except ValueError as exc:  # an argument that holds a null byte or half an emoji
+            raise ProviderError("refused", f"cannot pass this prompt to {argv[0]}: {one_line(exc)}") from exc
+        _running.add(process)
+    with process:
+        try:
+            output, errors = process.communicate(stdin, timeout=seconds)
+        except subprocess.TimeoutExpired:
+            raise ProviderError("timeout", f"no answer within {seconds:g} s") from None
+        finally:
+            if process.returncode is None:
+                stop(process)
+            _running.discard(process)
+    return process.returncode, output, errors
+
+
+# -------------------------------------------------------------------- ChatGPT
+
+
+class ChatGPT:
+    """ChatGPT on the user's ChatGPT plan, through the Codex CLI.
+
+    Codex is a coding agent. Its read-only sandbox stops it from writing, but not from reading files or browsing, and
+    the prompt holds text by other models. So its tools are switched off, and it starts in an empty directory.
+    """
+
+    SWITCHED_OFF = ("shell_tool", "view_image", "image_generation", "apps", "plugins", "remote_plugin", "goals",
+                    "hooks", "multi_agent", "sleep_tool", "tool_suggest", "browser_use", "computer_use",
+                    "unbounded_connection_retries")
+    # Without the first switch the model can read any file, and without the second a dead network never returns.
+    ESSENTIAL = frozenset({"shell_tool", "unbounded_connection_retries"})
+    SETTINGS = ('approval_policy="never"', 'web_search="disabled"', "agents.enabled=false",
+                "tools.experimental_request_user_input.enabled=false", "project_doc_max_bytes=0",
+                "skills.bundled.enabled=false", "skills.include_instructions=false",
+                "include_permissions_instructions=false", "include_apps_instructions=false",
+                "include_collaboration_mode_instructions=false", "include_environment_context=false")
+
+    def __init__(self, config: ConstitutionConfig):
+        self._command = config.chatgpt_command
+        self._model = config.chatgpt_model
+        self._seconds = config.leader_timeout_seconds
+        self._turn = threading.Lock()  # two calls at once can spoil the stored login while refreshing it
+
+    def missing(self) -> str:
+        if not shutil.which(self._command):
+            return f"the Codex CLI ({self._command}) is not installed. Get it with: npm install -g @openai/codex"
+        try:
+            code, output, errors = run([self._command, "login", "status"], seconds=30)
+        except ProviderError as exc:
+            return f"the Codex CLI does not work: {exc}"
+        if code or "Logged in using ChatGPT" not in output + errors:  # it can also hold an API key, which costs money
+            return "the Codex CLI has no ChatGPT login. Log in with: codex login"
+        return ""
+
+    def complete(self, system: str, user: str, *, court: bool = False) -> str:
+        with self._turn, tempfile.TemporaryDirectory(prefix="senate-") as room:
+            settings = (*self.SETTINGS, f'model_reasoning_effort="{COURT_EFFORT if court else ROUTINE_EFFORT}"',
+                        *self._login_store())
+            argv = [self._command, "exec", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check",
+                    "--ignore-user-config", "--ignore-rules", "--json", "--color", "never", "--cd", room,
+                    *(["--model", self._model] if self._model else []), *self._switches(),
+                    *(part for setting in settings for part in ("-c", setting)), "-"]
+            code, output, errors = run(argv, seconds=self._seconds, stdin=f"{system}\n\n{user}", cwd=room)
+        answer, failure = self._read(output)
+        if code:
+            raise ProviderError("busy", one_line(failure or errors.strip().rpartition("\n")[2] or f"exit code {code}"))
+        if not answer.strip():
+            raise ProviderError("unusable", "the reply was empty")
+        return answer.strip()
+
+    def _switches(self) -> list[str]:
+        """The features to switch off. Their names change between versions, and an unknown name stops Codex."""
+        _, output, _ = run([self._command, "features", "list"], seconds=30)
+        known = {line.split()[0] for line in output.splitlines() if line.strip()}
+        if not known >= self.ESSENTIAL:
+            raise ProviderError("account", "this version of the Codex CLI cannot be locked down. Update it with: "
+                                           "npm install -g @openai/codex")
+        return [part for name in self.SWITCHED_OFF if name in known for part in ("--disable", name)]
+
+    @staticmethod
+    def _login_store() -> list[str]:
+        """``--ignore-user-config`` also drops the setting that says the login is in the system's keyring."""
+        file = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex", "config.toml")
+        try:
+            store = tomllib.loads(file.read_text(encoding="utf-8")).get("cli_auth_credentials_store")
+        except (OSError, ValueError):
+            return []
+        return [f'cli_auth_credentials_store="{store}"'] if store in ("keyring", "auto") else []
+
+    @staticmethod
+    def _read(output: str) -> tuple[str, str]:
+        """The answer and the last error in Codex's event stream."""
+        finals, newest, failure = [], "", ""
+        for line in output.split("\n"):
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            item = event.get("item") or {}
+            if event.get("type") == "item.completed" and item.get("type") == "agent_message":
+                newest = item.get("text") or ""
+                if item.get("phase") == "final_answer":  # some models send the answer in parts
+                    finals.append(newest)
+            elif event.get("type") == "turn.failed":
+                failure = (event.get("error") or {}).get("message") or failure
+            elif event.get("type") == "error":  # also sent for a retry that later succeeds
+                failure = event.get("message") or failure
+        return "\n\n".join(finals) or newest, failure
+
+
+# -------------------------------------------------------------------- Gemini
+
+
+class Gemini:
+    """Gemini on the user's Google AI Pro plan: the Antigravity CLI, or ``google.colab.ai`` in a Colab notebook.
+
+    ``agy -p`` is an agent as well, and by default it may edit files and run commands. It gets an agent file without
+    tools, and rules that deny every action even if the user's own settings allow it.
+    """
+
+    AGENT = ("---\nname: senate\ndescription: Answers in text.\ntools: []\nexcludeDefaultComponents: true\n"
+             "inheritMcp: false\nsubagent: false\nmainAgent: true\n---\n\n")
+    SETTINGS = {
+        "modelProvider": "",  # the Google login, never a paid API key
+        "useG1Credits": False,  # stop when the plan's quota is spent
+        "agentMode": "",
+        "toolPermission": "strict",
+        "allowNonWorkspaceAccess": False,
+        "permissions": {"deny": [f"{action}(*)" for action in (
+            "read_file", "write_file", "command", "unsandboxed", "read_url", "execute_url", "mcp")]},
+    }
+    ARGUMENT_LIMIT = 128 * 1024  # bytes that Linux accepts in one argument
+    PROMPT_LIMIT = 180_000  # agy cuts a prompt off, without a word, at about 192,000 bytes
+
+    def __init__(self, config: ConstitutionConfig):
+        self._command = config.gemini_command
+        self._model = config.gemini_model
+        self._seconds = config.leader_timeout_seconds
+
+    @staticmethod
+    def _in_colab() -> bool:
+        return "MODEL_PROXY_HOST" in os.environ  # google.colab.ai cannot work without it
+
+    def missing(self) -> str:
+        if self._in_colab():
+            return ""
+        if not shutil.which(self._command):
+            return (f"the Antigravity CLI ({self._command}) is not installed. Get it from "
+                    "https://antigravity.google/docs/cli/install")
+        try:
+            _, output, errors = run([self._command, "login", "--status"], seconds=30)
+        except ProviderError as exc:
+            return f"the Antigravity CLI does not work: {exc}"
+        if "not signed in" in output + errors:  # versions before 1.5.28 do not know the question
+            return "the Antigravity CLI is not signed in. Sign in with: agy login"
+        return ""
+
+    def complete(self, system: str, user: str, *, court: bool = False) -> str:
+        try:
+            return self._antigravity(system, user)
+        except ProviderError as exc:
+            if not self._in_colab():
+                raise
+            try:
+                return self._colab(system, user)
+            except ProviderError as second:
+                raise ProviderError(second.kind, f"agy: {exc}; google.colab.ai: {second}") from second
+
+    def _antigravity(self, system: str, user: str) -> str:
+        size = len(user.encode("utf-8", "replace"))
+        if size > self.PROMPT_LIMIT:
+            raise ProviderError("refused", f"the prompt has {size} bytes, and agy reads {self.PROMPT_LIMIT} at most")
+        as_argument = size < self.ARGUMENT_LIMIT
+        with tempfile.TemporaryDirectory(prefix="senate-") as room:
+            agent, log = Path(room, ".agents/agents/senate.md"), Path(room, "agy.log")
+            agent.parent.mkdir(parents=True)
+            agent.write_text(self.AGENT + system, encoding="utf-8")
+            argv = [self._command, "--agent", "senate", "--model", self._model, "--output-format", "json", "--sandbox",
+                    "--disable-slash-commands", "--settings", json.dumps(self.SETTINGS), "--print-timeout",
+                    f"{self._seconds:.0f}s", "--log-file", str(log), *(["-p", user] if as_argument else [])]
+            code, output, errors = run(argv, seconds=self._seconds + 15, stdin="" if as_argument else user, cwd=room)
+            # agy retries a spent quota until the time is up. Only its log says so.
+            causes = re.findall(r"failed \((Error \d+, Message: [^,\n]+)",
+                                log.read_text(encoding="utf-8", errors="replace") if log.exists() else "")
+        try:
+            reply = dict(json.loads(output))
+        except (TypeError, ValueError):
+            reply = {}
+        text = str(reply.get("response") or "").strip()
+        if code or reply.get("status") != "SUCCESS":
+            raise ProviderError("busy", one_line(causes[-1] if causes else reply.get("error") or errors.strip()
+                                                 or f"exit code {code}"))
+        if not text:  # this is how agy reports a tool call that was denied
+            raise ProviderError("unusable", "the reply was empty")
+        return text
+
+    def _colab(self, system: str, user: str) -> str:
+        def work() -> str | None:
+            from google.colab import ai
+            return ai.generate_text(f"{system}\n\n{user}")
+
+        try:
+            text = within(self._seconds, work)
+        except ProviderError:
+            raise
+        except Exception as exc:
+            hint = "" if "MODEL_PROXY_API_KEY" in os.environ else \
+                " (first run google.colab.ai.list_models() in a notebook cell, so that this process gets the token)"
+            raise ProviderError("busy", one_line(exc) + hint) from exc
+        if not text or not text.strip():
+            raise ProviderError("unusable", "the reply was empty")
+        return text.strip()
+
+
+# -------------------------------------------------------------------- Claude
+
+
+class Claude:
+    """Claude through the Anthropic API. Unlike the other two it has no plan to run on: the key's account is billed."""
+
+    def __init__(self, config: ConstitutionConfig, api_key: str):
+        self._config = config
+        self._key = api_key.strip()
+
+    def missing(self) -> str:
+        if not self._key:
+            return "ANTHROPIC_API_KEY is not set"
+        if importlib.util.find_spec("anthropic") is None:
+            return "the Anthropic SDK is not installed. Get it with: pip install anthropic"
+        return ""
+
+    def complete(self, system: str, user: str, *, court: bool = False) -> str:
+        import anthropic
+
+        async def ask() -> Any:
+            async with (anthropic.AsyncAnthropic(api_key=self._key) as client,
+                        asyncio.timeout(self._config.leader_timeout_seconds),
+                        client.messages.stream(
+                            model=self._config.claude_court_model if court else self._config.claude_model,
+                            max_tokens=self._config.leader_max_tokens,
+                            thinking={"type": "adaptive"},
+                            output_config={"effort": COURT_EFFORT if court else ROUTINE_EFFORT},
+                            system=system,
+                            messages=[{"role": "user", "content": user}]) as stream):
+                return await stream.get_final_message()
+
+        try:
+            message = asyncio.run(ask())
+        except TimeoutError:
+            raise ProviderError("timeout", f"no answer within {self._config.leader_timeout_seconds:g} s") from None
+        except Exception as exc:  # not only anthropic.APIError: errors of its HTTP library come through as they are
+            raise ProviderError("busy", one_line(exc)) from exc
+        text = "".join(block.text for block in message.content if block.type == "text").strip()
+        if message.stop_reason not in ("end_turn", "stop_sequence") or not text:
+            raise ProviderError("unusable", f"the reply is not complete (stop reason: {message.stop_reason})")
+        return text

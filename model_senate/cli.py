@@ -1,0 +1,264 @@
+"""The senate on the command line.
+
+    python -m model_senate.cli ask "Which of these two designs should we build?" --context-file designs.md
+    python -m model_senate.cli veto 12 "It ignores the budget"
+    python -m model_senate.cli status | roster | midterms
+
+Add ``--dry-run`` to any of them to see the procedure with scripted models.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import sys
+from dataclasses import asdict
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+from .chamber import Chamber
+from .config import SenateError, load_constitution, resolve_db_path
+from .dryrun import NOTICE, SCENARIOS, open_dry_run
+from .ledger import Ledger, stamp
+from .providers import ChatGPT, Claude, Gemini, OpenRouter, die_with_children
+from .whip import Pacer, Roster
+
+
+def shared_options(**defaults: Any) -> argparse.ArgumentParser:
+    """The options that every command takes, before or after its name. Only the main parser sets their defaults, or a
+    command's default would undo what was given before its name."""
+    parser = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
+    parser.add_argument("--dry-run", action="store_true", help="use scripted models and a ledger of their own")
+    parser.add_argument("--scenario", choices=SCENARIOS, help="what happens in a dry run (default: consensus)")
+    parser.add_argument("--db", metavar="FILE", help="the ledger (default: ~/.local/share/model_senate/senate.db)")
+    parser.add_argument("--constitution", metavar="FILE",
+                        help="the rules (default: ~/.config/model_senate/constitution.json, if it exists)")
+    parser.set_defaults(**defaults)
+    return parser
+
+
+DEFAULTS = {"dry_run": False, "scenario": "consensus", "db": None, "constitution": None}
+
+
+def open_chamber(options: argparse.Namespace) -> Chamber:
+    config = load_constitution(options.constitution)
+    path = resolve_db_path(config, options.db)
+    if options.dry_run:
+        return open_dry_run(config, path if options.db else path.with_name("dry-run.db"), options.scenario)
+    ledger = Ledger(path)
+    floor = OpenRouter(config, Pacer(ledger, config), os.environ.get("OPENROUTER_API_KEY", ""))
+    leaders = {"chatgpt": ChatGPT(config), "claude": Claude(config, os.environ.get("ANTHROPIC_API_KEY", "")),
+               "gemini": Gemini(config)}
+    return Chamber(config, ledger, floor, leaders)
+
+
+# -------------------------------------------------------------------- text for people
+
+
+def moment(text: str) -> str:
+    return f"{datetime.fromisoformat(text):%Y-%m-%d %H:%M} UTC"
+
+
+def table(rows: Sequence[Sequence[Any]], *, right: Sequence[int] = ()) -> str:
+    widths = [max(len(str(cell)) for cell in column) for column in zip(*rows, strict=True)]
+    return "\n".join("  " + "  ".join(
+        str(cell).rjust(width) if place in right else str(cell).ljust(width)
+        for place, (cell, width) in enumerate(zip(row, widths, strict=True))).rstrip() for row in rows)
+
+
+def bullets(items: Sequence[str]) -> str:
+    return "\n".join(f"  {item}" for item in items) or "  none"
+
+
+def ask_text(result: Mapping[str, Any], command: Sequence[str]) -> str:
+    parts = []
+    if result["ruling"]:
+        parts += [f"MAJORITY RULING\n\n{result['ruling']}", f"MINORITY DISSENT\n\n{result['dissent']}"]
+    parts.append(f"HOW IT WAS DECIDED\n\n{result['decision']}")
+    if result["floor_vote"]:
+        votes = [(bill["author"], bill["first_choices"], bill["points"]) for bill in result["floor_vote"]]
+        parts.append(table([("Floor vote", "1st choices", "points"), *votes], right=(1, 2)))
+    if result["court"]:
+        court = result["court"]
+        parts.append(table([("Justice", "voted for the bill of"), *court["votes"].items(),
+                            *((model_id, "(recused)") for model_id in court["recused"])]))
+    if result["midterms"]:
+        parts.append(midterms_text(result["midterms"]))
+    if result["bill_id"]:
+        parts.append(f"This is bill {result['bill_id']}, by {result['author']}. It is signed on "
+                     f"{moment(result['veto_until'])}, or as soon as the next question is asked, unless you veto it:\n"
+                     f"  {shlex.join([*command, 'veto', str(result['bill_id']), 'your reason'])}")
+    if result["warnings"]:
+        parts.append(f"Warnings\n{bullets(result['warnings'])}")
+    return "\n\n".join(parts)
+
+
+def veto_text(result: Mapping[str, Any]) -> str:
+    changes = [(change["senator"], f"{change['before']} -> {change['after']}", " and ".join(change["reasons"]))
+               for change in result["changes"]]
+    return (f"Bill {result['bill_id']} is vetoed: {result['reason']}\n\n"
+            + table([("Senator", "merit", "why"), *changes]))
+
+
+def midterms_text(held: Mapping[str, Any] | None) -> str:
+    if held is None:
+        return "This quarter's midterms were already held."
+    if not held["swaps"]:
+        return (f"Midterms of {held['quarter']}: every senator keeps its seat, because no model on the bench could "
+                "take one without giving a family two seats.")
+    swaps = [(swap["unseated"], swap["score"], swap["seated"]) for swap in held["swaps"]]
+    return f"Midterms of {held['quarter']}\n" + table([("lost its seat", "merit", "gained it"), *swaps], right=(1,))
+
+
+def roster_json(roster: Roster) -> dict[str, Any]:
+    def listing(status: str) -> list[dict[str, Any]]:
+        return [{"model_id": seat.model_id, "family": seat.org, "usd_per_1m_tokens": roster.cards[seat.model_id].price}
+                for seat in roster.by_status(status)]
+
+    return {"catalogue_of": stamp(roster.fetched_at), "seated": listing("active"), "bench": listing("bench"),
+            "sitting_out": listing("unseated"),
+            "excluded": [{"model_id": model_id, "why": why} for model_id, why in roster.excluded],
+            "warnings": list(roster.warnings)}
+
+
+def roster_text(result: Mapping[str, Any]) -> str:
+    def rows(seats: Sequence[Mapping[str, Any]]) -> str:
+        return table([(seat["model_id"], f"${seat['usd_per_1m_tokens']:.3f} per 1M tokens" if seat["usd_per_1m_tokens"]
+                       else "free") for seat in seats]) if seats else "  none"
+
+    parts = [f"Seated, one model for each family\n{rows(result['seated'])}",
+             f"On the bench, in the order in which they are called\n{rows(result['bench'])}"]
+    if result["sitting_out"]:
+        parts.append(f"Unseated at the last midterms, out until the next\n{rows(result['sitting_out'])}")
+    if result["excluded"]:
+        parts.append("Candidates that may not sit\n" + table(
+            [(model["model_id"], model["why"]) for model in result["excluded"]]))
+    parts.append(f"From OpenRouter's model list of {moment(result['catalogue_of'])}")
+    return "\n\n".join([*parts, *result["warnings"]])
+
+
+def status_text(result: Mapping[str, Any]) -> str:
+    parts = [f"{result['quarter']}. The Speaker is {result['speaker']}. The next quarter starts on "
+             f"{moment(result['next_quarter'])}.",
+             table([*result["leaders"].items(), ("OpenRouter", f"{result['floor']}, "
+                    f"{result['openrouter_requests_today']} requests today")])]
+    if result["senators"]:
+        parts.append(table(
+            [("Senator", "merit", "signed", "vindicated", "vetoed", "YEA on vetoed", "ballots"),
+             *((s["senator"], s["score"], s["surviving_authored"], s["vindicated_dissents"], s["vetoed_authored"],
+                s["vetoed_yeas"], s["ballots_cast"]) for s in result["senators"])], right=range(1, 7)))
+        parts.append(f"Bench\n{bullets(result['bench'])}")
+    else:
+        parts.append("No senate has been seated yet. The first question or the roster command does that.")
+    if result["pending_bills"]:
+        parts.append("Bills that you can still veto\n" + table(
+            [(bill["bill_id"], bill["author"], f"until {moment(bill['veto_until'])}", shorten(bill["question"]))
+             for bill in result["pending_bills"]]))
+    sessions = [session for session in (result["last_session"], *result["earlier_sessions"]) if session]
+    if sessions:
+        parts.append("Latest sessions\n" + table(
+            [(moment(session["convened_at"]), session["decided_by"], f"bill {session['bill_id']}, {session['status']}"
+              if session["bill_id"] else "no bill", shorten(session["question"])) for session in sessions]))
+    if result["last_midterms"]:
+        parts.append(midterms_text(result["last_midterms"]))
+    if result["midterms_due"]:
+        parts.append("This quarter's midterms are due. The next question holds them, or the midterms command.")
+    return "\n\n".join([*parts, f"Ledger: {result['ledger']}"])
+
+
+def shorten(text: str, limit: int = 60) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+# -------------------------------------------------------------------- the commands
+
+
+def read_context(options: argparse.Namespace) -> str:
+    if not options.context_file:
+        return options.context
+    try:
+        text = sys.stdin.read() if options.context_file == "-" else Path(options.context_file).read_text("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SenateError(f"cannot read the context: {exc}") from exc
+    return "\n\n".join(filter(None, (options.context, text)))
+
+
+def execute(options: argparse.Namespace) -> tuple[dict[str, Any], str, int]:
+    """Run one command. Returns its result as JSON and as text, and the exit code."""
+    chamber = open_chamber(options)
+    if options.command == "ask":
+        started = chamber.clock()
+
+        def report(message: str) -> None:
+            seconds = int(chamber.clock() - started)
+            print(f"[{seconds // 60}:{seconds % 60:02}] {message}", file=sys.stderr, flush=True)
+
+        result = chamber.consult(options.question, read_context(options), report).summary()
+        command = [Path(sys.executable).name, "-m", "model_senate.cli", *(["--dry-run"] if options.dry_run else []),
+                   *(["--db", options.db] if options.db else []),
+                   *(["--constitution", options.constitution] if options.constitution else [])]
+        return result, ask_text(result, command), 0 if result["ruling"] else 1
+    if options.command == "veto":
+        result = asdict(chamber.veto(options.bill_id, options.reason))
+        return result, veto_text(result), 0
+    if options.command == "status":
+        result = chamber.status()
+        return result, status_text(result), 0
+    if options.command == "roster":
+        result = roster_json(chamber.roster(refresh=options.refresh))
+        return result, roster_text(result), 0
+    held = chamber.midterms(again=options.force)
+    result = asdict(held) if held else None
+    note = midterms_text(result) + ("" if held else " Add --force to hold them again.")
+    return {"midterms": result, "note": note}, note, 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python -m model_senate.cli",
+                                     description="Put a question to a senate of AI models from competing labs.",
+                                     parents=[shared_options(json=False, **DEFAULTS)])
+    output = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
+    output.add_argument("--json", action="store_true", help="print the result as JSON")
+    commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    def command(name: str, help: str) -> argparse.ArgumentParser:
+        return commands.add_parser(name, help=help, description=help, parents=[shared_options(), output])
+
+    ask = command("ask", "put a question to the senate and wait for the ruling")
+    ask.add_argument("question", metavar="QUESTION")
+    ask.add_argument("--context", default="", metavar="TEXT", help="facts that the senators need")
+    ask.add_argument("--context-file", default="", metavar="FILE", help="the same, from a file, or - for stdin")
+    veto = command("veto", "veto a bill that is not signed yet")
+    veto.add_argument("bill_id", type=int, metavar="BILL")
+    veto.add_argument("reason", metavar="REASON")
+    command("status", "show the merit of the senators, open bills, latest sessions, and what is ready to use")
+    roster = command("roster", "show who is seated, who is on the bench, and who may not sit")
+    roster.add_argument("--refresh", action="store_true", help="fetch OpenRouter's model list even if a copy is fresh")
+    midterms = command("midterms", "replace the senators with the least merit by the bench")
+    midterms.add_argument("--force", action="store_true", help="hold them again in a quarter that has had them")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    options = build_parser().parse_args(argv)
+    if options.dry_run:
+        print(NOTICE, file=sys.stderr)
+    try:
+        result, text, code = execute(options)
+    except SenateError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return 130
+    print(json.dumps(result, indent=2, ensure_ascii=False) if options.json else text)
+    return code
+
+
+if __name__ == "__main__":
+    die_with_children()
+    sys.exit(main())

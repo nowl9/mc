@@ -1,0 +1,210 @@
+"""The senate as an MCP server over stdio: ``python -m model_senate.mcp_server``.
+
+A session takes minutes, and many MCP clients drop a tool call after one to five, whether or not it reports progress.
+So every session runs in a thread of its own. A call that would wait too long returns early, and ``senate_status``
+fetches the ruling.
+"""
+
+from __future__ import annotations
+
+import argparse
+import functools
+import io
+import logging
+import os
+import signal
+import sys
+import threading
+from dataclasses import asdict
+from typing import Any, Callable, Sequence, TypeVar
+
+import anyio
+import anyio.to_thread
+
+try:  # mcp 2.x renamed FastMCP
+    from mcp.server.mcpserver import Context
+    from mcp.server.mcpserver import MCPServer as FastMCP
+    from mcp.server.mcpserver.exceptions import ToolError
+except ImportError:
+    from mcp.server.fastmcp import Context, FastMCP
+    from mcp.server.fastmcp.exceptions import ToolError
+
+from .chamber import Chamber, Outcome
+from .cli import DEFAULTS, midterms_text, open_chamber, shared_options
+from .config import SenateError
+from .providers import die_with_children
+
+T = TypeVar("T")
+
+WAIT_SECONDS = 50.0  # the strictest clients drop a call after 60
+HEARTBEAT_SECONDS = 10.0
+
+INSTRUCTIONS = """\
+The senate puts a hard question to AI models from competing labs. They answer it independently, vote on each other's \
+anonymous answers, and return one ruling with the strongest dissent. A session takes minutes and uses up a daily \
+quota, so consult it when being right matters. Only the human user may veto a ruling."""
+
+log = logging.getLogger("model_senate")
+
+
+class Sitting:
+    """One session in a daemon thread. The thread only sets attributes, so it does not matter whether a client still
+    listens, and the server can exit while a model is thinking."""
+
+    def __init__(self, senate: Callable[[], Chamber], question: str, context: str):
+        self.asked = (question, context)
+        self.stage = "The senate is convening"
+        self.outcome: Outcome | None = None
+        self.error = ""
+        self.delivered = False
+        self.done = threading.Event()
+        threading.Thread(target=self._run, args=(senate,), daemon=True).start()
+
+    def _run(self, senate: Callable[[], Chamber]) -> None:
+        def report(stage: str) -> None:
+            self.stage = stage
+
+        try:
+            self.outcome = senate().consult(*self.asked, report)
+        except SenateError as exc:
+            self.error = str(exc)
+        except Exception as exc:
+            log.exception("the session failed")
+            self.error = f"The session failed: {type(exc).__name__}: {exc}"
+        finally:
+            self.done.set()
+
+
+async def off_loop(work: Callable[[], T]) -> T:
+    """Do blocking work in a thread. Since mcp 2.1 a client only sees the text of a ToolError."""
+    try:
+        return await anyio.to_thread.run_sync(work)
+    except SenateError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def build_server(open_senate: Callable[[], Chamber], wait_seconds: float = WAIT_SECONDS) -> FastMCP:
+    server = FastMCP("model-senate", instructions=INSTRUCTIONS)
+    senate = functools.cache(open_senate)  # opened at the first call, so that a client gets to see what is wrong
+    latest: Sitting | None = None
+
+    async def ruling(sitting: Sitting, ctx: Context) -> dict[str, Any]:
+        """Wait for the ruling, for as long as a client can be trusted to wait."""
+        started, told, told_at = anyio.current_time(), "", 0.0
+        while not sitting.done.is_set():
+            elapsed = anyio.current_time() - started
+            if elapsed >= wait_seconds:
+                return {"status": "in session", "stage": sitting.stage,
+                        "next_step": "Call senate_status. It waits for the ruling and returns it."}
+            if sitting.stage != told or elapsed - told_at >= HEARTBEAT_SECONDS:
+                told, told_at = sitting.stage, elapsed
+                await ctx.report_progress(elapsed, None, told)
+            await anyio.sleep(0.05)
+        sitting.delivered = True
+        if sitting.outcome is None:
+            raise ToolError(sitting.error)
+        return {"status": "decided", **sitting.outcome.summary()}
+
+    @server.tool()
+    async def consult_senate(question: str, ctx: Context, context: str = "") -> dict[str, Any]:
+        """Put a hard question to a senate of AI models from competing labs, and get one ruling with its dissent.
+
+        Use it where a wrong answer is expensive: a design decision, a contested claim, the review of a plan or a
+        proof. Do not use it for quick lookups: a session takes several minutes and up to 30 requests of a daily quota.
+
+        question: complete in itself, because the senators see nothing of this conversation. Ask neutrally.
+        context: the facts, code or documents that they need. Leave out secrets and personal data: the hosts of free
+            models may store what they receive and train on it.
+
+        If the status is "in session", the ruling is not ready yet: call senate_status to get it. The ruling carries a
+        bill_id. It stands unless the human user vetoes it, so tell them the id along with the ruling.
+        """
+        nonlocal latest
+        asked = (question, context)
+        # A client that gave up waiting often asks again. That must not start, and pay for, the same session twice.
+        if latest is None or latest.asked != asked or latest.delivered or latest.error:
+            if latest is not None and not latest.done.is_set():
+                raise ToolError("The senate is in session on another question. Call senate_status, which waits for "
+                                "that ruling, and then ask again.")
+            latest = Sitting(senate, *asked)
+        return await ruling(latest, ctx)
+
+    @server.tool()
+    async def senate_status(ctx: Context) -> dict[str, Any]:
+        """Fetch the ruling of the session that consult_senate started, or else show how the senate stands.
+
+        While a session is running this waits for its ruling and returns it. If the status is still "in session", call
+        it again. Without an open session it returns the Speaker, the senators and their merit, the bills that can
+        still be vetoed, the latest rulings, and which providers are ready.
+        """
+        if latest is not None and not latest.delivered:
+            return await ruling(latest, ctx)
+        return await off_loop(lambda: senate().status())
+
+    @server.tool()
+    async def veto_bill(bill_id: int, reason: str) -> dict[str, Any]:
+        """Veto a ruling on behalf of the human user. This power is theirs alone.
+
+        Call it only after they have told you to veto this bill, and give their reason in their words. Never veto on
+        your own judgement; tell them your objection instead. A veto is final. It costs the bill's author and those who
+        voted for it merit, and rewards those who opposed it. A bill can be vetoed until its veto_until, and by default
+        only until the next question.
+        """
+        return asdict(await off_loop(lambda: senate().veto(bill_id, reason)))
+
+    @server.tool()
+    async def run_midterms() -> dict[str, Any]:
+        """Hold this quarter's midterms: the senators with the least merit lose their seats to the bench.
+
+        They take place by themselves with the first question of a quarter, and only once in each quarter. Call this
+        when the human user asks for it.
+        """
+        held = await off_loop(lambda: senate().midterms())
+        result = asdict(held) if held else None
+        return {"midterms": result, "note": midterms_text(result)}
+
+    return server
+
+
+# -------------------------------------------------------------------- stdout belongs to the protocol
+
+
+class ProtocolStdout(io.TextIOBase):
+    """Stands in for ``sys.stdout``: text goes to stderr, and ``buffer``, which the SDK writes to, is the real one."""
+
+    def __init__(self, wire: io.BufferedWriter):
+        self.buffer = wire
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, text: str) -> int:
+        return sys.stderr.write(text)
+
+    def flush(self) -> None:
+        sys.stderr.flush()
+
+
+def reserve_stdout() -> None:
+    """Keep stray output of this process and its children off the protocol's stream. mcp 1.x does not."""
+    wire = os.fdopen(os.dup(1), "wb", closefd=False)
+    os.dup2(2, 1)
+    sys.stdout.flush()
+    sys.stdout = ProtocolStdout(wire)
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(prog="python -m model_senate.mcp_server",
+                                     description="Serve the senate to an MCP client over stdin and stdout.",
+                                     parents=[shared_options(**DEFAULTS)])
+    parser.add_argument("--wait", type=float, default=WAIT_SECONDS, metavar="SECONDS",
+                        help="how long a call may wait for a ruling (default: %(default)g). Raise it only together "
+                             "with the client's own limit for tool calls")
+    options = parser.parse_args(argv)
+    die_with_children(signal.SIGINT)  # which the SDK would ignore until the client closes stdin
+    reserve_stdout()
+    build_server(lambda: open_chamber(options), options.wait).run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()
