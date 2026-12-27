@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import queue
 import random
 import re
@@ -48,6 +49,8 @@ MAJORITY, MINORITY = (re.compile(rf"^[^\w\n]*{title}[^\w\n]*$(?:\n[=-]+[ \t]*$)?
                       for title in ("majority ruling", "minority dissent"))
 WITHHELD = "[name withheld]"
 
+log = logging.getLogger("model_senate")
+
 
 class Floor(Protocol):
     """The senators' line to the outside."""
@@ -65,6 +68,7 @@ class Leader(Protocol):
     """A frontier model: Speaker for a quarter, justice otherwise."""
 
     def missing(self) -> str: ...
+    def model(self, *, court: bool = False) -> str: ...
     def complete(self, system: str, user: str, *, court: bool = False) -> Reply: ...
 
 
@@ -351,6 +355,7 @@ class Desk:
     answered: bool = True  # when it was last asked
     recallable: bool = True  # whether it could help to ask the senator again in this round
     gone: bool = False  # the senator's endpoint was withdrawn or is dead, so it will not answer in any round
+    state: str = "waiting"  # in this stage; then working, done or silent
 
 
 # -------------------------------------------------------------------- one session
@@ -380,10 +385,13 @@ class Session:
         self.stage = "docket"  # then bills, vote, court, ruling and done
         self.log: list[tuple[int, str]] = []  # seconds since the start, and what happened then
         self.docket: Docket | None = None
+        self.presiding = ""  # the leader who is doing a Speaker's duty at the moment
         self.framed_by: Duty | None = None
         self.written_by: Duty | None = None
         self.court: Court | None = None  # its opinions as they come in
         self.sitting: tuple[str, ...] = ()  # the justices who have been called
+        self.tally: Tally | None = None
+        self.enacted: str | None = None
 
     # ---- plumbing
 
@@ -399,6 +407,12 @@ class Session:
     def warn(self, text: str) -> None:
         self.warnings.append(text)
         self.progress(text)
+
+    def enter(self, stage: str) -> None:
+        """Begin a stage in which every seat has something to do."""
+        self.stage = stage
+        for desk in self.desks:
+            desk.state = "waiting"
 
     def together(self, jobs: Sequence[Callable[[], T]]) -> list[T]:
         """Run the jobs side by side and return their results in order.
@@ -487,7 +501,7 @@ class Session:
 
         A slow model uses up the desk's time: once a call has run its full length, no one else is tried in this round.
         """
-        desk.recallable = not desk.gone
+        desk.recallable, desk.state = not desk.gone, "working"
         for seat in self.voices(desk):
             host = host_of(seat.model_id)
             if host in self.closed:
@@ -514,9 +528,9 @@ class Session:
                         self.chamber.ledger.mark_silent(seat.model_id, None)
                 if seat != desk.voice:
                     self.progress(f"{seat.model_id} speaks for the seat of {desk.senator.model_id} in this session")
-                desk.voice, desk.answered = seat, True
+                desk.voice, desk.answered, desk.state = seat, True, "done"
                 return answer
-        desk.answered = False
+        desk.answered, desk.state = False, "silent"
         return None
 
     def leaderboard(self) -> list[Desk]:
@@ -534,7 +548,7 @@ class Session:
         # In the order of merit, which decides between bills that tie.
         public = {desk.bill.label: self.published(desk, brief) for desk in self.leaderboard() if desk.bill}
         ballots = self.vote(brief, public) if len(public) > 1 else []
-        tally = count_votes(tuple(public), ballots, self.config.supermajority)
+        tally = self.tally = count_votes(tuple(public), ballots, self.config.supermajority)
         ballots = aim(ballots, tally.order)
 
         quorum = self.roster.quorum(self.config.quorum)
@@ -546,6 +560,7 @@ class Session:
                 decided_by, enacted = self.verdict(court)
             else:
                 decided_by, enacted = "floor", tally.winner
+        self.enacted = enacted
         decision = describe(decided_by, enacted, tally, court)
         if decided_by in ("plurality", "nobody"):
             self.warn(decision)
@@ -574,7 +589,9 @@ class Session:
             if name in self.absent:
                 continue
             self.progress(f"{LEADER_TITLES[name]} is {duty}")
+            self.presiding = LEADER_TITLES[name]
             answer = self.ask_leader(name, system, user, parse, court=court)
+            self.presiding = ""
             if answer:
                 self.speaker = name
                 return answer[0], Duty(LEADER_TITLES[name], answer[1])
@@ -589,7 +606,7 @@ class Session:
         return Docket(self.question, prompts.DEFAULT_CRITERIA), None
 
     def propose(self, brief: str) -> None:
-        self.stage = "bills"
+        self.enter("bills")
         self.progress(f"{len(self.desks)} senators are writing their bills")
         system = prompts.PROPOSE + prompts.length_limit(self.config.max_bill_chars)
 
@@ -613,7 +630,7 @@ class Session:
 
     def vote(self, brief: str, public: Mapping[str, str]) -> list[Ballot]:
         """Every seat votes, also one that filed no bill of its own."""
-        self.stage = "vote"
+        self.enter("vote")
         self.progress(f"Roll call on {len(public)} bills")
 
         def cast(desk: Desk, others: Sequence[str]) -> Ballot | None:
@@ -740,16 +757,24 @@ class Session:
         notes += [ballot.dissent_note for ballot in ballots if ballot.dissent_note]
         # What only names bills that lost is no objection to the ruling, and the Speaker does not even see those bills.
         notes = [text for text in notes if not (named := LABEL.findall(text)) or enacted in named]
+
+        def plain(text: str) -> str:
+            """The reader has not seen the labels."""
+            def words(match: re.Match) -> str:
+                said = "this answer" if match[0] == enacted else "another answer"
+                before = text[:match.start()].rstrip(" \t*_>-(\"'")
+                return said if before and before[-1] not in ".!?\n" else said.capitalize()
+
+            return LABEL.sub(words, text)
+
         if self.speaker:
             request = prompts.decision(brief, winner, f"The winning bill was {enacted}. {decision}", majority, minority,
                                        notes, self.key())
             answer = self.ask_speaker(self.speaker, "writing up the ruling", prompts.WRITE_UP, request, split_ruling,
                                       court=court is not None)
             if answer:
-                return answer
-
-        def plain(text: str) -> str:  # the reader has not seen the labels
-            return LABEL.sub(lambda match: "this answer" if match[0] == enacted else "another answer", text)
+                (ruling, dissent), duty = answer
+                return (plain(ruling), plain(dissent)), duty
 
         corrections = "\n\n".join(["\n\n## From the justices who chose it", *map(plain, majority)]) if majority else ""
         objections = "\n".join(f"- {plain(text)}" for text in (*minority, *notes))
@@ -882,3 +907,31 @@ class Chamber:
             "next_quarter": stamp(quarter.next_start()),
             "ledger": self.ledger.path,
         }
+
+
+class Sitting:
+    """One session in a daemon thread. The thread only sets attributes, so it does not matter whether anybody still
+    listens, and the program can exit while a model is thinking."""
+
+    def __init__(self, senate: Callable[[], Chamber], question: str, context: str):
+        self.asked = (question, context)
+        self.stage = "The senate is convening"
+        self.outcome: Outcome | None = None
+        self.error = ""
+        self.delivered = False
+        self.done = threading.Event()
+        threading.Thread(target=self._run, args=(senate,), daemon=True).start()
+
+    def _run(self, senate: Callable[[], Chamber]) -> None:
+        def report(stage: str) -> None:
+            self.stage = stage
+
+        try:
+            self.outcome = senate().consult(*self.asked, report)
+        except SenateError as exc:
+            self.error = str(exc)
+        except Exception as exc:
+            log.exception("the session failed")
+            self.error = f"The session failed with an unexpected {type(exc).__name__}. The server's log says more."
+        finally:
+            self.done.set()

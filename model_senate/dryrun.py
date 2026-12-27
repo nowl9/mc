@@ -71,10 +71,16 @@ def printed(user: str) -> list[tuple[str, str]]:
     return [(match["title"], match["body"]) for match in PRINTED.finditer(user)]
 
 
+def title(model_id: str) -> str:
+    """What OpenRouter would call this model: "Northwind: Compass 300B (free)"."""
+    lab, _, model = re.sub(r"[@:]\w+$", "", model_id).replace("-", " ").title().partition("/")
+    return f"{lab}: {model}" + " (free)" * model_id.endswith(":free")
+
+
 def catalogue() -> list[dict[str, Any]]:
     """An OpenRouter model list. What the other hosts offer for nothing costs money there."""
-    return [{"id": model_id.partition("@")[0], "name": model_id.partition("@")[0].removesuffix(":free"),
-             "created": 1_790_000_000 - place, "context_length": 131_072,
+    return [{"id": model_id.partition("@")[0], "name": title(model_id), "created": 1_790_000_000 - place,
+             "context_length": 131_072,
              "architecture": {"input_modalities": ["text"], "output_modalities": ["text"], "tokenizer": "Other"},
              "pricing": dict.fromkeys(("prompt", "completion"), "0" if model_id.endswith(":free") else "0.000001"),
              "supported_parameters": ["max_tokens", "response_format"]}
@@ -210,8 +216,11 @@ class ScriptedLeader:
     def missing(self) -> str:
         return ""
 
+    def model(self, *, court: bool = False) -> str:
+        return f"{self.name}-scripted"
+
     def complete(self, system: str, user: str, *, court: bool = False) -> Reply:
-        return Reply(self.reply(system, user), f"{self.name}-scripted")
+        return Reply(self.reply(system, user), self.model())
 
     def reply(self, system: str, user: str) -> str:
         if system == prompts.FRAME:

@@ -45,14 +45,15 @@ def shared_options(**defaults: Any) -> argparse.ArgumentParser:
 DEFAULTS = {"dry_run": False, "scenario": None, "db": None, "constitution": None}
 
 
-def open_chamber(options: argparse.Namespace) -> Chamber:
+def open_chamber(options: argparse.Namespace, *, pace: float = 0.0) -> Chamber:
+    """The senate that these options describe. ``pace`` is for a dry run that people want to watch."""
     if options.scenario and not options.dry_run:
         raise SenateError("--scenario needs --dry-run: a live session has no script")
     config = load_constitution(options.constitution)
     path = resolve_db_path(config, options.db)
     if options.dry_run:
         return open_dry_run(config, path if options.db else path.with_name("dry-run.db"),
-                            options.scenario or "consensus")
+                            options.scenario or "consensus", pace=pace)
     ledger = Ledger(path)
     leaders = {"chatgpt": ChatGPT(config), "claude": Claude(config, os.environ.get("ANTHROPIC_API_KEY", "")),
                "gemini": Gemini(config)}

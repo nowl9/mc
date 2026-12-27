@@ -15,6 +15,7 @@ import os
 import random
 import re
 import shlex
+import shutil
 import signal
 import socket
 import sqlite3
@@ -24,6 +25,7 @@ import sys
 import threading
 import time
 import types
+import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
@@ -38,7 +40,7 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from model_senate import cli, dryrun, mcp_server, prompts, providers, whip  # noqa: E402
+from model_senate import cli, colab, dryrun, mcp_server, page, prompts, providers, whip  # noqa: E402
 from model_senate.chamber import (  # noqa: E402
     BALLOT_KEYS, Chamber, Docket, Duty, Malformed, Outcome, anonymise, count_votes, parse_ballot, parse_docket,
     parse_opinion, read_json, split_ruling)
@@ -52,6 +54,7 @@ from model_senate.scout import Ranking, Scout, read  # noqa: E402
 from model_senate.whip import Bench, ModelCard, Pacer, Roster, Whip, WhipError, elect, rank, screen  # noqa: E402
 
 KEY = "sk-or-secret"
+NODE = shutil.which("node")
 Q4 = datetime(2026, 12, 24, 12, tzinfo=timezone.utc)  # ChatGPT is the Speaker
 HOUR = timedelta(hours=1)
 FAMILIES = "alpha bravo charlie delta echo foxtrot golf hotel india juliet".split()
@@ -122,9 +125,11 @@ class ScriptedLeader:
     def missing(self) -> str:
         return self.senate.missing.get(self.name, "")
 
+    def model(self, *, court: bool = False) -> str:
+        return f"{self.name}-{'court' if court else 'routine'}"
+
     def complete(self, system: str, user: str, *, court: bool = False) -> Reply:
-        text = self.senate.reply(self.name, system, user, court)
-        return Reply(text, f"{self.name}-{'court' if court else 'routine'}")
+        return Reply(self.senate.reply(self.name, system, user, court), self.model(court=court))
 
 
 class Senate:
@@ -2714,7 +2719,7 @@ def test_without_a_speaker_the_reader_gets_the_material_without_its_labels(make)
     assert outcome.decided_by == "court" and family(outcome.author) == "alpha"
     assert outcome.ruling.endswith("## From the justices who chose it\n\nOPINION OF delta\n\nOPINION OF echo")
     assert outcome.dissent.startswith(
-        "- OPINION OF charlie\n- this answer: another answer and this answer are both wrong")
+        "- OPINION OF charlie\n- This answer: another answer and this answer are both wrong")
     assert "Bill_" not in outcome.ruling + outcome.dissent
 
     senate.challenges.clear()
@@ -4044,13 +4049,13 @@ def test_claude_is_found_where_its_installer_puts_it(command, tmp_path):
 @cases("events, code, kind, text", {
     "a spent plan": ([STARTED, finished("You've hit your 5-hour limit", is_error=True, api_error="usage_limit_reached",
                                      api_error_status=429)], 1, "account", "5-hour limit"),
-    "an expired login": ([STARTED, finished("Failed to authenticate", is_error=True, api_error_status=401)], 1, "account",
-                         "Failed to authenticate"),
+    "an expired login": ([STARTED, finished("Failed to authenticate", is_error=True, api_error_status=401)], 1,
+                         "account", "Failed to authenticate"),
     "an overload": ([STARTED, finished("Overloaded", is_error=True, api_error_status=529)], 1, "busy", "Overloaded"),
     "an error with code 0": ([STARTED, spoken("claude-opus-5-6"), finished("Refused", is_error=True)], 0, "busy",
                              "Refused"),
     "a crash": ([], 134, "busy", "exit code 134"), "no result": ([STARTED], 0, "busy", "exit code 0"),
-    "an answer to a command": ([STARTED, spoken("<synthetic>"), finished("It is not available")], 0, "unusable", "empty"),
+    "an answer to a command": ([STARTED, spoken("<synthetic>"), finished("Not available")], 0, "unusable", "empty"),
     "nothing": ([STARTED, spoken("claude-opus-5-6"), finished("  ")], 0, "unusable", "empty"),
     "a key after all": ([{**STARTED, "apiKeySource": "ANTHROPIC_API_KEY"}, spoken("x"), finished("OK")], 0, "account",
                         "used an API key instead of the plan"),
@@ -4750,7 +4755,7 @@ MAJORITY RULING
 
 MINORITY DISSENT
 
-[chatgpt] OPINION OF claude Bill_4: its total is wrong
+[chatgpt] OPINION OF claude this answer: its total is wrong
 
 HOW IT WAS DECIDED
 
@@ -5008,3 +5013,582 @@ def test_the_command_line_starts_as_documented():
     result = subprocess.run([sys.executable, "-m", "model_senate.cli", "ask", "What now?"], cwd=ROOT,
                             capture_output=True, text=True, timeout=60)
     assert result.returncode == 1 and "OPENROUTER_API_KEY is not set" in result.stderr
+
+
+# ------------------------------------------------------------------------------------------ the page
+
+
+def until(condition, seconds: float = 20):
+    """Wait for what a thread does."""
+    deadline = time.monotonic() + seconds
+    while not (found := condition()):
+        assert time.monotonic() < deadline, "it did not happen in time"
+        time.sleep(0.002)
+    return found
+
+
+class Page:
+    """Does what page.html does: it calls Python and keeps the latest view."""
+
+    def __init__(self, senate: Senate, demo: Senate | None = None, **options):
+        self.office = page.Office(lambda: senate.chamber, lambda: demo.chamber, **options)
+        self.version = ""
+        self.view: dict = {}
+        self.concluded, conclude = 0, self.office._conclude
+
+        def concluding(sitting) -> None:
+            conclude(sitting)
+            self.concluded += 1
+
+        self.office._conclude = concluding
+        self.look()
+
+    def call(self, *args) -> dict:
+        reply = json.loads(json.dumps(self.office.call(*args)))
+        self.version, self.view = reply["version"], reply.get("view", self.view)
+        return self.view
+
+    def state(self) -> dict:
+        return self.call("state", self.version)
+
+    def __getattr__(self, name):
+        def do(*args) -> dict:
+            """Call Python, and wait until it has done what it should."""
+            self.call(name, *args)
+            until(lambda: not self.state()["busy"])
+            return self.view
+
+        return do
+
+    def ask(self, question: str = "QUESTION", ticket: str | None = None) -> dict:
+        sessions = self.concluded + (ticket is None or ticket != self.office._ticket)
+        self.call("ask", ticket or f"{question} {time.monotonic()}", question)
+        until(lambda: self.concluded == sessions)
+        return self.state()
+
+    @property
+    def desk(self) -> list[int]:
+        return [ruling["bill_id"] for ruling in self.state()["rulings"] if ruling["veto_until"]]
+
+
+def test_the_page_shows_who_is_who(make):
+    senate = make(seats=3, bench=1)
+    senate.missing["claude"] = "no login"
+    shown = Page(senate)
+    view = shown.view
+    assert [(leader["name"], leader["lab"], leader["ready"], leader["speaker"]) for leader in view["leaders"]] == [
+        ("ChatGPT", "OpenAI", True, True), ("Claude", "Anthropic", False, False), ("Gemini", "Google", True, False)]
+    seats = view["senate"]["seats"]
+    assert [(seat["name"], seat["lab"], seat["cost"]) for seat in seats] == [
+        (title(name), name.title(), "free at OpenRouter") for name in ("alpha", "bravo", "charlie")]
+    assert [seat["name"] for seat in view["senate"]["bench"]] == ["Delta 120B"]
+    assert {row["name"]: row["ready"] for row in view["setup"]} == {
+        "OpenRouter": True, "NVIDIA": False, "Vercel": False, "ChatGPT": True, "Claude": False, "Gemini": True}
+    assert next(row for row in view["setup"] if row["name"] == "Claude")["state"] == "no login"
+    assert (view["quarter"], view["veto_hours"], view["question_signs"]) == ("2026-Q4", 24, True)
+    assert view["session"] is view["latest"] is None and view["rulings"] == []
+    assert "view" not in shown.office.call("state", shown.version), "nothing is sent twice"
+    assert "view" in shown.office.call("state", "another version")
+
+
+def test_who_the_models_are(make):
+    senate = make(seats=2)
+    serve(senate, "nvidia", twin("alpha/alpha-900b@nvidia"),
+          entry("zulu/zulu-chat-7b@nvidia", name="zulu/zulu-chat-7b"))
+    senate.catalogue += [entry("alpha/alpha-900b"), entry("zulu/zulu-chat-7b")]
+    roster = senate.chamber.roster()
+    who = page.Directory(roster, {model("alpha"): Score(model("alpha"), score=3)})
+    known = {name: who.face(name) for name in (model("alpha"), "alpha/alpha-900b@nvidia", "zulu/zulu-chat-7b@nvidia",
+                                               "gone-lab/old-model-3b:free")}
+    assert [(face["name"], face["lab"], face["host"], face["merit"]) for face in known.values()] == [
+        ("Alpha 120B", "Alpha", "OpenRouter", 3), ("Alpha 120B", "Alpha", "NVIDIA", 0),
+        ("Zulu Chat 7B", "Zulu", "NVIDIA", 0), ("Old Model 3B", "Gone Lab", "OpenRouter", 0)]
+    assert known["gone-lab/old-model-3b:free"]["cost"] == ""
+    assert who.spell_out(f"{model('alpha')}'s ballot, then alpha/alpha-900b@nvidia; and/or x/y@nvidia") == (
+        "Alpha 120B at OpenRouter's ballot, then Alpha 120B at NVIDIA; and/or x/y@nvidia")
+
+
+def test_the_page_follows_a_session(make):
+    senate = make(seats=4, bench=1, workers=8)
+    senate.down["charlie"] = failure(404, "No endpoints found")
+    senate.challenges["bravo"] = "{alpha} adds up wrongly"
+    shown, gate, answering = Page(senate), threading.Event(), senate.reply
+
+    def reply(who, system, user, court=False):
+        if system.startswith(prompts.PROPOSE) and who == "delta" or system == prompts.REVIEW and who == "gemini":
+            assert gate.wait(20)
+        return answering(who, system, user, court)
+
+    senate.reply = reply
+    shown.call("ask", "one", "What is best?")
+    until(lambda: shown.state()["session"] and [
+        seat["state"] for seat in shown.view["session"]["seats"]] == ["done", "done", "done", "working"])
+    session = shown.view["session"]
+    assert (session["stage"], shown.view["in_session"], shown.view["latest"]) == ("bills", True, None)
+    assert session["framed_by"] == {"leader": "ChatGPT", "model": "chatgpt-routine"}
+    assert session["seats"][2]["voice"]["name"] == "Echo 120B" and "Plan A" in session["seats"][0]["bill"]
+    assert shown.call("ask", "two", "And this?")["problem"].startswith("The senate is still in session.")
+    gate.clear()
+    gate.set()
+    until(lambda: not shown.state()["in_session"])
+    session = shown.view["session"]
+    first, second, *_ = session["seats"]
+    assert (session["stage"], first["points"], first["first_choices"], first["won"]) == ("done", 9, 3, True)
+    assert second["challenge"] == "Alpha 120B adds up wrongly" and second["ranking"][0] == "Alpha 120B"
+    court = session["court"]
+    assert court["reviewed"] == ["Alpha 120B", "Bravo 120B"] == court["recused"]
+    assert {each["name"]: (each["leader"], each["vote"], each["model"]) for each in court["justices"]} == {
+        "Claude": (True, "Alpha 120B", "claude-court"), "Gemini": (True, "Alpha 120B", "gemini-court"),
+        "Delta 120B": (False, "Alpha 120B", ""), "Echo 120B": (False, "Alpha 120B", "")}
+    latest = shown.view["latest"]
+    assert (latest["question"], latest["author"]["name"]) == ("What is best?", "Alpha 120B")
+    assert latest["speaker"] == "ChatGPT" and "[chatgpt] Bravo" not in latest["dissent"]
+    assert latest["warnings"] == ["Charlie 120B at OpenRouter did not answer: No endpoints found"]
+    assert not re.search(r"Bill_\d", json.dumps(shown.view)), "the labels are only for the models"
+
+
+def test_one_click_is_one_question(make):
+    senate = make(seats=3)
+    shown = Page(senate)
+    for _ in range(3):
+        shown.ask("QUESTION", ticket="the same click")
+    assert len(senate.ledger.recent_sessions()) == 1
+    shown.ask("QUESTION", ticket="another click")
+    assert len(senate.ledger.recent_sessions()) == 2
+
+
+def test_the_desk_holds_what_can_still_be_vetoed(make):
+    senate = make(seats=3)
+    shown = Page(senate)
+    assert shown.desk == []
+    first = shown.ask("ONE")["latest"]["bill_id"]
+    assert shown.desk == [first]
+    ruling = shown.view["rulings"][0]
+    assert (ruling["status"], ruling["question"], ruling["author"]["name"]) == ("pending", "ONE", "Alpha 120B")
+    assert datetime.fromisoformat(ruling["veto_until"]) - senate.clock.now() <= 24 * HOUR
+    second = shown.ask("TWO")["latest"]["bill_id"]
+    assert shown.desk == [second], "the next question signs it"
+    assert [each["status"] for each in shown.view["rulings"]] == ["pending", "signed"]
+    senate.clock.moment += 25 * HOUR
+    assert shown.desk == [], "the time is up"
+    assert [each["status"] for each in shown.view["rulings"]] == ["signed", "signed"]
+
+
+def test_the_desk_shows_the_rulings_of_other_programs_too(make):
+    senate = make(seats=3, pocket_sign_on_next_query=False)
+    shown = Page(senate)
+    another = make(seats=3, pocket_sign_on_next_query=False, start=senate.clock.now())
+    bills = [another.ask(f"QUESTION {number}").bill_id for number in range(page.PAST_RULINGS + 3)]
+    assert shown.desk == bills[::-1], "however many they are"
+    another.chamber.veto(bills[0], "No")
+    assert shown.desk == bills[:0:-1] and len(shown.view["rulings"]) == len(bills) - 1
+    assert not shown.view["question_signs"]
+
+
+def test_a_veto_from_the_page(make):
+    senate = make(seats=4)
+    senate.challenges["bravo"], senate.votes["bravo"] = "{alpha} adds up wrongly", ["charlie delta"]
+    shown = Page(senate)
+    bill = shown.ask()["latest"]["bill_id"]
+    assert shown.veto(bill, " ")["problem"] == "a veto needs a reason" and shown.desk == [bill]
+    view = shown.veto(bill, "It is wrong")
+    assert view["message"].startswith("Your veto is recorded. Merit: Alpha 120B \u22122, Bravo 120B +2, ")
+    assert shown.desk == [] and view["problem"] == ""
+    assert (view["rulings"][0]["status"], view["rulings"][0]["veto_reason"]) == ("vetoed", "It is wrong")
+    assert view["senate"]["seats"][1]["merit"] == 2
+    assert "already vetoed" in shown.veto(bill, "Again")["problem"]
+
+
+def test_what_the_page_says_when_something_is_wrong(make, caplog):
+    senate = make(seats=3)
+    shown = Page(senate)
+    assert shown.call("ask", "one", "  ")["problem"] == "There is no question yet."
+    for call in (["_work"], ["__class__"], [None], [["state"]]):
+        assert "unknown" in shown.call(*call)["problem"]
+    assert shown.call("ask")["problem"] == "Unexpected TypeError. The log says more." and "ask()" in caplog.text
+    senate.chamber.midterms = lambda: 1 / 0
+    assert shown.midterms()["problem"] == "Unexpected ZeroDivisionError. The log says more."
+    senate.chamber.floor.missing = lambda: "NO KEY"
+    assert shown.call("ask", "two", "What now?")["problem"] == "NO KEY"
+    del senate.chamber.floor.missing
+    senate.offline = True
+    senate.ledger.expire_models("openrouter")
+    assert "no route to host" in shown.look()["senate"]["warnings"][0] and shown.view["problem"] == ""
+    senate.chamber.roster = lambda: 1 / 0
+    assert "ZeroDivisionError" in shown.look()["problem"] and shown.view["leaders"], "the rest is still there"
+
+
+def test_a_leader_that_cannot_name_its_model_does_not_break_the_page(make):
+    senate = make(seats=3)
+    senate.chamber.leaders["gemini"].model = lambda: 1 / 0
+    leaders = {leader["name"]: leader["model"] for leader in Page(senate).view["leaders"]}
+    assert leaders == {"ChatGPT": "chatgpt-routine", "Claude": "claude-routine", "Gemini": ""}
+
+
+def test_midterms_from_the_page(make):
+    senate = make(seats=3, bench=2)
+    view = Page(senate).midterms()
+    assert "Midterms of 2026-Q4" in view["message"] and "least merit" in view["message"]
+    assert [seat["name"] for seat in view["senate"]["seats"]] == ["Alpha 120B", "Delta 120B", "Echo 120B"]
+
+
+def test_a_key_from_the_page(make, monkeypatch):
+    senate = make(seats=3)
+    monkeypatch.setenv("NVIDIA_API_KEY", "")
+    shown, opened = Page(senate), []
+    shown.office._open[False] = lambda: opened.append(os.environ["NVIDIA_API_KEY"]) or senate.chamber
+    needs = {row["name"]: row for row in shown.view["setup"]}
+    assert needs["NVIDIA"]["state"] == "", "the field for the key says it all"
+    assert (needs["NVIDIA"]["variable"], needs["NVIDIA"]["link"]) == (Nvidia.KEY, Nvidia.KEYS_AT)
+    shown.use_key("NVIDIA_API_KEY", " nvapi-new\n")
+    assert opened == ["nvapi-new"], "the senate is opened again with the key"
+    assert "no key called 'PATH'" in shown.call("use_key", "PATH", "x")["problem"]
+    assert "nvapi-new" not in json.dumps(shown.view)
+
+
+def test_the_demo_is_a_senate_of_its_own(make, tmp_path):
+    senate, demo = make(seats=3), Senate(tmp_path / "demo.db", seats=4)
+    shown = Page(senate, demo)
+    assert len(shown.demo(True)["senate"]["seats"]) == 4 and shown.view["demo"]
+    shown.ask()
+    assert len(demo.ledger.recent_sessions()) == 1 and not senate.ledger.recent_sessions()
+    view = shown.demo(False)
+    assert len(view["senate"]["seats"]) == 3 and not view["demo"]
+    assert view["rulings"] == [] and view["latest"] is view["session"] is None, "nothing of the demo is left"
+
+
+def test_a_login_does_not_keep_the_page_waiting(make):
+    class Desk(page.Setup):
+        CONNECTS = frozenset({"ChatGPT"})
+        gate, said, problem = threading.Event(), "", ""
+
+        def connect(self, name):
+            self.said = "enter the code"
+            assert self.gate.wait(20)
+            if self.problem:
+                raise SenateError(self.problem)
+            self.said = ""
+
+        def output(self, name):
+            return self.said if name == "ChatGPT" else ""
+
+    senate = make(seats=3)
+    shown = Page(senate, setup=Desk())
+
+    def row() -> tuple[bool, str]:
+        found = next(each for each in shown.state()["setup"] if each["name"] == "ChatGPT")
+        return found["connecting"], found["output"]
+
+    for _ in range(2):  # a second click changes nothing
+        shown.call("connect", "ChatGPT")
+    until(lambda: row() == (True, "enter the code"))
+    assert shown.ask()["latest"]["ruling"], "the senate can rule in the meantime"
+    shown.office.setup.gate.set()
+    until(lambda: row() == (False, "") and not shown.view["busy"])
+    shown.office.setup.problem = "exit code 1"
+    shown.call("connect", "ChatGPT")
+    until(lambda: not row()[0])
+    assert shown.view["problem"] == "ChatGPT is not connected: exit code 1"
+    assert "no button for 'Claude'" in shown.call("connect", "Claude")["problem"]
+
+
+@pytest.fixture
+def served(make):
+    """The page of a senate on a local web server, and a function that sends it a request."""
+    senate = make(seats=3)
+    office = page.Office(lambda: senate.chamber, lambda: None)
+    server, address = page.serve(office)
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+
+    def request(path: str, body: str | None = None, **headers) -> tuple[int, str]:
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=20)
+        with contextlib.closing(connection):
+            connection.request("GET" if body is None else "POST", path, body,
+                               {name.replace("_", "-"): value for name, value in headers.items()})
+            reply = connection.getresponse()
+            return reply.status, reply.read().decode()
+
+    yield SimpleNamespace(server=server, address=address, request=request, password=address.rpartition("/")[2])
+    server.shutdown()
+    server.server_close()
+
+
+def test_only_the_page_can_talk_to_the_local_server(served):
+    assert served.server.server_address[0] == "127.0.0.1" and len(served.password) >= 32
+    status, html = served.request(f"/{served.password}")
+    assert status == 200 and f"const PASSWORD = '{served.password}'" in html
+    for path in ("/", "/page.html", f"/{served.password}x"):
+        status, text = served.request(path)
+        assert status == 404 and served.password not in text
+    port = served.server.server_port
+    for headers in ({"Host": f"evil.example:{port}"}, {"Host": "evil.example"}, {"Host": "127.0.0.1"}):
+        assert served.request(f"/{served.password}", **headers)[0] == 404
+        assert served.request("/call", '["state"]', X_Senate=served.password, **headers)[0] == 403
+    for headers in ({}, {"X_Senate": "guess"}, {"X_Senate": "\u00fcber".encode("latin-1").decode("latin-1")}):
+        assert served.request("/call", '["state"]', **headers) == (403, "{}")
+    status, text = served.request("/call", '["state"]', X_Senate=served.password)
+    assert status == 200 and json.loads(text)["view"]["leaders"] == []
+    for body in ("", "{", "[]", "7", '{"a": 1}'):
+        status, text = served.request("/call", body, X_Senate=served.password)
+        assert status == 200 and "unknown" in json.loads(text)["view"]["problem"]
+
+
+def test_the_page_as_a_program(tmp_path):
+    program = subprocess.Popen([sys.executable, "-m", "model_senate.page", "--dry-run", "--no-browser"], cwd=ROOT,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        address = re.search(r"http://127\.0\.0\.1:\d+/\S+", program.stdout.readline())[0]
+        with urllib.request.urlopen(address, timeout=20) as reply:
+            assert "Your desk" in reply.read().decode()
+        base, _, password = address.rpartition("/")
+
+        def view() -> dict:
+            request = urllib.request.Request(f"{base}/call", b'["state"]', {"X-Senate": password})
+            with urllib.request.urlopen(request, timeout=20) as reply:
+                return json.loads(reply.read())["view"]
+
+        until(lambda: view()["senate"])
+        assert view()["demo"] and len(view()["senate"]["seats"]) == 7
+        port = base.rpartition(":")[2]
+        taken = subprocess.run([sys.executable, "-m", "model_senate.page", "--dry-run", "--no-browser", "--port", port],
+                               cwd=ROOT, capture_output=True, text=True, timeout=60)
+        assert taken.returncode == 1 and f"cannot use port {port}" in taken.stderr
+        program.send_signal(signal.SIGTERM)
+        assert program.wait(10) == 128 + signal.SIGTERM
+    finally:
+        program.kill()
+        _, errors = program.communicate()
+    assert errors == ""
+
+
+def test_the_page_loads_nothing_and_trusts_no_text():
+    html = page.HTML.read_text("utf-8")
+    assert not re.findall(r"""innerHTML|outerHTML|insertAdjacent|document\.write|eval\(|new Function|@import|url\(|"""
+                          r"""(?:src|href)=["']""", html), "models write what the page shows"
+    assert html.count("%PASSWORD%") == 1
+    assert html.index("<!-- page begins -->") < html.index("<style>\n") < html.index("<script>") < html.index(
+        "<!-- page ends -->"), "Colab shows this part"
+
+
+@pytest.mark.skipif(not NODE, reason="needs Node.js")
+def test_the_script_of_the_page_is_valid(tmp_path):
+    html = page.HTML.read_text("utf-8")
+    (tmp_path / "page.js").write_text(html[html.index("<script>") + 8:html.index("</script>")], "utf-8")
+    checked = subprocess.run([NODE, "--check", str(tmp_path / "page.js")], capture_output=True, text=True, timeout=60)
+    assert checked.returncode == 0, checked.stderr
+
+
+# ------------------------------------------------------------------------------------------ Google Colab
+
+
+class SecretNotFoundError(Exception):
+    pass
+
+
+class NotebookAccessError(Exception):
+    pass
+
+
+class TimeoutException(Exception):
+    pass
+
+
+@pytest.fixture
+def google(monkeypatch, tmp_path):
+    """Colab's own modules. ``google.secrets`` maps a name to a secret or an error, ``google.shown`` holds the output of
+    the cell, and ``google.callbacks`` what the page can call."""
+    google = SimpleNamespace(secrets={}, asked=[], shown=[], callbacks={}, mounted=[], drive=tmp_path / "drive")
+
+    def get(name: str) -> str:
+        google.asked.append(name)
+        found = google.secrets.get(name, SecretNotFoundError(name))
+        if isinstance(found, Exception):
+            raise found
+        return found
+
+    def mount(place: str) -> None:
+        google.mounted.append(place)
+        (google.drive / "MyDrive").mkdir(parents=True)
+
+    module, shown = types.ModuleType("google.colab"), types.ModuleType("IPython.display")
+    module.userdata = SimpleNamespace(get=get, SecretNotFoundError=SecretNotFoundError,
+                                      NotebookAccessError=NotebookAccessError, TimeoutException=TimeoutException)
+    module.output = SimpleNamespace(register_callback=google.callbacks.__setitem__)
+    module.drive = SimpleNamespace(mount=mount)
+    shown.HTML, shown.JSON, shown.display = lambda text: text, lambda data: json.dumps(data), google.shown.append
+    for name, stand_in in (("google", types.ModuleType("google")), ("google.colab", module),
+                           ("IPython", types.ModuleType("IPython")), ("IPython.display", shown)):
+        monkeypatch.setitem(sys.modules, name, stand_in)
+    monkeypatch.setattr(colab, "DRIVE", google.drive)
+    monkeypatch.setattr(colab, "KEPT", google.drive / "MyDrive/model_senate")
+    monkeypatch.setattr(colab, "office", None)
+    monkeypatch.setattr(colab, "_connected", False)
+    environment = dict(os.environ)
+    yield google
+    os.environ.clear()
+    os.environ.update(environment)
+
+
+def test_the_notebook_opens_the_senate(monkeypatch, tmp_path):
+    notebook = json.loads((ROOT / "model_senate/senate.ipynb").read_text("utf-8"))
+    text, cell = notebook["cells"]
+    assert notebook["nbformat"] == 4 and text["cell_type"] == "markdown" and cell["metadata"]["cellView"] == "form"
+    assert cell["outputs"] == [] and cell["execution_count"] is None, "nothing of a run is in it"
+    assert notebook["metadata"]["colab"]["private_outputs"], "nor will it be saved"
+    fetched, started = [], []
+
+    def clone(command: list[str], check: bool) -> None:
+        *_, branch, repository, folder = command
+        fetched.append((repository, branch))
+        package = Path(folder) / "model_senate"
+        package.mkdir(parents=True)
+        if branch != "main":  # as long as it is not merged
+            (package / "colab.py").touch()
+
+    monkeypatch.setattr(subprocess, "run", clone)
+    monkeypatch.setattr(colab, "start", started.append)
+    monkeypatch.setattr(sys, "path", [*sys.path])
+    for _ in range(2):  # a second run fetches nothing
+        exec(compile("".join(cell["source"]), "senate.ipynb", "exec"), {})
+    assert started == [False, False]
+    assert [repository for repository, _ in fetched] == ["https://github.com/nowl9/mc"] * 2
+    assert fetched[0][1] == "main" and sys.path[0] == str(tmp_path / ".model_senate" / fetched[1][1])
+
+
+def test_keys_come_from_colabs_secrets(google, monkeypatch):
+    monkeypatch.setenv("NVIDIA_API_KEY", "from the environment")
+    google.secrets = {"OPENROUTER_API_KEY": " sk-or-secret\n", "NVIDIA_API_KEY": "another", "AI_GATEWAY_API_KEY": " ",
+                      "ANTHROPIC_API_KEY": NotebookAccessError()}
+    setup = colab.ColabSetup()
+    setup.refresh()
+    assert (os.environ["OPENROUTER_API_KEY"], os.environ["NVIDIA_API_KEY"]) == ("sk-or-secret", "from the environment")
+    assert "AI_GATEWAY_API_KEY" not in os.environ and "ANTHROPIC_API_KEY" not in os.environ
+    assert "NVIDIA_API_KEY" not in google.asked
+    google.asked.clear()
+    google.secrets["AI_GATEWAY_API_KEY"] = TimeoutException()
+    with pytest.raises(SenateError, match="whether this notebook may read AI_GATEWAY_API_KEY. Choose Grant access"):
+        setup.refresh()
+    assert google.asked == ["AI_GATEWAY_API_KEY"], "Colab is still asking, so nothing else is asked for"
+
+
+def test_what_the_secrets_are_for_is_installed(google, tmp_path, monkeypatch):
+    python_script(tmp_path, "npm", f"""
+import pathlib, sys
+print(*sys.argv[1:], file=open({str(tmp_path / "npm.txt")!r}, "a"))
+pathlib.Path({str(tmp_path / "bin/claude")!r}).write_text("#!/bin/sh")
+pathlib.Path({str(tmp_path / "bin/claude")!r}).chmod(0o755)
+""")
+    monkeypatch.setattr(colab, "sys", SimpleNamespace(executable=script(
+        tmp_path, "python-of-colab", f'#!/bin/sh\necho "$@" >> {tmp_path}/pip.txt\n')))
+    monkeypatch.setitem(sys.modules, "anthropic", None)
+    setup = colab.ColabSetup()
+    assert "claude setup-token" in setup.advice("Claude", "not installed")
+    google.secrets = {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-test", "ANTHROPIC_API_KEY": "sk-ant-test"}
+    for _ in range(2):
+        setup.refresh()
+    assert (tmp_path / "npm.txt").read_text() == "install -g @anthropic-ai/claude-code\n", "once"
+    assert (tmp_path / "pip.txt").read_text().splitlines()[0] == "-m pip install -q anthropic"
+    assert setup.advice("Claude", "the login has expired") == "the login has expired"
+
+
+def test_connecting_chatgpt_in_colab(google, tmp_path):
+    codex = f"""#!/bin/sh
+echo "$@" >> {tmp_path}/codex.txt
+printf '\\033[1mOpen this link\\033[0m\\r\\n  \\033[94mhttps://auth.example/device\\033[0m\\nTEST-CODE\\n'
+until [ -e {tmp_path}/confirmed ]; do /bin/sleep 0.02; done
+read answer < {tmp_path}/confirmed
+echo "$answer" >&2
+[ "$answer" = yes ]
+"""
+    script(tmp_path, "npm", f"""#!/bin/sh
+echo "$@" >> {tmp_path}/npm.txt
+/bin/cp {tmp_path}/bin/new {tmp_path}/bin/codex
+""")
+    script(tmp_path, "new", codex)
+    setup, ended_with = colab.ColabSetup(), []
+
+    def connect() -> None:
+        try:
+            ended_with.append(setup.connect("ChatGPT"))
+        except SenateError as exc:
+            ended_with.append(str(exc))
+
+    for answer in ("yes", "access denied"):
+        thread = threading.Thread(target=connect)
+        thread.start()
+        until(lambda: setup.output("ChatGPT") == "Open this link\n  https://auth.example/device\nTEST-CODE")
+        (tmp_path / "confirmed").write_text(answer + "\n")
+        thread.join(20)
+        assert setup.output("ChatGPT") == ("" if answer == "yes" else
+                                           "Open this link\n  https://auth.example/device\nTEST-CODE\naccess denied")
+        (tmp_path / "confirmed").unlink()
+    assert ended_with[0] is None and ended_with[1].startswith("codex login --device-auth failed: Open this link")
+    assert (tmp_path / "npm.txt").read_text() == "install -g @openai/codex\n", "only the first time"
+    assert (tmp_path / "codex.txt").read_text() == "login --device-auth\n" * 2
+
+
+def test_the_page_in_colab(google):
+    for _ in range(2):
+        colab.start()
+    first, again = google.shown
+    assert first == again and first.startswith("<!-- page begins -->") and "</script>" in first and "<html" not in first
+    office = colab.office
+    until(lambda: not office.busy)
+    reply = json.loads(google.callbacks[colab.CALLBACK]("state", ""))
+    rows = {row["name"]: row for row in reply["view"]["setup"]}
+    assert rows["ChatGPT"]["connect"] and not rows["Claude"]["connect"] and "Colab's Secrets" in rows["Claude"]["state"]
+    assert "key icon" in reply["view"]["keeping"] and not google.mounted
+    colab.start()
+    assert colab.office is office, "another run of the cell loses nothing"
+
+
+def test_the_ledger_goes_to_google_drive_and_comes_back(google, make, tmp_path, monkeypatch):
+    work, kept = tmp_path / ".local/share/model_senate/senate.db", google.drive / "MyDrive/model_senate/senate.db"
+    colab.start(keep_in_drive=True)
+    until(lambda: not colab.office.busy and kept.exists())
+    assert google.mounted == [str(google.drive)]
+    senate = Senate(work)
+    first = senate.ask("ONE").bill_id
+    senate.ledger.close()
+    colab.keep()
+    with contextlib.closing(Ledger(kept)) as copy:
+        assert [session["question"] for session in copy.recent_sessions()] == ["ONE"]
+    assert not [file.name for file in kept.parent.iterdir() if "new" in file.name or "copy" in file.name]
+
+    monkeypatch.setattr(colab, "office", None)  # the next day, on a new machine
+    monkeypatch.setattr(colab, "_connected", False)
+    for file in work.parent.iterdir():
+        file.unlink()
+    colab.start()  # the drive is connected already, so it is used without the box
+    until(lambda: not colab.office.busy)
+    assert [ruling["bill_id"] for ruling in colab.office.call("state")["view"]["rulings"]] == [first]
+    assert google.mounted == [str(google.drive)] and colab.office.message == ""
+
+
+def test_what_was_recorded_before_the_drive_was_connected_is_not_lost(google, tmp_path):
+    work, folder = tmp_path / ".local/share/model_senate/senate.db", google.drive / "MyDrive/model_senate"
+    colab.start()
+    until(lambda: not colab.office.busy)
+    senate = Senate(work)
+    senate.ask("TODAY")
+    folder.mkdir(parents=True)
+    with contextlib.closing(Senate(folder / "senate.db").ledger):
+        pass
+    colab.office.sitting = SimpleNamespace(done=threading.Event())
+    with pytest.raises(SenateError, match="is in session"):
+        colab.start(keep_in_drive=True)
+    colab.office.sitting = None
+    colab.start(keep_in_drive=True)
+    aside, = (file for file in folder.iterdir() if file.name != "senate.db")
+    with contextlib.closing(Ledger(aside)) as copy:
+        assert [session["question"] for session in copy.recent_sessions()] == ["TODAY"]
+    assert colab.office.message.endswith(f"What was recorded here before is in {aside.name}.")
+    until(lambda: not colab.office.busy)
+    assert colab.office.call("state")["view"]["rulings"] == []
+
+
+def test_a_drive_that_is_gone_is_reported(google, make):
+    senate = make(seats=3)
+    google.drive.write_text("a file where the drive should be")
+    with pytest.raises(SenateError, match="could not be copied to your Google Drive"):
+        colab.save(senate.ledger)

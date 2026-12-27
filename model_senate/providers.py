@@ -557,6 +557,10 @@ class ChatGPT:
             return "the Codex CLI has no ChatGPT login. Log in with: codex login"
         return ""
 
+    def model(self, *, court: bool = False) -> str:
+        """The model that it will probably answer with. The same goes for the other leaders."""
+        return self._model or self._default_model() or self.UNNAMED
+
     @contained
     def complete(self, system: str, user: str, *, court: bool = False) -> Reply:
         prompt, effort = f"{system}\n\n{user}", COURT_EFFORT if court else ROUTINE_EFFORT
@@ -671,8 +675,19 @@ class Gemini:
         return "MODEL_PROXY_HOST" in os.environ  # google.colab.ai cannot work without it
 
     def missing(self) -> str:
-        if self._in_colab():
-            return ""
+        return "" if self._in_colab() else self._command_missing()
+
+    def model(self, *, court: bool = False) -> str:
+        return self._colabs_own()[0] if self._in_colab() and self._command_missing() else self._model
+
+    def _colabs_own(self) -> tuple[str, dict[str, str]]:
+        """The Gemini that comes with Colab: its name, and what to ask for to get it."""
+        from google.colab import ai
+        usual = inspect.signature(ai.generate_text).parameters.get("model_name")
+        name = self._colab_model or (usual.default if usual else "default model")
+        return name.removeprefix("google/"), {"model_name": self._colab_model} if self._colab_model else {}
+
+    def _command_missing(self) -> str:
         if not shutil.which(self._command):
             return (f"the Antigravity CLI ({self._command}) is not installed. Get it from "
                     "https://antigravity.google/docs/cli/install")
@@ -728,13 +743,10 @@ class Gemini:
         return text
 
     def _colab(self, system: str, user: str) -> tuple[str, str]:
-        """The answer of the Gemini that comes with Colab, and its name."""
         def work() -> tuple[str | None, str]:
             from google.colab import ai
-            choice = {"model_name": self._colab_model} if self._colab_model else {}
-            usual = inspect.signature(ai.generate_text).parameters.get("model_name")
-            name = self._colab_model or (usual.default if usual else "default model")
-            return ai.generate_text(f"{system}\n\n{user}", **choice), name.removeprefix("google/")
+            name, choice = self._colabs_own()
+            return ai.generate_text(f"{system}\n\n{user}", **choice), name
 
         try:
             text, model = within(self._seconds, work)
@@ -799,9 +811,12 @@ class ClaudeCode:
         return ("Claude Code is signed in with an account that is billed for every token, not with a Claude plan"
                 if login.get("loggedIn") else "Claude Code is not signed in") + ". Sign in with: claude auth login"
 
+    def model(self, *, court: bool = False) -> str:
+        return self._config.claude_court_model if court else self._config.claude_model
+
     @contained
     def complete(self, system: str, user: str, *, court: bool = False) -> Reply:
-        model = self._config.claude_court_model if court else self._config.claude_model
+        model = self.model(court=court)
         with empty_room() as room:
             rules, desk = Path(room, "system.txt"), Path(room, "desk")
             rules.write_text(system, encoding="utf-8")
@@ -864,6 +879,8 @@ class ClaudeAPI:
         self._config = config
         self._key = api_key.strip()
 
+    model = ClaudeCode.model
+
     def missing(self) -> str:
         if not self._key:
             return "ANTHROPIC_API_KEY is not set"
@@ -884,7 +901,7 @@ class ClaudeAPI:
             async with (anthropic.AsyncAnthropic(api_key=self._key, base_url=self.API, http_client=http) as client,
                         asyncio.timeout(seconds),
                         client.messages.stream(
-                            model=self._config.claude_court_model if court else self._config.claude_model,
+                            model=self.model(court=court),
                             max_tokens=self._config.leader_max_tokens,
                             thinking={"type": "adaptive"},
                             output_config={"effort": COURT_EFFORT if court else ROUTINE_EFFORT},
@@ -912,6 +929,7 @@ class Claude:
     def __init__(self, config: ConstitutionConfig, api_key: str):
         routes = {"login": ClaudeCode(config), "api": ClaudeAPI(config, api_key)}
         self._routes = [routes[config.claude_route]] if config.claude_route in routes else [*routes.values()]
+        self.model = self._routes[0].model
 
     def missing(self) -> str:
         reasons = [route.missing() for route in self._routes]

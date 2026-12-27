@@ -576,13 +576,22 @@ class Ledger:
         return [{"convened_at": note["convened_at"], "question": note["question"],
                  "state": "in session" if alive(note["process"]) else "broken off"} for note in self._session_notes()]
 
-    def recent_sessions(self, limit: int = 5) -> list[dict[str, Any]]:
-        """The latest sessions, newest first, each with the bill it enacted."""
+    def recent_sessions(self, limit: int = 5, *, pending: bool = False) -> list[dict[str, Any]]:
+        """The latest sessions, newest first, each with the bill it enacted. With ``pending``, every session whose bill
+        can still be vetoed is among them, however old it is."""
         return [dict(row) for row in self._rows(
             "SELECT sessions.id, convened_at, question, speaker, decided_by, ruling, dissent, bills.id AS bill_id, "
             "author, status, reason AS veto_reason FROM sessions "
             "LEFT JOIN bills ON bills.session_id = sessions.id AND status <> 'defeated' "
-            "LEFT JOIN vetoes ON vetoes.bill_id = bills.id ORDER BY sessions.id DESC LIMIT ?", (limit,))]
+            "LEFT JOIN vetoes ON vetoes.bill_id = bills.id "
+            "WHERE sessions.id IN (SELECT id FROM sessions ORDER BY id DESC LIMIT ?) OR (? AND status = 'pending') "
+            "ORDER BY sessions.id DESC", (limit, pending))]
+
+    def copy_to(self, path: str | os.PathLike[str]) -> None:
+        """Write a complete copy, also while somebody works with the ledger."""
+        with self._connection() as db, contextlib.closing(sqlite3.connect(path)) as copy:
+            db.backup(copy)
+            copy.execute("PRAGMA journal_mode = DELETE")  # so that the copy is a single file
 
     # ---------------------------------------------------------------- the Executive
 

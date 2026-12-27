@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
-import logging
 import os
 import signal
 import sys
@@ -29,7 +28,7 @@ except ImportError:
     from mcp.server.fastmcp import Context, FastMCP
     from mcp.server.fastmcp.exceptions import ToolError
 
-from .chamber import Chamber, Outcome
+from .chamber import Chamber, Outcome, Sitting
 from .cli import DEFAULTS, midterms_text, open_chamber, shared_options
 from .config import SenateError, load_constitution
 from .providers import die_with_children, one_line
@@ -48,37 +47,6 @@ BROKEN_OFF = """\
 A session was broken off, because the server that held it was stopped, and there will be no ruling from it. If your \
 framework starts a server for every call, do not ask again before it keeps one connection open, or starts the server \
 with --wait 900."""
-
-log = logging.getLogger("model_senate")
-
-
-class Sitting:
-    """One session in a daemon thread. The thread only sets attributes, so it does not matter whether a client still
-    listens, and the server can exit while a model is thinking."""
-
-    def __init__(self, senate: Callable[[], Chamber], question: str, context: str):
-        self.asked = (question, context)
-        self.stage = "The senate is convening"
-        self.outcome: Outcome | None = None
-        self.error = ""
-        self.delivered = False
-        self.done = threading.Event()
-        threading.Thread(target=self._run, args=(senate,), daemon=True).start()
-
-    def _run(self, senate: Callable[[], Chamber]) -> None:
-        def report(stage: str) -> None:
-            self.stage = stage
-
-        try:
-            self.outcome = senate().consult(*self.asked, report)
-        except SenateError as exc:
-            self.error = str(exc)
-        except Exception as exc:
-            log.exception("the session failed")
-            self.error = f"The session failed with an unexpected {type(exc).__name__}. The server's log says more."
-        finally:
-            self.done.set()
-
 
 async def off_loop(work: Callable[[], T]) -> T:
     """Do blocking work in a thread. Since mcp 2.1 a client only sees the text of a ToolError."""
