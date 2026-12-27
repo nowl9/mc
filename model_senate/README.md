@@ -285,7 +285,8 @@ up to the same limit of $5.
   own opinion out of it.
 - **The labels are `Bill_1` to `Bill_N`,** unless the question or an answer speaks of bills itself. Then they have
   higher numbers, so that nobody takes a law or an invoice for an answer.
-- **Senators are asked for an answer, not for a bill.** Small models that were asked for a bill wrote laws.
+- **Whoever words a question or answers it is told nothing of a senate.** Small models took it for a parliament and
+  wrote laws.
 - **A YEA on a vetoed bill costs 2 points**, as the text says. The score formula has no term for it, so it got one.
 - **NAY** means that a senator could have ranked the bill and left it off its ballot. A second or third choice is
   neither YEA nor NAY.

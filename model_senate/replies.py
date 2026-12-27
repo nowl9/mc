@@ -355,7 +355,9 @@ def parse_docket(reply: str, about: bool = False) -> Docket:
         raise Malformed('"criteria" must be a list of text')
     if not 2 <= len(criteria) <= 3:
         raise Malformed(f'"criteria" must hold two or three items, not {len(criteria)}')
-    return Docket(clean(question), tuple(map(clean, criteria)))
+    # Some models copy the brackets around what they have to fill in: "<Which plan is safer?>"
+    question, *criteria = (re.sub(r"\A<([^<>]*)>\Z", r"\1", clean(text)) for text in (question, *criteria))
+    return Docket(question, tuple(criteria))
 
 
 def _choice(said: Any, labels: Collection[str | None]) -> Any:

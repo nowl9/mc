@@ -3083,6 +3083,7 @@ def test_the_senators_get_the_speakers_docket_and_the_context(make):
     "a docket hides no harm": (prompts.FRAME, "Keep who is affected and what the answer is wanted for"),
     "a docket is open to a no": (prompts.FRAME, 'word the question so that "yes" and "no" are equally open'),
     "a docket has its criteria": (prompts.FRAME, "Give two or three criteria"),
+    "a docket keeps the task": (prompts.FRAME, "A task stays a task"),
     "a bill is written alone": (prompts.PROPOSE, "No model sees another's draft"),
     "a bill has the form that is asked for": (prompts.PROPOSE, "If the docket asks for a text, a plan or code"),
     "a bill is anonymous": (prompts.PROPOSE, "Do not name yourself, your model or its maker"),
@@ -3101,9 +3102,10 @@ def test_the_models_are_told_the_rules(prompt, rule):
     assert rule in prompt
 
 
-def test_who_answers_reads_nothing_of_a_senate():
+@pytest.mark.parametrize("prompt", [prompts.FRAME, prompts.propose(9000)], ids=["frame", "propose"])
+def test_who_frames_and_who_answers_read_nothing_of_a_senate(prompt):
     """A small model that is asked for a bill writes a law, or recuses itself, because a letter is no bill."""
-    assert not re.search(r"\bsenat|\bbills?\b|\bcourt|\blaws?\b", prompts.propose(9000), re.IGNORECASE)
+    assert not re.search(r"\bsenat|\bbills?\b|\bcourt|\blaws?\b|\bspeaker", prompt, re.IGNORECASE)
 
 
 @cases("count, accepted", {"1": (1, False), "2": (2, True), "3": (3, True), "4": (4, False)})
@@ -3158,6 +3160,14 @@ def test_text_that_would_break_the_ledger_or_the_terminal(make, text):
     assert text not in prompts_and_result and repr(text)[1:-1] not in prompts_and_result
     senate.chamber.veto(outcome.bill_id, f"It costs {text} too much")
     assert text not in senate.ledger.recent_sessions()[0]["veto_reason"]
+
+
+def test_the_brackets_of_the_form_are_no_part_of_a_docket():
+    """The prompt has them around what is to be filled in, and real models copy them."""
+    read = parse_docket('{"question": "<Is A < B?>", "criteria": ["<short>", "<b>bold</b>", " <clear> "]}')
+    assert read == Docket("<Is A < B?>", ("short", "<b>bold</b>", "clear"))
+    assert parse_docket('{"question": "<Which plan is safer?>", "criteria": ["a", "b"]}').question == (
+        "Which plan is safer?")
 
 
 def test_a_speaker_that_cannot_write_a_docket_loses_the_chair(make):
@@ -8176,6 +8186,26 @@ def test_a_login_does_not_keep_the_page_waiting(make):
     until(lambda: not row()[0])
     assert shown.view["problem"] == "ChatGPT is not connected: exit code 1"
     assert "no button for 'Claude'" in shown.call("connect", "Claude")["problem"]
+
+
+def test_a_login_is_not_over_before_the_page_has_looked(make):
+    """It can end while the page is being put together, just after that has seen that nothing is going on."""
+    class Desk(page.Setup):
+        CONNECTS, gate = frozenset({"ChatGPT"}), threading.Event()
+
+        def connect(self, name):
+            assert self.gate.wait(20)
+
+        def rows(self, *args):
+            self.gate.set()
+            until(lambda: not self.connecting)
+            return super().rows(*args)
+
+    shown = Page(make(seats=3), setup=Desk())
+    shown.office.setup.gate.clear()
+    view = shown.call("connect", "ChatGPT")
+    assert next(row for row in view["setup"] if row["name"] == "ChatGPT")["connecting"] or view["busy"]
+    until(lambda: not shown.state()["busy"])
 
 
 def test_what_a_login_and_the_demo_take_off_the_page(make, tmp_path):

@@ -23,7 +23,7 @@ from dataclasses import asdict
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Collection, Mapping, Sequence
 
 from .chamber import RECUSED_FROM, Chamber, Desk, Session, Sitting
 from .cli import DEFAULTS, midterms_text, open_chamber, price, roster_json, shared_options
@@ -203,14 +203,14 @@ class Setup:
         self.connecting: set[str] = set()
         self.office: Any = None  # the latest one, which hears when something is connected
 
-    def rows(self, states: Mapping[str, str]) -> list[dict[str, Any]]:
+    def rows(self, states: Mapping[str, str], connecting: Collection[str]) -> list[dict[str, Any]]:
         rows = []
         for name, what in self.PARTS.items():
             if name in states:
                 ready, (variable, link) = states[name].startswith("ready"), self.KEYS.get(name, ("", ""))
                 rows.append({"name": name, "what": what, "variable": variable, "link": link, "ready": ready,
                              "state": states[name] if ready else self.advice(name, states[name]),
-                             "connect": name in self.CONNECTS, "connecting": name in self.connecting,
+                             "connect": name in self.CONNECTS, "connecting": name in connecting,
                              "output": self.output(name)})
         return rows
 
@@ -508,12 +508,13 @@ class Office:
     # ---- the view
 
     def view(self, chamber: Chamber | None, now: datetime | None) -> dict[str, Any]:
-        # Each is looked up once, because a thread can change it, and ``busy`` first: when it is empty, the rest is
-        # final.
+        # Each is looked up once, because a thread can change it, and ``busy`` before the rest: when it is empty, the
+        # rest is final. Only the logins come first, because each one ends by making the page busy.
+        connecting = frozenset(self.setup.connecting)
         busy, status, scores, roster, sitting = self.busy, self.status, self.scores, self.roster, self.sitting
         session, deliberating = self._session(chamber), sitting is not None and not sitting.done.is_set()
         who = Directory(roster, scores)
-        setup = self.setup.rows({**status["hosts"], **status["leaders"]} if status else {})
+        setup = self.setup.rows({**status["hosts"], **status["leaders"]} if status else {}, connecting)
         leaders = [row for row in setup if row["name"] in LABS]
         plainer = {f"{row['name']} is absent: {status['leaders'][row['name']]}":
                    f"{row['name']} is not set up yet. {row['state'][:1].upper()}{row['state'][1:]}"
