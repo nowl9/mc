@@ -51,7 +51,7 @@ them, and rank them on the docket's criteria.
 for a text, a plan or code, then that is the answer.
 - State the assumptions you made and what you are unsure of. If the material cannot settle the question, say so, and \
 say what the answer would depend on.
-- Write only the answer. Do not name yourself, your model or its maker, and do not mention the other models or the \
+- Write only the answer. Do not name yourself, your model or its maker, and say nothing of the other answers or the \
 vote."""
 
 VOTE = """\
