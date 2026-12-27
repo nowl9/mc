@@ -1,8 +1,8 @@
 """A dry run: the whole procedure with scripted models. It needs no key, no login and no network, and costs nothing.
 
-Only the models are scripted. The whip reads a catalogue, the OpenRouter client paces its calls and handles their
-errors, every ballot is checked, and the ledger keeps the merit, in a file of its own. The families and their models
-are fictional. Time is simulated, so that nobody has to wait for the pacer.
+Only the models and the network are scripted. The whip reads the catalogues of three hosts, their clients pace the calls
+and handle the errors, every ballot is checked, and the ledger keeps the merit, in a file of its own. The families and
+their models are fictional. Time is simulated, so that nobody has to wait for the pacer.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import random
 import re
+import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -18,9 +19,10 @@ from typing import Any, Mapping, Sequence
 from . import prompts
 from .chamber import Chamber
 from .config import LEADERS, ConstitutionConfig
-from .ledger import Ledger
-from .providers import OpenRouter
-from .whip import Pacer
+from .hosts import Floor, Nvidia, Vercel
+from .ledger import OPENROUTER, Ledger
+from .providers import OpenRouter, Reply
+from .whip import host_of
 
 SEATS = 7  # fewer than there are families, so that the bench has candidates for the midterms
 NOTICE = "Dry run: every model is scripted, nothing leaves this machine, and the live ledger is not touched."
@@ -43,9 +45,9 @@ PLANS = {
     "fabrikam/loom-70b:free": ("Ask", "Interview the five people who are most affected, then choose what removes "
                                       "their biggest obstacle."),
     "tailspin/glider-32b:free": ("Buy", "Buy a finished product and spend the time saved on what only you can do."),
-    "proseware/stanza-24b:free": ("Deadline", "Set a date, list what must work on that date, and drop the rest."),
-    "wingtip/aero-12b:free": ("Copy", "Copy the choice of a comparable team that has lived with it for two years."),
-    "woodgrove/ledger-8b:free": ("Budget", "Fix the budget first and take the best option that it pays for."),
+    "proseware/stanza-24b@nvidia": ("Deadline", "Set a date, list what must work on that date, and drop the rest."),
+    "wingtip/aero-12b@vercel": ("Copy", "Copy the choice of a comparable team that has lived with it for two years."),
+    "woodgrove/ledger-8b@nvidia": ("Budget", "Fix the budget first and take the best option that it pays for."),
     "adatum/abacus-3b:free": ("Coin", "The options are close, so choose one now and review it in a quarter."),
     "northwind/compass-30b:free": ("Sketch", "Draw both end states on one page and choose the one that is easier to "
                                              "explain."),
@@ -70,16 +72,21 @@ def printed(user: str) -> list[tuple[str, str]]:
 
 
 def catalogue() -> list[dict[str, Any]]:
-    """An OpenRouter model list."""
-    return [{"id": model_id, "name": model_id, "created": 1_790_000_000 - place, "context_length": 131_072,
+    """An OpenRouter model list. What the other hosts offer for nothing costs money there."""
+    return [{"id": model_id.partition("@")[0], "name": model_id.partition("@")[0].removesuffix(":free"),
+             "created": 1_790_000_000 - place, "context_length": 131_072,
              "architecture": {"input_modalities": ["text"], "output_modalities": ["text"], "tokenizer": "Other"},
-             "pricing": {"prompt": "0", "completion": "0"}, "supported_parameters": ["max_tokens", "response_format"]}
+             "pricing": dict.fromkeys(("prompt", "completion"), "0" if model_id.endswith(":free") else "0.000001"),
+             "supported_parameters": ["max_tokens", "response_format"]}
             for place, model_id in enumerate((*PLANS, *EXCLUDED))]
 
 
 class SimulatedTime:
-    def __init__(self, start: datetime):
+    """With a ``pace``, that share of every simulated second passes in reality too, so that people can watch."""
+
+    def __init__(self, start: datetime, pace: float = 0.0):
         self._moment = start
+        self._pace = pace
 
     def now(self) -> datetime:
         return self._moment
@@ -88,24 +95,25 @@ class SimulatedTime:
         return self._moment.timestamp()
 
     def sleep(self, seconds: float) -> None:
+        time.sleep(seconds * self._pace)
         self._moment += timedelta(seconds=seconds)
 
 
 @dataclass
-class ScriptedOpenRouter:
-    """Stands in for the network: takes the client's HTTP requests and answers them in OpenRouter's format."""
+class ScriptedNetwork:
+    """Stands in for the network: takes the clients' HTTP requests and answers each in its host's format."""
 
     scenario: str
     ledger: Ledger
 
     def __call__(self, method: str, url: str, headers: Mapping[str, str], body: bytes | None,
                  timeout: float) -> tuple[int, bytes]:
-        if url.endswith("/models"):
-            return 200, json.dumps({"data": catalogue()}).encode()
-        if url.endswith("/key"):
-            return 200, b'{"data": {"free_model_daily_requests": {"used": 0, "limit": 1000, "remaining": 1000}}}'
+        if method == "GET":
+            found = self.document(url)
+            return 200, found.encode() if isinstance(found, str) else json.dumps(found).encode()
         request = json.loads(body)
-        model, (system, user) = request["model"], (message["content"] for message in request["messages"])
+        suffix = "@nvidia" if url.startswith(Nvidia.API) else "@vercel" if url.startswith(Vercel.API) else ""
+        model, (system, user) = request["model"] + suffix, (message["content"] for message in request["messages"])
         seated = [seat.model_id for seat in self.ledger.seats() if seat.status == "active"]
         cast = recast(seated)
         if self.scenario == "congestion":
@@ -117,7 +125,40 @@ class ScriptedOpenRouter:
                 "limit_source": "upstream_provider_shared_pool", "provider_name": "scripted"}}}).encode()
         reply = {"finish_reason": "stop",
                  "message": {"role": "assistant", "content": self.reply(model, cast, system, user)}}
-        return 200, json.dumps({"choices": [reply], "usage": {"cost": 0}}).encode()
+        return 200, json.dumps({"choices": [reply], "usage": {"cost": 0.002 if suffix == "@vercel" else 0}}).encode()
+
+    @staticmethod
+    def document(url: str) -> Any:
+        """What a host publishes at this address."""
+        offers = {host: [model_id.partition("@")[0] for model_id in PLANS if host_of(model_id) == host]
+                  for host in ("nvidia", "vercel")}
+        price = {"prompt": "0.0000002", "completion": "0.0000004"}
+        if url == f"{OpenRouter.API}/models":
+            return {"data": catalogue()}
+        if url == f"{OpenRouter.API}/key":
+            return {"data": {"free_model_daily_requests": {"used": 0, "limit": 1000, "remaining": 1000}}}
+        if url == f"{Nvidia.API}/models":
+            return {"data": [{"id": model_id} for model_id in offers["nvidia"]]}
+        if url.endswith("/spec"):
+            return {"attributes": {"specifications": {"contextLength": 131_072}}}
+        if url.startswith(Nvidia.CATALOGUE):
+            return {"results": [{"groupValue": "ENDPOINT", "resources": [{"name": name, "labels": [
+                {"key": "publisher", "unresolvedValues": [lab]},
+                {"key": "general", "unresolvedValues": ["nim_type_preview"]}]}
+                for lab, name in (model_id.split("/") for model_id in offers["nvidia"])]}]}
+        if url == Vercel.SHOP:
+            others = [f"scripted/other-{number}" for number in range(100)]
+            return "".join(f'"copyString":"{model_id}","availableToFreeTier":{json.dumps(model_id not in others)}'
+                           for model_id in (*others, *offers["vercel"]))
+        if url == f"{Vercel.API}/models":
+            return {"data": [{"id": model_id, "type": "language", "context_window": 131_072,
+                              "modalities": {"input": ["text"], "output": ["text"]},
+                              "pricing": {"input": price["prompt"], "output": price["completion"]},
+                              "supported_parameters": ["max_tokens", "response_format"]}
+                             for model_id in offers["vercel"]]}
+        if url.endswith("/endpoints"):
+            return {"data": {"endpoints": [{"provider_name": "scripted", "has_no_training": True, "pricing": price}]}}
+        return {"balance": "5.00", "total_used": "0"}
 
     def reply(self, model: str, cast: Mapping[str, str], system: str, user: str) -> str:
         if system == prompts.VOTE:
@@ -169,7 +210,10 @@ class ScriptedLeader:
     def missing(self) -> str:
         return ""
 
-    def complete(self, system: str, user: str, *, court: bool = False) -> str:
+    def complete(self, system: str, user: str, *, court: bool = False) -> Reply:
+        return Reply(self.reply(system, user), f"{self.name}-scripted")
+
+    def reply(self, system: str, user: str) -> str:
         if system == prompts.FRAME:
             question = re.search(r"<question>\n(.*?)\n</question>", user, re.DOTALL)[1]
             return json.dumps({"question": question, "criteria": [
@@ -186,16 +230,19 @@ class ScriptedLeader:
                 f"## Minority Dissent\n\n{quote(prompts.MINORITY_OPINIONS, prompts.OBJECTIONS)}")
 
 
-def open_dry_run(config: ConstitutionConfig, db_path: str | Path, scenario: str,
-                 start: datetime | None = None) -> Chamber:
+def open_dry_run(config: ConstitutionConfig, db_path: str | Path, scenario: str, start: datetime | None = None,
+                 pace: float = 0.0) -> Chamber:
     """A senate of scripted models. The rules are the constitution's, except that at most SEATS senators sit and that
     requests to nobody do not run out."""
     config = replace(config, max_seats=min(config.max_seats, SEATS), openrouter_daily_requests=10**9)
     ledger = Ledger(db_path, dry_run=True)
     # The last dry run may have ended, by its own clock, later than now.
     clock = SimulatedTime(max(start or datetime.now(timezone.utc),
-                              datetime.fromtimestamp(ledger.booked_until(), timezone.utc)))
-    floor = OpenRouter(config, Pacer(ledger, config, clock=clock.time, sleep=clock.sleep), "scripted",
-                       send=ScriptedOpenRouter(scenario, ledger))
+                              *(datetime.fromtimestamp(ledger.booked_until(host), timezone.utc)
+                                for host in config.hosts)), pace)
+    for source in ("arena", OPENROUTER):
+        ledger.cache_ranking(source, [*PLANS], clock.now())
+    floor = Floor(config, ledger, dict.fromkeys((OpenRouter.KEY, Nvidia.KEY, Vercel.KEY), "scripted"),
+                  send=ScriptedNetwork(scenario, ledger), clock=clock.time, sleep=clock.sleep)
     return Chamber(config, ledger, floor, {name: ScriptedLeader(name) for name in LEADERS}, now=clock.now,
                    clock=clock.time, rng=random.Random(scenario), workers=1)

@@ -25,13 +25,14 @@ from collections import Counter
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
-from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence, TypeVar
+from typing import Any, Callable, Collection, Iterator, Mapping, Protocol, Sequence, TypeVar
 
 from . import prompts
 from .config import LEADER_TITLES, LEADERS, ConstitutionConfig, Quarter, SenateError
 from .ledger import Ballot, Bill, Ledger, LedgerError, Midterms, Score, Seat, SessionRecord, Veto, stamp
-from .providers import ProviderError, clean, one_line
-from .whip import ROUNDING, Bench, ModelCard, Roster, Whip, merit_order
+from .providers import ProviderError, Reply, clean, one_line
+from .scout import Get
+from .whip import ROUNDING, Bench, Host, ModelCard, Roster, Whip, host_of, merit_order
 
 T = TypeVar("T")
 
@@ -51,17 +52,20 @@ WITHHELD = "[name withheld]"
 class Floor(Protocol):
     """The senators' line to the outside."""
 
+    hosts: Mapping[str, Host]
+    router: Host
+
     def missing(self) -> str: ...
-    def models(self) -> Sequence[Mapping[str, Any]]: ...
-    def requests_left(self) -> int | None: ...
+    def open(self, calls: Mapping[str, int]) -> tuple[dict[str, str], list[str]]: ...
     def complete(self, card: ModelCard, system: str, user: str, *, json_reply: bool = False) -> str: ...
+    def readiness(self) -> dict[str, str]: ...
 
 
 class Leader(Protocol):
     """A frontier model: Speaker for a quarter, justice otherwise."""
 
     def missing(self) -> str: ...
-    def complete(self, system: str, user: str, *, court: bool = False) -> str: ...
+    def complete(self, system: str, user: str, *, court: bool = False) -> Reply: ...
 
 
 class Malformed(ValueError):
@@ -148,6 +152,7 @@ class Opinion:
     justice: str  # a model id, or a leader's title
     vote: str
     opinion: str
+    model: str = ""  # the exact model that wrote it
 
 
 def parse_opinion(reply: str, justice: str, reviewed: Sequence[str]) -> Opinion:
@@ -156,7 +161,7 @@ def parse_opinion(reply: str, justice: str, reviewed: Sequence[str]) -> Opinion:
         raise Malformed(f'"vote" must be one of the bills under review: {", ".join(sorted(reviewed))}')
     if not isinstance(data.get("opinion"), str) or not data["opinion"].strip():
         raise Malformed('"opinion" must give your reasons')
-    return Opinion(justice, data["vote"], clean(data["opinion"]))
+    return Opinion(justice, data["vote"], clean(data["opinion"]), justice)
 
 
 def split_ruling(text: str) -> tuple[str, str]:
@@ -252,11 +257,21 @@ class Court:
 
 
 @dataclass(frozen=True)
+class Duty:
+    """Who did one of the Speaker's duties."""
+
+    leader: str  # the leader's title
+    model: str  # the exact model that did it
+
+
+@dataclass(frozen=True)
 class Outcome:
     question: str
     quarter: str
     speaker: str  # the leader who was in the chair at the end, or "none"
     docket: Docket
+    framed_by: Duty | None  # None if no leader could be reached, as with the next one
+    written_by: Duty | None
     senators: tuple[str, ...]
     quorum: int  # how many seats must answer
     bills: tuple[Bill, ...]
@@ -293,10 +308,12 @@ class Outcome:
             "veto_until": stamp(self.veto_until) if self.veto_until else None,
             "next_question_signs_it": self.next_question_signs_it,
             "speaker": self.speaker,
+            "written_by": self.written_by.model if self.written_by else None,
             "floor_vote": [{"author": author[label], "first_choices": self.tally.first_choices[label],
                             "points": self.tally.points[label]} for label in self.tally.order],
             "court": {"reviewed": [author[label] for label in self.court.reviewed],
                       "votes": {opinion.justice: author[opinion.vote] for opinion in self.court.opinions},
+                      "models": {opinion.justice: opinion.model for opinion in self.court.opinions},
                       "recused": list(self.court.recused)} if self.court else None,
             "midterms": asdict(self.midterms) if self.midterms else None,
             "warnings": list(self.warnings),
@@ -328,33 +345,51 @@ class Desk:
 
     senator: Seat
     voice: Seat  # the senator, or the stand-in that speaks for it
+    draft: str = ""  # its bill, before it gets a label
     bill: Bill | None = None
+    ballot: Ballot | None = None
     answered: bool = True  # when it was last asked
     recallable: bool = True  # whether it could help to ask the senator again in this round
-    gone: bool = False  # the senator's endpoint was withdrawn, so it will not answer in any round
+    gone: bool = False  # the senator's endpoint was withdrawn or is dead, so it will not answer in any round
 
 
 # -------------------------------------------------------------------- one session
 
 
 class Session:
+    """``closed`` names the hosts that cannot be used in this session."""
+
     def __init__(self, chamber: Chamber, roster: Roster, question: str, context: str, now: datetime,
-                 progress: Callable[[str], None]):
+                 progress: Callable[[str], None], closed: Collection[str] = ()):
         self.config = chamber.config
         self.chamber = chamber
         self.roster = roster
         self.question = question
         self.context = context
         self.now = now
-        self.progress = progress
-        self.desks = [Desk(seat, seat) for seat in roster.active]
-        self.bench = Bench(roster)
+        self._report = progress
+        # Those who did not answer their latest call are asked last: the bench speaks for them if it can.
+        self.silent = chamber.ledger.silent_models(now)
+        self.desks = [Desk(seat, seat, answered=seat.model_id not in self.silent) for seat in roster.active]
+        self.bench = Bench(roster, self.silent)
         self.warnings = list(roster.warnings)
-        self.absent: set[str] = set()  # leaders who failed once in this session
-        self.floor_closed = False  # set when no senator can be reached any more
+        self.absent: dict[str, str] = {}  # leaders who failed once in this session, and why
+        self.closed = set(closed)
         self.speaker = ""
+        # What the page shows, besides the desks
+        self.stage = "docket"  # then bills, vote, court, ruling and done
+        self.log: list[tuple[int, str]] = []  # seconds since the start, and what happened then
+        self.docket: Docket | None = None
+        self.framed_by: Duty | None = None
+        self.written_by: Duty | None = None
+        self.court: Court | None = None  # its opinions as they come in
+        self.sitting: tuple[str, ...] = ()  # the justices who have been called
 
     # ---- plumbing
+
+    def progress(self, text: str) -> None:
+        self.log.append((int((self.chamber.now() - self.now).total_seconds()), text))
+        self._report(text)
 
     def key(self) -> str:
         """A key for the fences of one prompt. The next prompt gets another, because a model that has read this one
@@ -415,17 +450,26 @@ class Session:
                                                  json_reply=json_reply))
 
     def ask_leader(self, name: str, system: str, user: str, parse: Callable[[str], T], *,
-                   court: bool = False) -> T | None:
-        """The leader's answer, or None. A leader who fails once is absent for the rest of the session."""
-        leader = self.chamber.leaders[name]
+                   court: bool = False) -> tuple[T, str] | None:
+        """The leader's answer and the model that gave it, or None. A leader who fails once is absent for the rest of
+        the session."""
+        leader, model = self.chamber.leaders[name], ""
+
+        def ask(prompt: str) -> str:
+            nonlocal model
+            reply = leader.complete(system, prompt, court=court)
+            model = reply.model
+            if reply.note and reply.note not in self.warnings:
+                self.warn(reply.note)
+            return clean(reply.text)
+
         try:
             missing = leader.missing()
             if missing:
                 raise ProviderError("account", missing)
-            return self.insist(LEADER_TITLES[name], lambda prompt: clean(leader.complete(system, prompt, court=court)),
-                               user, parse)
+            return self.insist(LEADER_TITLES[name], ask, user, parse), model
         except (ProviderError, Malformed) as exc:
-            self.absent.add(name)
+            self.absent[name] = str(exc)
             self.warn(f"{LEADER_TITLES[name]} is absent: {exc}")
             return None
 
@@ -433,9 +477,9 @@ class Session:
         """Who may speak for this desk, in order: whoever did so last, then the bench, then its senator once more."""
         if desk.answered:
             yield desk.voice
-        while stand_in := self.bench.promote(desk.senator):
+        while stand_in := self.bench.promote(desk.senator, self.closed):
             yield stand_in
-        if desk.recallable and self.bench.recall(desk.senator):
+        if desk.recallable and host_of(desk.senator.model_id) not in self.closed and self.bench.recall(desk.senator):
             yield desk.senator
 
     def hear(self, desk: Desk, ask: Callable[[Seat], T]) -> T | None:
@@ -445,22 +489,29 @@ class Session:
         """
         desk.recallable = not desk.gone
         for seat in self.voices(desk):
-            if self.floor_closed:
-                break
+            host = host_of(seat.model_id)
+            if host in self.closed:
+                continue
             try:
                 answer = ask(seat)
             except ProviderError as exc:
                 self.warn(f"{seat.model_id} did not answer: {exc}")
                 if exc.kind == "account":
-                    self.floor_closed = True
+                    self.closed.add(host)
+                if exc.kind in ("gone", "silent", "timeout"):
+                    with contextlib.suppress(LedgerError):
+                        self.chamber.ledger.mark_silent(seat.model_id, self.chamber.now())
                 if exc.kind == "gone":
                     with contextlib.suppress(LedgerError):
-                        self.chamber.ledger.expire_models()
+                        self.chamber.ledger.expire_models(host)
                 if seat == desk.senator and exc.kind not in ("busy", "timeout"):
-                    desk.recallable, desk.gone = False, exc.kind == "gone"
+                    desk.recallable, desk.gone = False, exc.kind in ("gone", "silent")
                 if exc.kind == "timeout":
                     break
             else:
+                if seat.model_id in self.silent:
+                    with contextlib.suppress(LedgerError):
+                        self.chamber.ledger.mark_silent(seat.model_id, None)
                 if seat != desk.voice:
                     self.progress(f"{seat.model_id} speaks for the seat of {desk.senator.model_id} in this session")
                 desk.voice, desk.answered = seat, True
@@ -476,7 +527,8 @@ class Session:
     # ---- the stages
 
     def run(self) -> Outcome:
-        docket = self.frame()
+        docket, framed_by = self.frame()
+        self.docket, self.framed_by = docket, framed_by
         brief = prompts.docket(docket.question, docket.criteria, self.context)
         self.propose(brief)
         # In the order of merit, which decides between bills that tie.
@@ -497,12 +549,16 @@ class Session:
         decision = describe(decided_by, enacted, tally, court)
         if decided_by in ("plurality", "nobody"):
             self.warn(decision)
-        ruling, dissent = "", ""
+        (ruling, dissent), written_by = ("", ""), None
         if enacted:  # the vote is over, so the bill is quoted whole, and with whatever name it mentions
             winner = next(desk.bill.body for desk in self.desks if desk.bill and desk.bill.label == enacted)
-            ruling, dissent = self.write_up(brief, enacted, winner, decision, ballots, court)
+            self.stage = "ruling"
+            (ruling, dissent), written_by = self.write_up(brief, enacted, winner, decision, ballots, court)
+            self.written_by = written_by
+        self.stage = "done"
         return Outcome(
-            question=self.question, quarter=str(Quarter.of(self.now)), docket=docket,
+            question=self.question, quarter=str(Quarter.of(self.now)), docket=docket, framed_by=framed_by,
+            written_by=written_by,
             speaker=LEADER_TITLES.get(self.speaker, "none"), quorum=quorum,
             senators=tuple(desk.senator.model_id for desk in self.desks),
             bills=tuple(sorted((desk.bill for desk in self.desks if desk.bill), key=lambda bill: int(bill.label[5:]))),
@@ -511,7 +567,7 @@ class Session:
             stand_ins={desk.senator.model_id: desk.voice.model_id for desk in self.desks if desk.voice != desk.senator})
 
     def ask_speaker(self, first: str, duty: str, system: str, user: str, parse: Callable[[str], T], *,
-                    court: bool = False) -> T | None:
+                    court: bool = False) -> tuple[T, Duty] | None:
         """Ask this leader to do a Speaker's duty. If it is absent, the next one takes the chair. None if all are."""
         place = LEADERS.index(first)
         for name in (*LEADERS[place:], *LEADERS[:place]):
@@ -521,24 +577,26 @@ class Session:
             answer = self.ask_leader(name, system, user, parse, court=court)
             if answer:
                 self.speaker = name
-                return answer
+                return answer[0], Duty(LEADER_TITLES[name], answer[1])
         return None
 
-    def frame(self) -> Docket:
+    def frame(self) -> tuple[Docket, Duty | None]:
         docket = self.ask_speaker(self.config.speaker_for(Quarter.of(self.now)), "framing the docket", prompts.FRAME,
                                   prompts.request(self.question, self.context), parse_docket)
         if docket:
             return docket
         self.warn("No Speaker could be reached. The senators get the question as it was asked.")
-        return Docket(self.question, prompts.DEFAULT_CRITERIA)
+        return Docket(self.question, prompts.DEFAULT_CRITERIA), None
 
     def propose(self, brief: str) -> None:
+        self.stage = "bills"
         self.progress(f"{len(self.desks)} senators are writing their bills")
         system = prompts.PROPOSE + prompts.length_limit(self.config.max_bill_chars)
 
         def draft(desk: Desk) -> str | None:
             text = self.hear(desk, lambda seat: self.ask_senator(seat, system, brief))
             if text:
+                desk.draft = text
                 self.progress(f"{desk.voice.model_id} filed a bill")
             return text
 
@@ -555,6 +613,7 @@ class Session:
 
     def vote(self, brief: str, public: Mapping[str, str]) -> list[Ballot]:
         """Every seat votes, also one that filed no bill of its own."""
+        self.stage = "vote"
         self.progress(f"Roll call on {len(public)} bills")
 
         def cast(desk: Desk, others: Sequence[str]) -> Ballot | None:
@@ -569,7 +628,7 @@ class Session:
                     self.warn(f"{seat.model_id}'s ballot was dropped: {exc}")
                     return Ballot(seat.model_id, barred=own, problem=str(exc))
 
-            ballot = self.hear(desk, ask)
+            ballot = desk.ballot = self.hear(desk, ask)
             if ballot and not ballot.problem:
                 self.progress(f"{desk.voice.model_id} voted")
             return ballot
@@ -617,6 +676,7 @@ class Session:
                 fit.append(seat)
             elif len(fit) < places:
                 recused.append(seat.model_id)
+        self.stage, self.court = "court", Court(why, reviewed, tuple(recused), ())
         self.progress(f"The Supreme Court convenes. {' '.join(why)}")
         for model_id in recused:
             self.progress(f"{model_id} is recused: its own bill is before the Court")
@@ -628,12 +688,19 @@ class Session:
                                  self.key())
         next_in_line, lock = iter(fit), threading.Lock()
 
+        def deliver(opinion: Opinion) -> Opinion:
+            self.progress(f"{opinion.justice} filed an opinion")
+            with lock:
+                self.court = replace(self.court, opinions=(*self.court.opinions, opinion))
+            return opinion
+
         def senator() -> Opinion | None:
-            while not self.floor_closed:
+            while True:
                 with lock:
-                    seat = next(next_in_line, None)
-                if seat is None:
-                    break
+                    seat = next((seat for seat in next_in_line if host_of(seat.model_id) not in self.closed), None)
+                    if seat is None:
+                        return None
+                    self.sitting += (seat.model_id,)
                 try:
                     opinion = self.insist(seat.model_id,
                                           partial(self.ask_senator, seat, prompts.REVIEW, json_reply=True), file,
@@ -641,22 +708,20 @@ class Session:
                 except (ProviderError, Malformed) as exc:
                     self.warn(f"{seat.model_id} left the Court: {exc}")
                     if isinstance(exc, ProviderError) and exc.kind == "account":
-                        self.floor_closed = True
+                        self.closed.add(host_of(seat.model_id))
                     continue
-                self.progress(f"{seat.model_id} filed an opinion")
-                return opinion
-            return None
+                return deliver(opinion)
 
         def leader(name: str) -> Opinion | None:
             read = partial(parse_opinion, justice=LEADER_TITLES[name], reviewed=reviewed)
-            opinion = self.ask_leader(name, prompts.REVIEW, file, read, court=True)
-            if opinion:
-                self.progress(f"{LEADER_TITLES[name]} filed an opinion")
-            return opinion
+            answer = self.ask_leader(name, prompts.REVIEW, file, read, court=True)
+            return deliver(replace(answer[0], model=answer[1])) if answer else None
 
         leaders = [name for name in LEADERS if name != self.speaker and name not in self.absent]
+        self.sitting = tuple(LEADER_TITLES[name] for name in leaders)
         opinions = self.together([senator] * min(places, len(fit)) + [partial(leader, name) for name in leaders])
-        return Court(why, reviewed, tuple(recused), tuple(opinion for opinion in opinions if opinion))
+        self.court = Court(why, reviewed, tuple(recused), tuple(opinion for opinion in opinions if opinion))
+        return self.court
 
     def verdict(self, court: Court) -> tuple[str, str]:
         """The Court's majority decides. On a tie, or without justices, the bill that led on the floor stands."""
@@ -666,7 +731,7 @@ class Session:
         return "court", max(court.reviewed, key=lambda label: votes[label])
 
     def write_up(self, brief: str, enacted: str, winner: str, decision: str, ballots: Sequence[Ballot],
-                 court: Court | None) -> tuple[str, str]:
+                 court: Court | None) -> tuple[tuple[str, str], Duty | None]:
         """The Speaker's text of the ruling and the dissent, or the raw material if there is no Speaker."""
         opinions = court.opinions if court else ()
         majority = [opinion.opinion for opinion in opinions if opinion.vote == enacted]
@@ -678,17 +743,17 @@ class Session:
         if self.speaker:
             request = prompts.decision(brief, winner, f"The winning bill was {enacted}. {decision}", majority, minority,
                                        notes, self.key())
-            text = self.ask_speaker(self.speaker, "writing up the ruling", prompts.WRITE_UP, request, split_ruling,
-                                    court=court is not None)
-            if text:
-                return text
+            answer = self.ask_speaker(self.speaker, "writing up the ruling", prompts.WRITE_UP, request, split_ruling,
+                                      court=court is not None)
+            if answer:
+                return answer
 
         def plain(text: str) -> str:  # the reader has not seen the labels
             return LABEL.sub(lambda match: "this answer" if match[0] == enacted else "another answer", text)
 
         corrections = "\n\n".join(["\n\n## From the justices who chose it", *map(plain, majority)]) if majority else ""
         objections = "\n".join(f"- {plain(text)}" for text in (*minority, *notes))
-        return winner + corrections, objections or "None recorded."
+        return (winner + corrections, objections or "None recorded."), None
 
 
 # -------------------------------------------------------------------- the senate
@@ -698,17 +763,18 @@ class Chamber:
     """The senate as its users see it: consult it, veto its bills, hold its midterms, ask how it stands."""
 
     def __init__(self, config: ConstitutionConfig, ledger: Ledger, floor: Floor, leaders: Mapping[str, Leader], *,
-                 now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+                 get: Get | None = None, now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
                  clock: Callable[[], float] = time.monotonic, rng: random.Random | None = None, workers: int = 64):
         self.config = config
         self.ledger = ledger
         self.floor = floor
         self.leaders = leaders
-        self.whip = Whip(config, ledger, floor.models)
+        self.whip = Whip(config, ledger, floor.router, floor.hosts, get)
         self.now = now
         self.clock = clock
         self.rng = rng or random.Random()
         self.workers = workers
+        self.session: Session | None = None  # the latest one, also while it goes on
 
     @property
     def window(self) -> timedelta:
@@ -724,31 +790,33 @@ class Chamber:
         if missing:
             raise SenateError(missing)
         now = self.now()
-        roster = self.whip.convene(now)
-        left = self.config.openrouter_daily_requests - self.ledger.requests_on(now)
-        granted = self.floor.requests_left()
-        if granted is not None:
-            left = min(left, granted)
-        if left <= 0:
-            raise SenateError("Today's OpenRouter requests are used up. The count restarts at 00:00 UTC.")
+        roster = self.whip.convene(now, progress=progress)
+        if not roster.active:
+            hosts = [host.title for host in self.floor.hosts.values() if not host.missing()]
+            raise SenateError("There is no senate to consult, because no model of "
+                              f"{' or '.join(hosts)} may hold a seat.")
+        seats = Counter(host_of(seat.model_id) for seat in roster.active)
+        closed, cautions = self.floor.open({name: 2 * seats[name] for name, host in self.floor.hosts.items()
+                                            if not host.missing()})
+        if not {host_of(seat.model_id) for seat in (*roster.active, *roster.bench)} - closed.keys():
+            raise SenateError(f"No senator can be reached: {'; '.join(closed.values())}")
 
         self.ledger.pocket_sign(now, self.window, new_query=self.config.pocket_sign_on_next_query)
         midterms = None
         if self.ledger.midterms_due(Quarter.of(now)):
-            midterms = self.whip.hold_midterms(now)
-            roster = self.whip.convene(now)
-        if not roster.active:
-            raise SenateError("OpenRouter lists no model that may hold a seat, so there is no senate to consult.")
-        session = Session(self, roster, question, context, now, progress)
-        needed = 2 * len(roster.active)
-        if left < needed:
-            session.warn(f"Only {left} OpenRouter requests are left for today, and a session needs at least {needed}.")
+            midterms, scouted = self.whip.hold_midterms(now, progress=progress)
+            roster = replace(self.whip.convene(now), warnings=scouted.warnings)
+        session = self.session = Session(self, roster, question, context, now, progress, closed)
+        for text in (*(f"{self.floor.hosts[name].title}'s senators are out for this session: {reason}"
+                       for name, reason in closed.items()), *cautions):
+            session.warn(text)
         with self.ledger.in_session(question, now):
             return self.record(session, replace(session.run(), midterms=midterms))
 
     def record(self, session: Session, outcome: Outcome) -> Outcome:
         details = {name: value for name, value in asdict(outcome).items()
-                   if name in ("docket", "senators", "quorum", "stand_ins", "tally", "court", "decision", "warnings")}
+                   if name in ("docket", "framed_by", "written_by", "senators", "quorum", "stand_ins", "tally", "court",
+                               "decision", "warnings")}
         enacted_at = self.now()
         try:
             bill_id = self.ledger.record_session(SessionRecord(
@@ -781,9 +849,8 @@ class Chamber:
     def midterms(self, *, again: bool = False) -> Midterms | None:
         """Hold this quarter's midterms now. None if they were already held and ``again`` is not set."""
         now = self.now()
-        self.whip.convene(now)
         self.ledger.pocket_sign(now, self.window)
-        return self.whip.hold_midterms(now, again=again)
+        return self.whip.hold_midterms(now, again=again)[0]
 
     def status(self) -> dict[str, Any]:
         """How the senate stands, as plain JSON. Reads the ledger and this machine, and calls no model."""
@@ -798,7 +865,7 @@ class Chamber:
             "quarter": str(quarter),
             "speaker": LEADER_TITLES[self.config.speaker_for(quarter)],
             "leaders": {LEADER_TITLES[name]: self.leaders[name].missing() or "ready" for name in LEADERS},
-            "floor": self.floor.missing() or "ready",
+            "hosts": self.floor.readiness(),
             "senators": [asdict(scores.get(seat.model_id, Score(seat.model_id))) for seat in active],
             "bench": [seat.model_id for seat in seats if seat.status == "bench"],
             "unfinished_sessions": [{**session, "question": one_line(session["question"])}
@@ -813,6 +880,5 @@ class Chamber:
             "last_midterms": asdict(last) if last else None,
             "midterms_due": self.ledger.midterms_due(quarter),
             "next_quarter": stamp(quarter.next_start()),
-            "openrouter_requests_today": self.ledger.requests_on(now),
             "ledger": self.ledger.path,
         }

@@ -25,14 +25,35 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .config import Quarter, SenateError
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+
+# What version 2 added. A ledger of version 1 gets it when it is opened.
+SINCE_VERSION_1 = """
+ALTER TABLE cached_models ADD COLUMN host TEXT NOT NULL DEFAULT 'openrouter';
+
+CREATE TABLE rankings (
+    source      TEXT PRIMARY KEY,
+    names       TEXT NOT NULL,              -- the models as they are called there, best first, as JSON
+    fetched_at  TEXT NOT NULL
+);
+
+CREATE TABLE spending (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    host        TEXT NOT NULL,
+    model_id    TEXT NOT NULL,
+    called_at   REAL NOT NULL,              -- seconds since the epoch
+    dollars     REAL NOT NULL,              -- the most that the call can cost, until its real cost is known
+    settled     INTEGER NOT NULL
+);
+CREATE INDEX spending_by_time ON spending (host, called_at);
+"""
 
 SCHEMA = """
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
 CREATE TABLE cached_models (
     model_id    TEXT PRIMARY KEY,
-    payload     TEXT NOT NULL,              -- the model's entry in OpenRouter's catalogue, as JSON
+    payload     TEXT NOT NULL,              -- the model's entry in its host's catalogue, as JSON
     fetched_at  TEXT NOT NULL
 );
 
@@ -133,10 +154,18 @@ SELECT senator,
        sum(surviving) + 2 * sum(vindicated) - 2 * sum(vetoed) - 2 * sum(yea) AS score
   FROM facts
  GROUP BY senator;
-"""
+""" + SINCE_VERSION_1
 
 
 SESSION_IN = "session in process "  # the key of a note in ``meta``
+SILENT = "silent model "  # as above
+OPENROUTER = "openrouter"
+SPENDING_DAYS = 31  # no month is longer, so a cap on any 31 days holds for every month, whenever it begins
+
+
+def _of(host: str, name: str) -> str:
+    """The key of a host's entry in ``meta``. OpenRouter's have no prefix, because version 1 knew no other host."""
+    return name if host == OPENROUTER else f"{host} {name}"
 
 
 class LedgerError(SenateError):
@@ -201,6 +230,8 @@ class Swap:
     unseated: str
     score: int
     seated: str
+    why: str = "merit"  # or "succession", if its own lab has a better model now
+    standing: str = ""  # what the rankings say about the model that gained the seat
 
 
 @dataclass(frozen=True)
@@ -273,10 +304,13 @@ class Ledger:
                     raise LedgerError(f"{self.path} is an SQLite database, but not a senate ledger")
                 for statement in _statements(SCHEMA):
                     db.execute(statement)
-                db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 self._set_meta(db, "kind", kind)
+            elif version == 1:
+                for statement in _statements(SINCE_VERSION_1):
+                    db.execute(statement)
             elif version != SCHEMA_VERSION:
                 raise LedgerError(f"{self.path} has ledger version {version}; this package reads {SCHEMA_VERSION}")
+            db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             found = self._get_meta("kind")
             if found != kind:
                 raise LedgerError(f"{self.path} is a {found} ledger. Dry runs and live sessions must not share one: "
@@ -320,55 +354,109 @@ class Ledger:
         db.execute("INSERT INTO meta VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
                    (key, value))
 
-    # ---------------------------------------------------------------- the model catalogue and request pacing
+    def note(self, key: str) -> str:
+        """A short note that has to outlive this process. Empty if there is none."""
+        return self._get_meta(key) or ""
 
-    def cache_models(self, models: Sequence[Mapping[str, Any]], fetched_at: datetime) -> None:
+    def take_note(self, key: str, value: str) -> None:
         with self._transaction() as db:
-            db.execute("DELETE FROM cached_models")
-            db.executemany("INSERT OR REPLACE INTO cached_models VALUES (?, ?, ?)",
-                           [(model["id"], json.dumps(model), stamp(fetched_at)) for model in models])
-            self._set_meta(db, "models_outdated", "")
+            self._set_meta(db, key, value)
 
-    def cached_models(self) -> tuple[list[dict[str, Any]], datetime | None]:
-        rows = self._rows("SELECT payload, fetched_at FROM cached_models")
+    # ---------------------------------------------------------------- catalogues and rankings
+
+    def cache_models(self, models: Sequence[Mapping[str, Any]], fetched_at: datetime, host: str = OPENROUTER) -> None:
+        with self._transaction() as db:
+            db.execute("DELETE FROM cached_models WHERE host = ?", (host,))
+            db.executemany("INSERT OR REPLACE INTO cached_models VALUES (?, ?, ?, ?)",
+                           [(model["id"], json.dumps(model), stamp(fetched_at), host) for model in models])
+            self._set_meta(db, _of(host, "models_outdated"), "")
+
+    def cached_models(self, host: str = OPENROUTER) -> tuple[list[dict[str, Any]], datetime | None]:
+        rows = self._rows("SELECT payload, fetched_at FROM cached_models WHERE host = ?", (host,))
         if not rows:
             return [], None
         return [json.loads(row["payload"]) for row in rows], datetime.fromisoformat(rows[0]["fetched_at"])
 
-    def expire_models(self) -> None:
+    def expire_models(self, host: str = OPENROUTER) -> None:
         """Have the next session fetch the list again. The old one stays as a fallback."""
         with self._transaction() as db:
-            self._set_meta(db, "models_outdated", "yes")
+            self._set_meta(db, _of(host, "models_outdated"), "yes")
 
-    def models_outdated(self) -> bool:
-        return bool(self._get_meta("models_outdated"))
+    def models_outdated(self, host: str = OPENROUTER) -> bool:
+        return bool(self._get_meta(_of(host, "models_outdated")))
 
-    # The pace and the count live here, not in the process, because OpenRouter's limits belong to the account: a CLI
-    # call and the MCP servers of several apps all draw on them. Times are in seconds since the epoch.
-
-    def book_slot(self, now: float, spacing: float) -> float:
-        """Reserve the next slot for a call to OpenRouter, and return its start."""
+    def cache_ranking(self, source: str, names: Sequence[str], fetched_at: datetime) -> None:
         with self._transaction() as db:
-            booked = self.booked_until()
+            db.execute("INSERT OR REPLACE INTO rankings VALUES (?, ?, ?)",
+                       (source, json.dumps(names), stamp(fetched_at)))
+
+    def rankings(self) -> dict[str, tuple[list[str], datetime]]:
+        """The rankings as they were last read."""
+        return {row["source"]: (json.loads(row["names"]), datetime.fromisoformat(row["fetched_at"]))
+                for row in self._rows("SELECT * FROM rankings")}
+
+    def mark_silent(self, model_id: str, moment: datetime | None) -> None:
+        """Remember when this model last failed to answer at all, or with None, that it is back."""
+        with self._transaction() as db:
+            db.execute("DELETE FROM meta WHERE key = ?", (SILENT + model_id,))
+            if moment:
+                self._set_meta(db, SILENT + model_id, stamp(moment))
+
+    def silent_models(self, now: datetime) -> set[str]:
+        """The models that did not answer their latest call, if that was in the last 24 hours."""
+        return {row["key"].removeprefix(SILENT) for row in self._rows("SELECT * FROM meta WHERE key LIKE ?",
+                                                                      (f"{SILENT}%",))
+                if now - datetime.fromisoformat(row["value"]) < timedelta(days=1)}
+
+    # ---------------------------------------------------------------- pace, count and cost of the calls
+
+    # These live here, not in the process, because the limits belong to the user's accounts: a CLI call and the MCP
+    # servers of several apps all draw on them. Times are in seconds since the epoch.
+
+    def book_slot(self, now: float, spacing: float, host: str = OPENROUTER) -> float:
+        """Reserve the next slot for a call to this host, and return its start."""
+        with self._transaction() as db:
+            booked = self.booked_until(host)
             if booked - now > 60 + 100 * spacing:  # no queue is that long: the clock was set back
                 booked = now
             slot = max(now, booked)
-            self._set_meta(db, "next_request_at", repr(slot + spacing))
+            self._set_meta(db, _of(host, "next_request_at"), repr(slot + spacing))
         return slot
 
-    def booked_until(self) -> float:
+    def booked_until(self, host: str = OPENROUTER) -> float:
         """The start of the next free slot."""
-        return float(self._get_meta("next_request_at") or 0)
+        return float(self._get_meta(_of(host, "next_request_at")) or 0)
 
-    def hold_requests(self, until: float) -> None:
-        """Pause every call until then: OpenRouter says that the account has used up the current minute."""
+    def hold_requests(self, until: float, host: str = OPENROUTER) -> None:
+        """Pause every call until then: the host says that the account has used up the current minute."""
         with self._transaction() as db:
-            self._set_meta(db, "next_request_at", repr(max(self.booked_until(), until)))
-            self._set_meta(db, "held_until", repr(until))
+            self._set_meta(db, _of(host, "next_request_at"), repr(max(self.booked_until(host), until)))
+            self._set_meta(db, _of(host, "held_until"), repr(until))
 
-    def held_until(self) -> float:
+    def held_until(self, host: str = OPENROUTER) -> float:
         """The end of the latest pause. A slot before it is void, even if it was booked before the pause began."""
-        return float(self._get_meta("held_until") or 0)
+        return float(self._get_meta(_of(host, "held_until")) or 0)
+
+    def reserve(self, host: str, model_id: str, dollars: float, now: float, cap: float) -> int | None:
+        """Book the most that a call can cost, before it is made. None if that could take the spending of the last
+        ``SPENDING_DAYS`` days over the cap. Whatever happens to the call, and to this process, the sum stays below."""
+        with self._transaction() as db:
+            if self.spent(host, now) + dollars > cap:
+                return None
+            return db.execute("INSERT INTO spending (host, model_id, called_at, dollars, settled) "
+                              "VALUES (?, ?, ?, ?, 0)", (host, model_id, now, dollars)).lastrowid
+
+    def settle(self, reservation: int, dollars: float) -> None:
+        """Replace a reservation by what the call really cost."""
+        with self._transaction() as db:
+            db.execute("UPDATE spending SET dollars = ?, settled = 1 WHERE id = ?", (dollars, reservation))
+
+    def spent(self, host: str, now: float) -> float:
+        """What this host's calls cost in the last ``SPENDING_DAYS`` days, with every open reservation. A call that
+        seems to lie in the future counts too: the clock was set back."""
+        rows = self._rows("SELECT coalesce(sum(dollars), 0) FROM spending WHERE host = ? AND called_at > ?",
+                          (host, now - SPENDING_DAYS * 24 * 3600))
+        return rows[0][0]
 
     def count_request(self, now: float, daily_limit: int) -> bool:
         """Count a call that is about to start. False if the day's requests are spent."""
@@ -404,9 +492,9 @@ class Ledger:
     def midterms_due(self, quarter: Quarter) -> bool:
         """Due once in every quarter after the one of the first session."""
         first = self._rows("SELECT quarter FROM sessions ORDER BY id LIMIT 1")
-        return bool(first) and Quarter.parse(first[0][0]) < quarter and not self._held_in(quarter)
+        return bool(first) and Quarter.parse(first[0][0]) < quarter and not self.held_in(quarter)
 
-    def _held_in(self, quarter: Quarter) -> bool:
+    def held_in(self, quarter: Quarter) -> bool:
         return bool(self._rows("SELECT 1 FROM midterm_history WHERE quarter = ?", (str(quarter),)))
 
     def hold_midterms(self, elect: Callable[[list[Seat], dict[str, Score]], tuple[Sequence[Seat], Sequence[Swap]]],
@@ -414,7 +502,7 @@ class Ledger:
         """Run ``elect`` on the roster and the scores. Returns None if this quarter's midterms were already held, so
         two sessions that open a quarter together cannot both unseat senators."""
         with self._transaction() as db:
-            if self._held_in(quarter) and not again:
+            if self.held_in(quarter) and not again:
                 return None
             seats, swaps = elect(self.seats(), self.scores())
             self._write_seats(db, seats)

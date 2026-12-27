@@ -26,11 +26,17 @@ DEFAULT_ROTATION = {"Q1": "chatgpt", "Q2": "claude", "Q3": "gemini", "Q4": "chat
 
 # These labs hold the Speaker's chair and Court seats, so they never sit on the floor, whatever the file says.
 FRONTIER_LABS = frozenset({"openai", "google", "anthropic"})
-# Labs that publish under two OpenRouter prefixes. One family gets one seat.
-DEFAULT_ORG_ALIASES = {"meta-llama": "meta", "bytedance-seed": "bytedance"}
+# Labs that go by another prefix at one of the hosts. One family gets one seat.
+DEFAULT_ORG_ALIASES = {
+    "meta-llama": "meta", "bytedance-seed": "bytedance",
+    "minimaxai": "minimax", "stepfun-ai": "stepfun", "deepseek-ai": "deepseek", "perplexity-ai": "perplexity",  # NVIDIA
+    "alibaba": "qwen", "mistral": "mistralai", "zai": "z-ai", "particle": "particle-ai", "spacexai": "x-ai"}  # Vercel
 
-# OpenRouter allows 20 requests a minute on ":free" models: one every 3 seconds.
-MIN_SPACING_SECONDS = 60 / 20
+CLAUDE_ROUTES = ("auto", "login", "api")
+HOSTS = ("openrouter", "nvidia", "vercel")
+# The fewest seconds between two calls. OpenRouter allows 20 requests a minute on ":free" models, and NVIDIA 40.
+MIN_SPACING_SECONDS = {"openrouter": 60 / 20, "nvidia": 60 / 40, "vercel": 0}
+VERCEL_CREDIT = 5.0  # US dollars that Vercel gives away each month
 LONGEST = 1_000_000  # the limit of every duration, in hours or seconds. Dates and timers overflow far beyond it.
 
 
@@ -91,10 +97,20 @@ class ConstitutionConfig:
     micro_budget_models: tuple[str, ...] = ("tencent/hy4-flash", "amazon/ergo-1.0")
     max_cost_per_1m_tokens: float = 0.10  # US dollars, on the average of the input and the output price
 
-    # OpenRouter pacing
+    # The senators' hosts. Each is used if its key is set. If two offer the same model, the first one gets the seat.
+    hosts: tuple[str, ...] = HOSTS
     openrouter_spacing_seconds: float = 3.5
     openrouter_daily_requests: int = 1000
+    nvidia_spacing_seconds: float = 2.0
+    vercel_spacing_seconds: float = 1.0
+    vercel_cap_dollars: float = VERCEL_CREDIT  # for any 31 days. It can be lowered, but not raised
+    vercel_max_cost_per_1m_tokens: float = 0.75  # so that the credit lasts; an average, as above
     model_cache_hours: float = 24.0
+
+    # The scout: how much each ranking counts. One with weight 0 is not read.
+    arena_weight: float = 1.0
+    openrouter_weight: float = 0.5  # it ranks models by use, not by quality
+    metr_weight: float = 1.0
 
     # Calls
     senator_timeout_seconds: float = 240.0
@@ -113,14 +129,18 @@ class ConstitutionConfig:
 
     # Midterms
     midterm_seats: int = 2
+    midterm_successions: bool = True  # a lab's seat passes to its other model if the rankings place that one higher
 
     # Frontier leaders
     chatgpt_command: str = "codex"
     chatgpt_model: str = ""  # empty: the Codex CLI's default
     gemini_command: str = "agy"
     gemini_model: str = "gemini-4-neon-high"  # always named, because agy would reuse its last model, even a Claude
-    claude_model: str = "claude-sonnet-4-6"
-    claude_court_model: str = "claude-opus-4-6"
+    gemini_colab_model: str = ""  # for google.colab.ai, such as "google/gemini-3.8-flash". Empty: Colab's default
+    claude_model: str = "claude-sonnet-5-6"
+    claude_court_model: str = "claude-opus-5-6"
+    claude_route: str = "auto"  # login: the claude command on your plan. api: ANTHROPIC_API_KEY. auto: login, else api
+    claude_command: str = "claude"
 
     db_path: str = DEFAULT_DB_PATH
 
@@ -140,22 +160,37 @@ class ConstitutionConfig:
         for name in ("quorum", "supermajority"):
             _require(0 < getattr(self, name) <= 1, f"{name}: must be above 0 and at most 1")
         _require(self.supermajority > 0.5, "supermajority: must be above 0.5, or two bills could both hold one")
-        _require(self.openrouter_spacing_seconds >= MIN_SPACING_SECONDS,
-                 f"openrouter_spacing_seconds: must be at least {MIN_SPACING_SECONDS:g}, because OpenRouter allows "
-                 "20 requests a minute on :free models")
+        _require(self.claude_route in CLAUDE_ROUTES, f"claude_route: {self.claude_route!r} is not one of "
+                                                     f"{', '.join(CLAUDE_ROUTES)}")
+        for host in self.hosts:
+            _require(host in HOSTS, f"hosts: {host!r} is not one of {', '.join(HOSTS)}")
+        _require(self.hosts and len(set(self.hosts)) == len(self.hosts), "hosts: name at least one, and none twice")
+        for host, least in MIN_SPACING_SECONDS.items():
+            _require(self.spacing(host) >= least, f"{host}_spacing_seconds: must be at least {least:g}, because of the "
+                                                  "host's limit for a minute")
+        _require(0 <= self.vercel_cap_dollars <= VERCEL_CREDIT, f"vercel_cap_dollars: must be between 0 and "
+                                                                f"{VERCEL_CREDIT:g}, the credit that Vercel gives away")
         for name in ("max_seats", "openrouter_daily_requests", "senator_max_tokens", "leader_max_tokens",
                      "max_bill_chars", "merit_justices"):
             _require(getattr(self, name) >= 1, f"{name}: must be at least 1")
         for name in ("model_cache_hours", "senator_timeout_seconds", "leader_timeout_seconds"):
             _require(getattr(self, name) > 0, f"{name}: must be above 0")
-        for name in ("ballot_reprompts", "midterm_seats", "pocket_sign_hours", "max_cost_per_1m_tokens"):
+        for name in ("ballot_reprompts", "midterm_seats", "pocket_sign_hours", "max_cost_per_1m_tokens",
+                     "vercel_max_cost_per_1m_tokens", "arena_weight", "openrouter_weight", "metr_weight"):
             _require(getattr(self, name) >= 0, f"{name}: must not be negative")
         for name in ("model_cache_hours", "pocket_sign_hours", "senator_timeout_seconds", "leader_timeout_seconds",
-                     "openrouter_spacing_seconds"):
+                     "openrouter_spacing_seconds", "nvidia_spacing_seconds", "vercel_spacing_seconds"):
             _require(getattr(self, name) <= LONGEST, f"{name}: must be at most {LONGEST}")
 
     def speaker_for(self, quarter: Quarter) -> str:
         return self.speaker_rotation[quarter.key]
+
+    def spacing(self, host: str) -> float:
+        return getattr(self, f"{host}_spacing_seconds")
+
+    @property
+    def ranking_weights(self) -> dict[str, float]:
+        return {"arena": self.arena_weight, "openrouter": self.openrouter_weight, "metr": self.metr_weight}
 
 
 def _require(condition: object, message: str) -> None:

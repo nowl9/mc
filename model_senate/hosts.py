@@ -1,0 +1,390 @@
+"""More hosts for the senators, next to OpenRouter.
+
+* NVIDIA, with ``NVIDIA_API_KEY``: free, but only for testing and evaluation.
+* Vercel, with ``AI_GATEWAY_API_KEY``: $5 of free credit a month, under a hard cap. Before a call is made, the most that
+  it can cost is booked in the ledger, and a call that could take the last 31 days over the cap is not made.
+
+Both offer other labs' models than OpenRouter does for free. ``describe`` tells whether a model is a general one: it
+returns the entry of the same model in OpenRouter's catalogue.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Any, Callable, Mapping
+
+from .config import ConstitutionConfig
+from .ledger import OPENROUTER, SPENDING_DAYS, Ledger
+from .providers import Host, OpenRouter, ProviderError, send
+from .whip import ModelCard, Pacer, dearest_rates
+
+Describe = Callable[[str], Mapping[str, Any] | None]
+
+TEXT = {"input_modalities": ["text"], "output_modalities": ["text"]}
+FREE = {"prompt": "0", "completion": "0"}
+
+
+class Nvidia(Host):
+    """NVIDIA's trial API. Its catalogue tells which models have a free endpoint, and what their endpoints accept. The
+    free endpoints of popular models are often overloaded and then stay silent, so the replies are streamed: a model
+    that has not begun after two minutes will not."""
+
+    name, title, API = "nvidia", "NVIDIA", "https://integrate.api.nvidia.com/v1"
+    KEY, KEYS_AT = "NVIDIA_API_KEY", "https://build.nvidia.com/settings/api-keys"
+    CATALOGUE, SHELF = "https://api.ngc.nvidia.com/v2", "qc69jvmznzxy"
+    SILENCE = 120.0
+
+    def __init__(self, *args: Any, **options: Any):
+        super().__init__(*args, **options)
+        self._struck: dict[int, set[str]] = {}  # HTTP status -> the models that got it in this session
+
+    def models(self, describe: Describe) -> list[dict[str, Any]]:
+        listed = {self._plain(model["id"]): model["id"] for model in self._fetch(f"{self.API}/models")["data"]}
+        query = urllib.parse.urlencode({"q": json.dumps({"query": f"orgName:{self.SHELF}", "page": 0,
+                                                         "pageSize": 1000})})
+        found = self._fetch(f"{self.CATALOGUE}/search/catalog/resources/ENDPOINT?{query}")
+        shelf = next(group["resources"] for group in found["results"] if group["groupValue"] == "ENDPOINT")
+        offers = []
+        for resource in shelf:
+            labels = {label["key"]: label["unresolvedValues"] for label in resource["labels"]}
+            model_id = listed.get(self._plain(f"{(labels.get('publisher') or [''])[0]}/{resource['name']}"))
+            if not model_id or "nim_type_preview" not in labels.get("general", ()):  # it has no free endpoint
+                continue
+            twin = describe(model_id)
+            if twin is not None:
+                offers.append((model_id, resource["name"], twin))
+        with ThreadPoolExecutor(8) as pool:
+            return list(pool.map(lambda offer: self._entry(*offer), offers))
+
+    @staticmethod
+    def _plain(model_id: str) -> str:
+        """The API's ``kimi-k3.1-pro`` is ``kimi-k3_1-pro`` in the catalogue, and ``glm-5.3-flash`` is
+        ``glm-5-3-flash``."""
+        return re.sub(r"[._]", "-", model_id.lower())
+
+    def _entry(self, model_id: str, name: str, twin: Mapping[str, Any]) -> dict[str, Any]:
+        try:
+            spec = self._fetch(f"{self.CATALOGUE}/endpoints/{self.SHELF}/{urllib.parse.quote(name)}/spec")
+            about, interface = (json.loads(part) if isinstance(part, str) else part or {}
+                                for part in (spec.get("attributes"), spec.get("openAPISpec")))
+            accepted = self._properties(interface)
+        except (LookupError, OSError, ProviderError, TypeError, ValueError):  # it can be called without this, too
+            about, accepted = {}, {}
+        limits = [accepted.get("max_tokens") or {}, *((accepted.get("max_tokens") or {}).get("anyOf") or ())]
+        efforts = (accepted.get("reasoning_effort") or {}).get("enum") or ()
+        return {
+            "id": f"{model_id}@{self.name}", "name": twin.get("name") or model_id, "created": twin.get("created") or 0,
+            "context_length": (about.get("specifications") or {}).get("contextLength") or twin.get("context_length"),
+            "architecture": TEXT, "pricing": FREE, "overloaded": bool(about.get("showUnavailableBanner")),
+            "supported_parameters": ["max_tokens", *accepted, *(f"reasoning_effort={effort}" for effort in efforts)],
+            "top_provider": {"max_completion_tokens": next((limit["maximum"] for limit in limits if "maximum" in limit),
+                                                           None)}}
+
+    @staticmethod
+    def _properties(interface: Mapping[str, Any]) -> Mapping[str, Any]:
+        """The parameters of the chat call in an OpenAPI description."""
+        path = next((path for path in interface.get("paths") or {} if path.endswith("/chat/completions")), None)
+        if path is None:
+            return {}
+        node = interface["paths"][path]["post"]["requestBody"]["content"]["application/json"]["schema"]
+        for _ in range(8):
+            if "$ref" not in node:
+                break
+            place, node = node["$ref"].removeprefix("#/").split("/"), interface
+            for part in place:
+                node = node[part]
+        return node.get("properties") or {}
+
+    def _payload(self, card: ModelCard, system: str, user: str, json_reply: bool) -> dict[str, Any]:
+        payload = super()._payload(card, system, user, json_reply)
+        payload["stream"] = True
+        effort = self._config.senator_reasoning_effort
+        if f"reasoning_effort={effort}" in card.parameters:
+            payload["reasoning_effort"] = effort
+        return payload
+
+    def open(self, calls: int) -> str:
+        self._struck.clear()
+        return super().open(calls)
+
+    def _chat(self, card: ModelCard, payload: Mapping[str, Any]) -> str:
+        """These two refusals can be meant for one model only, but not if a second model gets the same."""
+        try:
+            return super()._chat(card, payload)
+        except ProviderError as exc:
+            if exc.status in (403, 429):
+                struck = self._struck.setdefault(exc.status, set())
+                struck.add(card.model_id)
+                if len(struck) > 1:
+                    raise ProviderError("account", f"NVIDIA refused two models, so it gets no more calls in this "
+                                                   f"session: {exc}") from exc
+            raise
+
+    def _parse(self, raw: bytes) -> Any:
+        """Put a streamed reply together again. An error can also arrive in the middle of it."""
+        if not re.match(rb"\s*(data|event|id)?:", raw):
+            return super()._parse(raw)
+        text, finish = [], "error"  # as long as it does not say how it ended
+        for line in raw.decode("utf-8", "replace").split("\n"):
+            data = line.strip().removeprefix("data:").strip()
+            if not line.startswith("data:") or data == "[DONE]":
+                continue
+            chunk = json.loads(data)
+            if chunk.get("error"):
+                return chunk
+            for choice in chunk.get("choices") or ():
+                text.append((choice.get("delta") or {}).get("content") or "")
+                finish = choice.get("finish_reason") or finish
+        return {"choices": [{"message": {"content": "".join(text)}, "finish_reason": finish}]}
+
+    def _failure(self, status: int, body: Mapping[str, Any] | None, raw: bytes) -> ProviderError:
+        body = body or {}
+        error = body.get("error")
+        text = self._say((error.get("message") if isinstance(error, dict) else error) or body.get("detail")
+                         or body.get("title") or raw.decode("utf-8", "replace") or f"HTTP {status}")
+        if status in (401, 403):
+            return ProviderError("account" if status == 401 else "gone", f"NVIDIA rejected {self.KEY}: {text}. A new "
+                                 "key can still need the phone check at https://build.nvidia.com, and a key expires "
+                                 "after six months")
+        if status == 402:
+            return ProviderError("account", f"NVIDIA's free credits are used up: {text}")
+        if status in (404, 410):
+            return ProviderError("gone", text)
+        if status in (400, 413, 422) and "degraded" not in text.lower():
+            return ProviderError("refused", text)
+        return ProviderError("busy", text)
+
+
+@dataclass(frozen=True)
+class Offer:
+    """Who may take the calls to a model at Vercel, and what they can charge in US dollars, all together."""
+
+    providers: tuple[str, ...]
+    prompt: float  # for a token, as is the next one
+    completion: float
+    call: float
+    private: bool  # whether all of them promise not to train on prompts
+
+
+class Vercel(Host):
+    """Vercel's AI Gateway on its free credit, which covers some of its models. The gateway passes a call on to one of
+    several providers at different prices, so it is told which ones may take it."""
+
+    name, title, API = "vercel", "Vercel", "https://ai-gateway.vercel.sh/v1"
+    KEY, KEYS_AT = "AI_GATEWAY_API_KEY", "https://vercel.com/dashboard/ai-gateway/api-keys"
+    SHOP = "https://vercel.com/ai-gateway/models"  # the only place that tells which models the free credit covers
+    COVERED = re.compile(r'"copyString":"([^"]+)"(?:(?!"copyString").)*?"availableToFreeTier":(true|false)', re.DOTALL)
+    PROVIDERS = 2  # how many of a model's providers may take a call: one can be down
+    SPENT_NOTE = "vercel refused at"  # when Vercel last said that the credit is used up
+
+    def __init__(self, *args: Any, **options: Any):
+        super().__init__(*args, **options)
+        self._offers: dict[str, Offer] = {}
+        self._limit = self._config.vercel_cap_dollars
+
+    # ---- the catalogue
+
+    def models(self, describe: Describe) -> list[dict[str, Any]]:
+        page = self._fetch(self.SHOP, {"RSC": "1", "Accept": "*/*"}, as_json=False)
+        flags = {model_id: covered == "true" for model_id, covered in self.COVERED.findall(page)}
+        if len(flags) < 100 or len(set(flags.values())) < 2:
+            raise ValueError("the page about the free credit has another format than expected")
+        return [self._entry(model, twin) for model in self._fetch(f"{self.API}/models")["data"]
+                if flags.get(model["id"]) and model.get("type") == "language" and model.get("kind") != "router"
+                and not model.get("deprecated_at")
+                and not model["id"].startswith("perplexity/")  # it searches the web in every call, for a further fee
+                and (twin := describe(model["id"])) is not None]
+
+    def _entry(self, model: Mapping[str, Any], twin: Mapping[str, Any]) -> dict[str, Any]:
+        prices = model.get("pricing") or {}
+        efforts = [effort for option in model.get("reasoning_options") or () for effort in option.get("values") or ()]
+        return {
+            "id": f"{model['id']}@{self.name}", "name": twin.get("name") or model.get("name") or model["id"],
+            "created": model.get("released") or 0, "context_length": model.get("context_window"),
+            "architecture": {f"{way}_modalities": (model.get("modalities") or {}).get(way)
+                             for way in ("input", "output")},
+            "pricing": {"prompt": prices.get("input"), "completion": prices.get("output"), "overrides": [
+                *({"prompt": tier["cost"]} for tier in prices.get("input_tiers") or ()),
+                *({"completion": tier["cost"]} for tier in prices.get("output_tiers") or ())]},
+            "supported_parameters": [*(model.get("supported_parameters") or ()),
+                                     *(f"reasoning_effort={effort}" for effort in efforts)],
+            "top_provider": {"max_completion_tokens": model.get("max_tokens")}}
+
+    # ---- the money
+
+    def _spent(self) -> float:
+        return self._pacer.ledger.spent(self.name, self._pacer.now())
+
+    def open(self, calls: int) -> str:
+        super().open(calls)
+        self._offers.clear()
+        cap, spent = self._config.vercel_cap_dollars, self._spent()
+        self._limit = cap
+        try:
+            credit = self._request("GET", "/credits")  # an invalid key fails here
+            balance = float(credit["balance"])
+        except ProviderError as exc:
+            if exc.kind == "account":
+                raise
+            return ""
+        except (KeyError, TypeError, ValueError):
+            return ""
+        if spent >= cap:
+            raise ProviderError("account", self._capped())
+        if balance > 0:
+            self._limit = min(cap, spent + balance)
+        elif self._pacer.now() - float(self._pacer.ledger.note(self.SPENT_NOTE) or 0) < 24 * 3600:
+            # The credit of a new month may only appear after a call, so one is made each day in spite of the balance.
+            raise ProviderError("account", f"Vercel's free credit is used up: the balance is ${balance:.2f}")
+        return ""
+
+    def usage(self) -> str:
+        return f"${self._spent():.2f} of ${self._config.vercel_cap_dollars:.2f} used in {SPENDING_DAYS} days"
+
+    def _capped(self) -> str:
+        return (f"the hard cap of ${self._limit:.2f} for {SPENDING_DAYS} days is reached: ${self._spent():.2f} are "
+                "spent or reserved")
+
+    def _offer(self, card: ModelCard) -> Offer:
+        """The cheapest providers of a model. Read once in every session, because prices change, and each at its
+        dearest: for the longest prompt, at the busiest hour."""
+        if card.wire_id not in self._offers:
+            found = []
+            for provider in self._fetch(f"{self.API}/models/{card.wire_id}/endpoints")["data"]["endpoints"]:
+                prices = provider["pricing"]
+                rates = dearest_rates({**prices, "request": 0, "overrides": [
+                    *({"prompt": tier["cost"]} for tier in prices.get("prompt_tiers") or ()),
+                    *({"prompt": tier["cost"]} for tier in prices.get("input_cache_write_tiers") or ()),
+                    {"prompt": prices.get("input_cache_write") or 0},
+                    *({"completion": tier["cost"]} for tier in prices.get("completion_tiers") or ()),
+                    {"completion": prices.get("internal_reasoning") or 0}]})
+                if rates and not provider.get("status"):  # which is 0 as long as it is up
+                    peak = float((prices.get("peak_pricing") or {}).get("multiplier") or 1)
+                    found.append((not provider.get("has_no_training"), sum(rates) * peak, provider["provider_name"],
+                                  rates[0] * peak / 1e6, rates[1] * peak / 1e6, float(prices.get("request") or 0)))
+            if not found:
+                raise ProviderError("gone", "Vercel names no provider and no price for it")
+            found.sort()  # those that do not train on prompts first, and then the cheapest
+            chosen = [offer for offer in found if offer[0] == found[0][0]][:self.PROVIDERS]
+            _, _, names, prompt, completion, call = zip(*chosen, strict=True)
+            # If one fails and the other takes over, both may charge.
+            self._offers[card.wire_id] = Offer(names, sum(prompt), sum(completion), sum(call), not found[0][0])
+        return self._offers[card.wire_id]
+
+    def _payload(self, card: ModelCard, system: str, user: str, json_reply: bool) -> dict[str, Any]:
+        payload = super()._payload(card, system, user, json_reply)
+        effort = self._config.senator_reasoning_effort
+        if f"reasoning_effort={effort}" in card.parameters:
+            payload["reasoning"] = {"effort": effort}
+        offer = self._offer(card)
+        payload["providerOptions"] = {"gateway": {"only": [*offer.providers], "sort": "cost",
+                                                  **({"disallowPromptTraining": True} if offer.private else {})}}
+        return payload
+
+    def _chat(self, card: ModelCard, payload: Mapping[str, Any]) -> str:
+        """Book the most that the call can cost, make it, and then book what it did cost. If that remains unknown, as
+        after a broken connection, the first booking stays."""
+        offer, ledger = self._offer(card), self._pacer.ledger
+        size = 100 + sum(20 + len(message["content"].encode()) for message in payload["messages"])  # a token has at
+        most = size * offer.prompt + payload["max_tokens"] * offer.completion + offer.call  # least one byte
+        reservation = ledger.reserve(self.name, card.model_id, most, self._pacer.now(), self._limit)
+        if reservation is None:
+            raise ProviderError("account", f"{self._capped()}, and this call could cost ${most:.3f}")
+        try:
+            body = self._request("POST", "/chat/completions", payload, seconds=self._config.senator_timeout_seconds)
+        except ProviderError as exc:
+            if 400 <= exc.status < 500:  # so no provider has done anything
+                ledger.settle(reservation, 0.0)
+            raise
+        cost = self._cost(body)
+        if cost is not None:
+            ledger.settle(reservation, cost)
+            if cost > most * 1.01:
+                raise ProviderError("account", f"Vercel charged ${cost:.4f} for a call that could cost ${most:.4f} at "
+                                               "most by its own price list. No more calls are made in this session. "
+                                               "See https://vercel.com/dashboard/ai-gateway")
+        return self._answer(body, payload)
+
+    @staticmethod
+    def _cost(body: Mapping[str, Any]) -> float | None:
+        """What a call cost in all, in US dollars."""
+        try:
+            gateway = body["choices"][0]["message"]["provider_metadata"]["gateway"]
+        except (IndexError, KeyError, TypeError):
+            gateway = {}
+        usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+        for cost in (gateway.get("gatewayCost"), gateway.get("cost"), usage.get("cost")):
+            try:
+                return max(0.0, float(cost))
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    def _failure(self, status: int, body: Mapping[str, Any] | None, raw: bytes) -> ProviderError:
+        body = body or {}
+        error = body.get("error")
+        inner = error if isinstance(error, dict) else body
+        text = self._say((inner.get("message") if isinstance(error, dict) else error) or f"HTTP {status}")
+        kind = str(inner.get("type") or "")
+        if kind == "customer_verification_required":
+            return ProviderError("account", f"Vercel gives its credit only to accounts with a payment card: {text}")
+        if status == 402:
+            self._pacer.ledger.take_note(self.SPENT_NOTE, repr(self._pacer.now()))
+            return ProviderError("account", f"Vercel's free credit is used up: {text}")
+        if status == 403 and "free tier" in text.lower() or status == 404:
+            return ProviderError("gone", text)
+        if status in (401, 403):
+            return ProviderError("account", f"Vercel rejected {self.KEY}: {text}")
+        if status in (400, 413, 422):
+            return ProviderError("refused", text)
+        return ProviderError("busy", text)
+
+
+CLASSES: Mapping[str, type[Host]] = {host.name: host for host in (OpenRouter, Nvidia, Vercel)}
+
+
+class Floor:
+    """The senators' line to the outside: all hosts of the constitution together. ``keys`` holds their API keys by the
+    names of the environment variables."""
+
+    def __init__(self, config: ConstitutionConfig, ledger: Ledger, keys: Mapping[str, str],
+                 send: Callable[..., tuple[Any, ...]] = send, **timing: Any):
+        def client(name: str) -> Host:
+            host = CLASSES[name]
+            return host(config, Pacer(ledger, config, name, **timing), keys.get(host.KEY, ""), send=send)
+
+        self.hosts = {name: client(name) for name in config.hosts}
+        self.router = self.hosts.get(OPENROUTER) or client(OPENROUTER)  # its public catalogue is needed in any case
+
+    def missing(self) -> str:
+        """Why there can be no session. Empty if at least one host can be used."""
+        reasons = [host.missing() for host in self.hosts.values()]
+        return "" if "" in reasons else ". Or: ".join(reasons)
+
+    def open(self, calls: Mapping[str, int]) -> tuple[dict[str, str], list[str]]:
+        """Get these hosts ready for a session that will make so many calls to each. Returns the ones that cannot be
+        used, with the reasons, and the warnings of the others."""
+        def ready(name: str) -> str | ProviderError:
+            try:
+                return self.hosts[name].open(calls[name])
+            except ProviderError as exc:
+                return exc
+
+        if not calls:
+            return {}, []
+        with ThreadPoolExecutor(len(calls)) as pool:
+            answers = dict(zip(calls, pool.map(ready, calls), strict=True))
+        return ({name: str(answer) for name, answer in answers.items() if isinstance(answer, ProviderError)},
+                [answer for answer in answers.values() if isinstance(answer, str) and answer])
+
+    def complete(self, card: ModelCard, system: str, user: str, *, json_reply: bool = False) -> str:
+        return self.hosts[card.host].complete(card, system, user, json_reply=json_reply)
+
+    def readiness(self) -> dict[str, str]:
+        """How each host stands, for people."""
+        return {host.title: host.missing() or ", ".join(filter(None, ("ready", host.usage())))
+                for host in self.hosts.values()}

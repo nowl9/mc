@@ -3,7 +3,7 @@
 * The senators: OpenRouter, with ``OPENROUTER_API_KEY``.
 * ChatGPT: ``codex exec``, with the ChatGPT login of the Codex CLI.
 * Gemini: ``agy -p``, with the Google login of the Antigravity CLI, or ``google.colab.ai`` inside Colab.
-* Claude: the Anthropic SDK, with ``ANTHROPIC_API_KEY``.
+* Claude: ``claude -p``, with the Claude login of Claude Code, or the Anthropic SDK, with ``ANTHROPIC_API_KEY``.
 
 Whatever goes wrong here leaves as a ProviderError, so that one model's failure costs its seat and not the session.
 """
@@ -15,6 +15,7 @@ import atexit
 import contextlib
 import http.client
 import importlib.util
+import inspect
 import json
 import os
 import queue
@@ -27,6 +28,7 @@ import threading
 import tomllib
 import urllib.error
 import urllib.request
+from dataclasses import dataclass, replace
 from functools import partial, wraps
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence, TypeVar
@@ -45,6 +47,7 @@ class ProviderError(SenateError):
 
     * ``busy``: congestion or an outage. Another model may answer, or this one later.
     * ``timeout``: no answer in time.
+    * ``silent``: not a sign of life for minutes, though there would still be time.
     * ``gone``: the endpoint was withdrawn, or the account's privacy settings exclude it.
     * ``refused``: the model or its host will not take this request.
     * ``unusable``: the reply was empty or cut off.
@@ -53,10 +56,21 @@ class ProviderError(SenateError):
     ``resume_at`` (seconds since the epoch) is set when the whole account has to pause.
     """
 
+    status = 0  # the HTTP status, if a host has answered with an error
+
     def __init__(self, kind: str, message: str, *, resume_at: float | None = None):
         super().__init__(message)
         self.kind = kind
         self.resume_at = resume_at
+
+
+@dataclass(frozen=True)
+class Reply:
+    """A leader's answer, and the exact model that wrote it."""
+
+    text: str
+    model: str
+    note: str = ""  # what the user should know about this answer, such as that the usual model did not write it
 
 
 CONTROL_CODES = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")  # all but the tab and the line feed
@@ -82,11 +96,11 @@ def misfit(name: str, key: str) -> str:
     return f"{name} holds a space, a line break or another character that no key has. Copy it again"
 
 
-def contained(complete: Callable[..., str]) -> Callable[..., str]:
+def contained(complete: Callable[..., T]) -> Callable[..., T]:
     """Let only ProviderErrors out of a model's call, so that a surprise costs one voice and not the session. The text
     of the surprise is not repeated, because it could quote a key."""
     @wraps(complete)
-    def call(*args: Any, **kwargs: Any) -> str:
+    def call(*args: Any, **kwargs: Any) -> T:
         try:
             return complete(*args, **kwargs)
         except ProviderError:
@@ -118,21 +132,30 @@ def within(seconds: float, work: Callable[[], T]) -> T:
     return result
 
 
-# -------------------------------------------------------------------- OpenRouter
+# -------------------------------------------------------------------- the hosts of the senators
 
 
-def send(method: str, url: str, headers: Mapping[str, str], body: bytes | None, timeout: float) -> tuple[int, bytes]:
-    """One HTTP request. Returns the status and the body, whatever the status is."""
+def send(method: str, url: str, headers: Mapping[str, str], body: bytes | None,
+         timeout: float) -> tuple[int, bytes, Mapping[str, str]]:
+    """One HTTP request. Returns the status, the body and the headers of the reply, whatever the status is."""
     request = urllib.request.Request(url, data=body, method=method, headers={
         "Content-Type": "application/json", "User-Agent": "model-senate"})
     for name, value in headers.items():
         request.add_unredirected_header(name, value)  # or the key would follow a redirect to any other host
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            return response.status, response.read()
+            return response.status, response.read(), response.headers
     except urllib.error.HTTPError as exc:
         with exc:
-            return exc.code, exc.read()
+            return exc.code, exc.read(), exc.headers
+
+
+def fetch(url: str) -> bytes:
+    """A public document."""
+    status, body, *_ = within(60, lambda: send("GET", url, {}, None, 30))
+    if status != 200:
+        raise OSError(f"HTTP {status}")
+    return body
 
 
 def without_thoughts(reply: str) -> str:
@@ -146,10 +169,16 @@ def without_thoughts(reply: str) -> str:
     return reply
 
 
-class OpenRouter:
-    """The senators. Every model call waits for its slot with the pacer first, so none can break the rate limit."""
+class Host:
+    """A host that runs models behind OpenAI's chat format. Every model call waits for its slot with the pacer first,
+    so none can break the rate limit."""
 
-    API = "https://openrouter.ai/api/v1"
+    name = ""  # in the constitution and behind the @ of a model's id
+    title = ""
+    API = ""
+    SILENCE = float("inf")  # seconds after which a reply that has not even begun is given up
+    KEY, KEYS_AT = "", ""  # the environment variable with the key, and where to create one
+    OPTIONAL = ("response_format", "reasoning_effort")  # what a request can do without
 
     def __init__(self, config: ConstitutionConfig, pacer: Pacer, api_key: str,
                  send: Callable[..., tuple[int, bytes]] = send):
@@ -157,47 +186,37 @@ class OpenRouter:
         self._pacer = pacer
         self._key = api_key.strip()
         self._send = send
-        self._closed: ProviderError | None = None  # why this session makes no more free calls
+        self._closed: ProviderError | None = None  # why this session makes no more calls
 
     def missing(self) -> str:
         if not self._key:
-            return ("OPENROUTER_API_KEY is not set, and the senators are OpenRouter models. "
-                    "Create a key at https://openrouter.ai/settings/keys")
-        return misfit("OPENROUTER_API_KEY", self._key)
+            return f"{self.KEY} is not set. Create a key at {self.KEYS_AT}"
+        return misfit(self.KEY, self._key)
 
-    def models(self) -> list[dict[str, Any]]:
-        """The public catalogue. It needs no key, so it gets none."""
-        return self._request("GET", "/models", key=False)["data"]
+    def models(self, describe: Callable[[str], Mapping[str, Any] | None]) -> list[dict[str, Any]]:
+        """What the host offers, as entries in the form of OpenRouter's catalogue."""
+        raise NotImplementedError
 
-    def requests_left(self) -> int | None:
-        """How many free requests OpenRouter will still take today, or None if it does not say. Every session begins
-        with this call, so that an invalid key fails before anything has been spent."""
+    def _fetch(self, url: str, headers: Mapping[str, str] | None = None, *, as_json: bool = True) -> Any:
+        """A public document of this host. The key is not needed, so it is not sent."""
+        status, body, *_ = within(60, lambda: self._send("GET", url, headers or {}, None, 60))
+        if status != 200:
+            raise OSError(f"HTTP {status} from {url.partition('?')[0]}")
+        return json.loads(body) if as_json else body.decode()
+
+    def open(self, calls: int) -> str:
+        """Get ready for a session that will make this many calls. Raises a ProviderError if none can be made, and
+        returns a warning if they may not all be possible."""
         self._closed = None
-        try:
-            return int(self._request("GET", "/key")["data"]["free_model_daily_requests"]["remaining"])
-        except ProviderError as exc:
-            if exc.kind == "account":
-                raise
-        except (KeyError, TypeError, ValueError):
-            pass
-        return None
+        return ""
+
+    def usage(self) -> str:
+        """What has been used up, for people."""
+        return ""
 
     @contained
     def complete(self, card: ModelCard, system: str, user: str, *, json_reply: bool = False) -> str:
-        limit = self._config.senator_max_tokens
-        payload: dict[str, Any] = {
-            "model": card.model_id,
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-            "max_tokens": min(limit, card.max_output or limit),
-            # The settings of an account can add a web search to every request, and that costs money on free models too.
-            "plugins": [{"id": "web", "enabled": False}]}
-        if "reasoning" in card.parameters:
-            payload["reasoning"] = {"effort": self._config.senator_reasoning_effort, "exclude": True}
-        if json_reply and "response_format" in card.parameters:
-            payload["response_format"] = {"type": "json_object"}
-        if not card.model_id.endswith(":free"):
-            payload["provider"] = self._price_cap(card)
-
+        payload = self._payload(card, system, user, json_reply and "response_format" in card.parameters)
         for last_try in (False, True):
             try:
                 self._pacer.wait()
@@ -206,50 +225,44 @@ class OpenRouter:
             if self._closed:  # since this call began to wait
                 raise self._closed
             try:
-                return self._chat(payload)
+                return self._chat(card, payload)
             except ProviderError as exc:
                 if exc.kind == "account":
-                    if "provider" in payload:  # an empty balance stops the paid seats only
-                        raise ProviderError("refused", str(exc)) from exc
                     self._closed = exc
                 if exc.resume_at is not None:
                     self._pacer.hold(exc.resume_at)  # after the last try too, because it holds for every call
-                elif exc.kind == "refused" and "response_format" in payload:
-                    del payload["response_format"]  # a host can reject JSON mode although the catalogue lists it
+                elif exc.kind == "refused" and payload.keys() & self.OPTIONAL:
+                    for name in self.OPTIONAL:  # a host can reject what its catalogue lists, such as JSON mode
+                        payload.pop(name, None)
                 else:
                     raise
                 if last_try:
                     raise
         raise AssertionError("unreachable")
 
-    def _price_cap(self, card: ModelCard) -> dict[str, Any]:
-        """The last check before money is spent: a paid model must be on the user's list, and OpenRouter must not
-        route the call to a host that charges more than the whip saw."""
-        if not self._config.allow_micro_budget_seats or card.model_id not in self._config.micro_budget_models:
-            raise ProviderError("refused", f"{card.model_id} costs money and is not an approved micro-budget seat")
-        return {"max_price": {"prompt": round(card.prompt_price * 1.01, 6),
-                              "completion": round(card.completion_price * 1.01, 6)}}
+    def _payload(self, card: ModelCard, system: str, user: str, json_reply: bool) -> dict[str, Any]:
+        limit = self._config.senator_max_tokens
+        return {"model": card.wire_id,
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                "max_tokens": min(limit, card.max_output or limit),
+                **({"response_format": {"type": "json_object"}} if json_reply else {})}
 
-    def _chat(self, payload: Mapping[str, Any]) -> str:
-        body = self._request("POST", "/chat/completions", payload, seconds=self._config.senator_timeout_seconds)
+    def _chat(self, card: ModelCard, payload: Mapping[str, Any]) -> str:
+        return self._answer(self._request("POST", "/chat/completions", payload,
+                                          seconds=self._config.senator_timeout_seconds), payload)
+
+    def _answer(self, body: Mapping[str, Any], payload: Mapping[str, Any]) -> str:
         try:
             return self._read(body, payload)
         except (AttributeError, IndexError, KeyError, TypeError) as exc:
-            raise ProviderError("busy", "OpenRouter's reply holds no answer") from exc
+            raise ProviderError("busy", f"{self.title}'s reply holds no answer") from exc
 
     def _read(self, body: Mapping[str, Any], payload: Mapping[str, Any]) -> str:
         choice = body["choices"][0]
-        if choice.get("error"):
-            raise self._failure(200, choice["error"])
-        cost = (body.get("usage") or {}).get("cost")
-        if payload["model"].endswith(":free") and isinstance(cost, (int, float)) and cost > 0:
-            raise ProviderError("account", f"OpenRouter charged ${cost:g} for {payload['model']}, which is listed as "
-                                           "free. No more calls are made in this session. See "
-                                           "https://openrouter.ai/activity and https://openrouter.ai/settings/plugins")
         content = choice["message"].get("content") or ""
         if isinstance(content, list):
             content = "".join(part.get("text") or "" for part in content)
-        finish = choice.get("finish_reason")
+        finish = str(choice.get("finish_reason")).replace("-", "_")
         if finish == "content_filter":
             raise ProviderError("refused", "the model's host blocked the reply")
         if finish == "length":
@@ -263,31 +276,121 @@ class OpenRouter:
                  seconds: float = 30.0) -> dict[str, Any]:
         headers = {"Authorization": f"Bearer {self._key}"} if key else {}
         data = json.dumps(payload).encode() if payload is not None else None
+        patience = min(seconds, self.SILENCE)
         try:
-            status, raw = within(seconds, partial(self._send, method, self.API + path, headers, data, seconds))
+            status, raw, *_ = within(seconds, partial(self._send, method, self.API + path, headers, data, patience))
         except TimeoutError:
-            raise ProviderError("timeout", f"no answer within {seconds:g} s") from None
+            raise ProviderError("silent" if patience < seconds else "timeout",
+                                f"no answer within {patience:g} s") from None
         except (OSError, http.client.HTTPException) as exc:
-            raise ProviderError("busy", f"OpenRouter cannot be reached: {one_line(exc)}") from exc
+            raise ProviderError("busy", f"{self.title} cannot be reached: {one_line(exc)}") from exc
         try:
-            body = json.loads(raw)
+            body = self._parse(raw)
         except (ValueError, RecursionError):
             body = None
-        if not isinstance(body, dict):
-            raise ProviderError("busy", f"OpenRouter answered with HTTP {status} and no JSON object")
-        # The status proves nothing: once a host has accepted a call it is 200, and a failure arrives in the body.
-        if status >= 400 or body.get("error"):
-            raise self._failure(status, body.get("error"))
-        return body
+        # The status proves nothing: a host that has accepted a call answers 200, and a failure arrives in the body.
+        if isinstance(body, dict) and status < 400 and not body.get("error"):
+            return body
+        failure = ProviderError("busy", f"{self.title} answered with HTTP {status} and no JSON object")
+        if status >= 400 or body is not None:
+            failure = self._failure(status, body if isinstance(body, dict) else None, raw)
+        failure.status = status if status >= 400 else 0
+        raise failure
 
-    def _failure(self, status: int, error: Any) -> ProviderError:
+    def _parse(self, raw: bytes) -> Any:
+        return json.loads(raw)
+
+    def _failure(self, status: int, body: Mapping[str, Any] | None, raw: bytes) -> ProviderError:
+        """What a failed request means for the senate. Without a JSON object in the reply, ``body`` is None."""
+        raise NotImplementedError
+
+    def _say(self, text: Any) -> str:
+        """A host's message, on one line and without the key."""
+        return one_line(str(text).replace(self._key, "[key]") if self._key else text)
+
+
+class OpenRouter(Host):
+    name, title, API = "openrouter", "OpenRouter", "https://openrouter.ai/api/v1"
+    KEY, KEYS_AT = "OPENROUTER_API_KEY", "https://openrouter.ai/settings/keys"
+
+    def models(self, describe: Any = None) -> list[dict[str, Any]]:
+        """The public catalogue. It needs no key, so it gets none."""
+        return self._request("GET", "/models", key=False)["data"]
+
+    def requests_left(self) -> int | None:
+        """How many free requests OpenRouter will still take today, or None if it does not say. Every session begins
+        with this call, so that an invalid key fails before anything has been spent."""
+        try:
+            return int(self._request("GET", "/key")["data"]["free_model_daily_requests"]["remaining"])
+        except ProviderError as exc:
+            if exc.kind == "account":
+                raise
+        except (KeyError, TypeError, ValueError):
+            pass
+        return None
+
+    def open(self, calls: int) -> str:
+        super().open(calls)
+        limit = self._config.openrouter_daily_requests
+        left, granted = limit - self._pacer.requests_today(), self.requests_left()
+        if granted is not None:
+            left = min(left, granted)
+        if left <= 0:
+            raise ProviderError("account", "today's OpenRouter requests are used up. The count restarts at 00:00 UTC")
+        if left < calls:
+            return f"Only {left} OpenRouter requests are left for today, and a session needs at least {calls}."
+        return ""
+
+    def usage(self) -> str:
+        return f"{self._pacer.requests_today()} requests today"
+
+    def _payload(self, card: ModelCard, system: str, user: str, json_reply: bool) -> dict[str, Any]:
+        payload = super()._payload(card, system, user, json_reply)
+        # The settings of an account can add a web search to every request, and that costs money on free models too.
+        payload["plugins"] = [{"id": "web", "enabled": False}]
+        if "reasoning" in card.parameters:
+            payload["reasoning"] = {"effort": self._config.senator_reasoning_effort, "exclude": True}
+        if not card.model_id.endswith(":free"):
+            payload["provider"] = self._price_cap(card)
+        return payload
+
+    def _price_cap(self, card: ModelCard) -> dict[str, Any]:
+        """The last check before money is spent: a paid model must be on the user's list, and OpenRouter must not
+        route the call to a host that charges more than the whip saw."""
+        if not self._config.allow_micro_budget_seats or card.model_id not in self._config.micro_budget_models:
+            raise ProviderError("refused", f"{card.model_id} costs money and is not an approved micro-budget seat")
+        return {"max_price": {"prompt": round(card.prompt_price * 1.01, 6),
+                              "completion": round(card.completion_price * 1.01, 6)}}
+
+    def _chat(self, card: ModelCard, payload: Mapping[str, Any]) -> str:
+        try:
+            return super()._chat(card, payload)
+        except ProviderError as exc:
+            if exc.kind == "account" and "provider" in payload:  # an empty balance stops the paid seats only
+                raise ProviderError("refused", str(exc)) from exc
+            raise
+
+    def _read(self, body: Mapping[str, Any], payload: Mapping[str, Any]) -> str:
+        choice = body["choices"][0]
+        if choice.get("error"):
+            raise self._failure(200, choice, b"")
+        cost = (body.get("usage") or {}).get("cost")
+        if payload["model"].endswith(":free") and isinstance(cost, (int, float)) and cost > 0:
+            raise ProviderError("account", f"OpenRouter charged ${cost:g} for {payload['model']}, which is listed as "
+                                           "free. No more calls are made in this session. See "
+                                           "https://openrouter.ai/activity and https://openrouter.ai/settings/plugins")
+        return super()._read(body, payload)
+
+    def _failure(self, status: int, body: Mapping[str, Any] | None, raw: bytes) -> ProviderError:
         """What an OpenRouter error means for the senate. Only its message is kept: the rest can name the account."""
+        if body is None:
+            return ProviderError("busy", f"OpenRouter answered with HTTP {status} and no JSON object")
+        error = body.get("error")
         error = error if isinstance(error, dict) else {"message": error}
         meta = error.get("metadata") if isinstance(error.get("metadata"), dict) else {}
         code = error["code"] if isinstance(error.get("code"), int) else status
         limit = str(meta.get("limit_source") or "")
-        text = str(error.get("message") or f"HTTP {code}")
-        text = one_line(text.replace(self._key, "[key]") if self._key else text)
+        text = self._say(error.get("message") or f"HTTP {code}")
         if meta.get("provider_name"):
             text += f" ({one_line(meta['provider_name'], 40)})"
 
@@ -378,13 +481,14 @@ def empty_room() -> Iterator[str]:
             _rooms.discard(room)
 
 
-def run(argv: Sequence[str], *, seconds: float, stdin: str = "", cwd: str = "/") -> tuple[int, str, str]:
-    """Run a command and return its exit code, output and errors.
+def run(argv: Sequence[str], *, seconds: float, stdin: str = "", cwd: str = "/",
+        extra: Mapping[str, str] | None = None) -> tuple[int, str, str]:
+    """Run a command and return its exit code, output and errors. ``extra`` holds environment variables for it alone.
 
     It runs in a session of its own, without a terminal, so it cannot stop to ask for a login. It never sees this
     process's stdin, which belongs to the MCP client when the senate runs as an MCP server.
     """
-    environment = {name: value for name, value in os.environ.items() if name in PASSED_ON}
+    environment = {**{name: value for name, value in os.environ.items() if name in PASSED_ON}, **(extra or {})}
 
     def start() -> subprocess.Popen:
         with _door:
@@ -427,6 +531,7 @@ class ChatGPT:
     SWITCHED_OFF = ("shell_tool", "view_image", "image_generation", "apps", "plugins", "remote_plugin", "goals",
                     "hooks", "multi_agent", "sleep_tool", "tool_suggest", "browser_use", "computer_use",
                     "unbounded_connection_retries")
+    UNNAMED = "Codex's default model"
     # Without the first switch the model can read any file, and without the second a dead network never returns.
     ESSENTIAL = frozenset({"shell_tool", "unbounded_connection_retries"})
     SETTINGS = ('approval_policy="never"', 'web_search="disabled"', "agents.enabled=false",
@@ -453,15 +558,35 @@ class ChatGPT:
         return ""
 
     @contained
-    def complete(self, system: str, user: str, *, court: bool = False) -> str:
-        with self._turn, empty_room() as room:
-            settings = (*self.SETTINGS, f'model_reasoning_effort="{COURT_EFFORT if court else ROUTINE_EFFORT}"',
-                        *self._login_store())
+    def complete(self, system: str, user: str, *, court: bool = False) -> Reply:
+        prompt, effort = f"{system}\n\n{user}", COURT_EFFORT if court else ROUTINE_EFFORT
+        with self._turn:
+            model = self._model or self._default_model()
+            try:
+                return Reply(self._exec(prompt, effort, model), model or self.UNNAMED)
+            except ProviderError as exc:
+                if self._model or not model or "model" not in str(exc).lower():
+                    raise
+                return Reply(self._exec(prompt, effort, ""), self.UNNAMED)  # the list offers more than the plan
+
+    def _default_model(self) -> str:
+        """The model that Codex would choose, by its own list. Codex does not say which model answers, so the only way
+        to know is to ask for one by its name. Empty if the list cannot be read: then Codex chooses."""
+        try:
+            _, output, _ = run([self._command, "debug", "models"], seconds=30)
+            offered = [model for model in json.loads(output)["models"] if model["visibility"] == "list"]
+            return min(offered, key=lambda model: model["priority"])["slug"]
+        except (ProviderError, KeyError, TypeError, ValueError):
+            return ""
+
+    def _exec(self, prompt: str, effort: str, model: str) -> str:
+        with empty_room() as room:
+            settings = (*self.SETTINGS, f'model_reasoning_effort="{effort}"', *self._login_store())
             argv = [self._command, "exec", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check",
                     "--ignore-user-config", "--ignore-rules", "--json", "--color", "never", "--cd", room,
-                    *(["--model", self._model] if self._model else []), *self._switches(),
+                    *(["--model", model] if model else []), *self._switches(),
                     *(part for setting in settings for part in ("-c", setting)), "-"]
-            code, output, errors = run(argv, seconds=self._seconds, stdin=f"{system}\n\n{user}", cwd=room)
+            code, output, errors = run(argv, seconds=self._seconds, stdin=prompt, cwd=room)
         answer, failure = self._read(output)
         if code:
             raise ProviderError("busy", one_line(failure or errors.strip().rpartition("\n")[2] or f"exit code {code}"))
@@ -538,6 +663,7 @@ class Gemini:
     def __init__(self, config: ConstitutionConfig):
         self._command = config.gemini_command
         self._model = config.gemini_model
+        self._colab_model = config.gemini_colab_model
         self._seconds = config.leader_timeout_seconds
 
     @staticmethod
@@ -559,16 +685,19 @@ class Gemini:
         return ""
 
     @contained
-    def complete(self, system: str, user: str, *, court: bool = False) -> str:
+    def complete(self, system: str, user: str, *, court: bool = False) -> Reply:
         try:
-            return self._antigravity(system, user)
+            return Reply(self._antigravity(system, user), self._model)
         except ProviderError as exc:
             if not self._in_colab():
                 raise
             try:
-                return self._colab(system, user)
+                text, model = self._colab(system, user)
             except ProviderError as second:
                 raise ProviderError(second.kind, f"agy: {exc}; google.colab.ai: {second}") from second
+            return Reply(text, model, f"Gemini answers with Colab's own {model} and not with {self._model}, because "
+                                      f"agy gave no answer: {exc}. If it is only signed out, run agy login in Colab's "
+                                      "terminal.")
 
     def _antigravity(self, system: str, user: str) -> str:
         size = len(user.encode("utf-8", "replace"))
@@ -598,13 +727,17 @@ class Gemini:
             raise ProviderError("unusable", "the reply was empty")
         return text
 
-    def _colab(self, system: str, user: str) -> str:
-        def work() -> str | None:
+    def _colab(self, system: str, user: str) -> tuple[str, str]:
+        """The answer of the Gemini that comes with Colab, and its name."""
+        def work() -> tuple[str | None, str]:
             from google.colab import ai
-            return ai.generate_text(f"{system}\n\n{user}")
+            choice = {"model_name": self._colab_model} if self._colab_model else {}
+            usual = inspect.signature(ai.generate_text).parameters.get("model_name")
+            name = self._colab_model or (usual.default if usual else "default model")
+            return ai.generate_text(f"{system}\n\n{user}", **choice), name.removeprefix("google/")
 
         try:
-            text = within(self._seconds, work)
+            text, model = within(self._seconds, work)
         except ProviderError:
             raise
         except Exception as exc:
@@ -613,14 +746,117 @@ class Gemini:
             raise ProviderError("busy", one_line(exc) + hint) from exc
         if not text or not text.strip():
             raise ProviderError("unusable", "the reply was empty")
-        return text.strip()
+        return text.strip(), model
 
 
 # -------------------------------------------------------------------- Claude
 
 
-class Claude:
-    """Claude through the Anthropic API. Unlike the other two it has no plan to run on: the key's account is billed."""
+class ClaudeCode:
+    """Claude on the user's Claude plan: the ``claude`` command of Claude Code, which is an agent like the other two.
+
+    It gets no tools, and none of the user's settings, memory, hooks, skills or MCP servers. No variable is passed on
+    that would replace the plan by an account that is billed for every token.
+    """
+
+    TOKEN = "CLAUDE_CODE_OAUTH_TOKEN"  # from "claude setup-token", for machines without a browser
+    SWITCHES = {
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "CLAUDE_CODE_DISABLE_ATTACHMENTS": "1",  # or "@path" in a text would send that file along
+        "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK": "1",  # no other model may answer instead, as with the next one
+        "CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK": "1",
+        "CLAUDE_CODE_DISABLE_ULTRATHINK": "1",  # or that word in a text would change the effort
+        "CLAUDE_CODE_MAX_RETRIES": "2",  # ten can take minutes
+        "ENABLE_CLAUDEAI_MCP_SERVERS": "false"}
+
+    def __init__(self, config: ConstitutionConfig):
+        self._config = config
+
+    def _find(self) -> str | None:
+        """The command, also where its installer puts it, because an app can start the senate with a short PATH."""
+        installed = Path.home() / ".local/bin/claude"
+        return shutil.which(self._config.claude_command) or (str(installed) if installed.is_file() else None)
+
+    def _extra(self) -> dict[str, str]:
+        return {**self.SWITCHES, **{name: os.environ[name] for name in ("CLAUDE_CONFIG_DIR", self.TOKEN)
+                                    if os.environ.get(name)}}
+
+    def missing(self) -> str:
+        command = self._find()
+        if not command:
+            return "Claude Code (claude) is not installed. Get it with: npm install -g @anthropic-ai/claude-code"
+        try:
+            _, output, _ = run([command, "auth", "status"], seconds=60, extra=self._extra())
+            login = dict(json.loads(output))
+        except ProviderError as exc:
+            return f"Claude Code does not work: {exc}"
+        except (TypeError, ValueError):
+            login = {}
+        way = login.get("authMethod")
+        if login.get("loggedIn") and (way == "claude.ai" and login.get("subscriptionType")
+                                      or way == "oauth_token" and os.environ.get(self.TOKEN)):
+            return ""
+        return ("Claude Code is signed in with an account that is billed for every token, not with a Claude plan"
+                if login.get("loggedIn") else "Claude Code is not signed in") + ". Sign in with: claude auth login"
+
+    @contained
+    def complete(self, system: str, user: str, *, court: bool = False) -> Reply:
+        model = self._config.claude_court_model if court else self._config.claude_model
+        with empty_room() as room:
+            rules, desk = Path(room, "system.txt"), Path(room, "desk")
+            rules.write_text(system, encoding="utf-8")
+            desk.mkdir()
+            argv = [self._find() or self._config.claude_command, "-p", "--model", model,
+                    "--effort", COURT_EFFORT if court else ROUTINE_EFFORT, "--system-prompt-file", str(rules),
+                    "--tools", "", "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands",
+                    "--no-session-persistence", "--output-format", "stream-json", "--verbose"]
+            # A text that begins with "/clear" would be taken for a command in spite of the switch, but not after a line
+            # break.
+            code, output, errors = run(argv, seconds=self._config.leader_timeout_seconds, stdin=f"\n{user}",
+                                       cwd=str(desk), extra={**self._extra(), "TMPDIR": room,
+                                                             "CLAUDE_CODE_TMPDIR": room})
+        start, result, limits, author = self._read(output)
+        if start.get("apiKeySource", "none") != "none":
+            raise ProviderError("account", "Claude Code used an API key instead of the plan, so its answer is not used")
+        text = str(result.get("result") or "").strip()
+        if code or result.get("is_error") or not result:
+            status = result.get("api_error_status")
+            known = result.get("api_error") in ("no_credential", "usage_limit_reached") or status in (401, 403)
+            raise ProviderError("account" if known else "busy", one_line(
+                text or errors.strip().rpartition("\n")[2] or f"exit code {code}"))
+        if not author or not text:
+            raise ProviderError("unusable", "the reply was empty")
+        notes = [f"Claude answers with {author} and not with {model}."] if model not in author else []
+        if limits.get("isUsingOverage"):
+            notes.append("The limit of your Claude plan is reached, so usage credits pay for Claude's answers.")
+        return Reply(text, author, " ".join(notes))
+
+    @staticmethod
+    def _read(output: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str]:
+        """From Claude Code's event stream: the start, the result, the plan's limits and the model that answered."""
+        start, result, limits, author = {}, {}, {}, ""
+        for line in output.split("\n"):
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            kind = event.get("type")
+            if kind == "system" and event.get("subtype") == "init":
+                start = event
+            elif kind == "rate_limit_event":
+                limits = event.get("rate_limit_info") or {}
+            elif kind == "assistant":
+                named = (event.get("message") or {}).get("model")
+                author = named if named and named != "<synthetic>" else author  # which stands for an error text
+            elif kind == "result":
+                result = event
+        return start, result, limits, author
+
+
+class ClaudeAPI:
+    """Claude through the Anthropic API. The key's account is billed for every token."""
 
     API = "https://api.anthropic.com"
 
@@ -636,7 +872,7 @@ class Claude:
         return misfit("ANTHROPIC_API_KEY", self._key)
 
     @contained
-    def complete(self, system: str, user: str, *, court: bool = False) -> str:
+    def complete(self, system: str, user: str, *, court: bool = False) -> Reply:
         import anthropic
 
         seconds = self._config.leader_timeout_seconds
@@ -667,4 +903,30 @@ class Claude:
         text = "".join(block.text for block in message.content if block.type == "text").strip()
         if message.stop_reason not in ("end_turn", "stop_sequence") or not text:
             raise ProviderError("unusable", f"the reply is not complete (stop reason: {message.stop_reason})")
-        return text
+        return Reply(text, message.model)
+
+
+class Claude:
+    """Claude by the constitution's route: on the user's plan, through the API, or on the plan as long as it answers."""
+
+    def __init__(self, config: ConstitutionConfig, api_key: str):
+        routes = {"login": ClaudeCode(config), "api": ClaudeAPI(config, api_key)}
+        self._routes = [routes[config.claude_route]] if config.claude_route in routes else [*routes.values()]
+
+    def missing(self) -> str:
+        reasons = [route.missing() for route in self._routes]
+        return "" if "" in reasons else ". Or: ".join(reasons)
+
+    def complete(self, system: str, user: str, *, court: bool = False) -> Reply:
+        failure = None
+        for route in self._routes:
+            if route.missing():
+                continue
+            try:
+                reply = route.complete(system, user, court=court)
+            except ProviderError as exc:
+                failure = exc
+                continue
+            return replace(reply, note="Claude answers through ANTHROPIC_API_KEY, which is billed, because the login "
+                                       f"gave no answer: {failure}") if failure else reply
+        raise failure or ProviderError("account", self.missing())

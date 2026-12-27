@@ -22,9 +22,11 @@ from typing import Any, Mapping, Sequence
 from .chamber import Chamber
 from .config import SenateError, load_constitution, resolve_db_path
 from .dryrun import NOTICE, SCENARIOS, open_dry_run
+from .hosts import CLASSES, Floor
 from .ledger import Ledger, stamp
-from .providers import ChatGPT, Claude, Gemini, OpenRouter, die_with_children
-from .whip import Pacer, Roster
+from .providers import ChatGPT, Claude, Gemini, die_with_children, fetch
+from .scout import CREDITS, TITLES
+from .whip import CREDIT, Roster
 
 
 def shared_options(**defaults: Any) -> argparse.ArgumentParser:
@@ -52,10 +54,9 @@ def open_chamber(options: argparse.Namespace) -> Chamber:
         return open_dry_run(config, path if options.db else path.with_name("dry-run.db"),
                             options.scenario or "consensus")
     ledger = Ledger(path)
-    floor = OpenRouter(config, Pacer(ledger, config), os.environ.get("OPENROUTER_API_KEY", ""))
     leaders = {"chatgpt": ChatGPT(config), "claude": Claude(config, os.environ.get("ANTHROPIC_API_KEY", "")),
                "gemini": Gemini(config)}
-    return Chamber(config, ledger, floor, leaders)
+    return Chamber(config, ledger, Floor(config, ledger, os.environ), leaders, get=fetch)
 
 
 # -------------------------------------------------------------------- text for people
@@ -86,8 +87,12 @@ def ask_text(result: Mapping[str, Any], command: Sequence[str]) -> str:
         parts.append(table([("Floor vote", "1st choices", "points"), *votes], right=(1, 2)))
     if result["court"]:
         court = result["court"]
-        parts.append(table([("Justice", "voted for the bill of"), *court["votes"].items(),
+        models = {justice: f" ({model})" if model != justice else "" for justice, model in court["models"].items()}
+        parts.append(table([("Justice", "voted for the bill of"),
+                            *((justice + models[justice], author) for justice, author in court["votes"].items()),
                             *((model_id, "(recused)") for model_id in court["recused"])]))
+    if result["written_by"]:
+        parts.append(f"The Speaker who wrote this up is {result['speaker']} ({result['written_by']}).")
     if result["midterms"]:
         parts.append(midterms_text(result["midterms"]))
     if result["bill_id"]:
@@ -114,25 +119,34 @@ def midterms_text(held: Mapping[str, Any] | None) -> str:
     if not held["swaps"]:
         return (f"Midterms of {held['quarter']}: every senator keeps its seat. A senator can only lose it to a model "
                 "from the bench whose family has no other seat, and not if it joined after the latest session.")
-    swaps = [(swap["unseated"], swap["score"], swap["seated"]) for swap in held["swaps"]]
-    return f"Midterms of {held['quarter']}\n" + table([("lost its seat", "merit", "gained it"), *swaps], right=(1,))
+    reasons = {"merit": "least merit", "succession": "its lab has a better one"}
+    rows = [("lost its seat", "merit", "why", "gained it", "its rankings"),
+            *((swap["unseated"], swap["score"], reasons[swap["why"]], swap["seated"], swap["standing"])
+              for swap in held["swaps"])]
+    known = any(swap["standing"] for swap in held["swaps"])
+    return f"Midterms of {held['quarter']}\n" + table([row if known else row[:-1] for row in rows], right=(1,))
 
 
 def roster_json(roster: Roster) -> dict[str, Any]:
     def listing(status: str) -> list[dict[str, Any]]:
-        return [{"model_id": seat.model_id, "family": seat.org, "usd_per_1m_tokens": roster.cards[seat.model_id].price}
-                for seat in roster.by_status(status)]
+        cards = [roster.cards[seat.model_id] for seat in roster.by_status(status)]
+        return [{"model_id": card.model_id, "name": card.name, "family": card.org, "host": CLASSES[card.host].title,
+                 "usd_per_1m_tokens": card.price, "on_credit": card.cost == CREDIT, "overloaded": card.overloaded,
+                 "rankings": str(card.standing)}
+                for card in cards]
 
     return {"catalogue_of": stamp(roster.fetched_at), "seated": listing("active"), "bench": listing("bench"),
             "sitting_out": listing("unseated"),
             "excluded": [{"model_id": model_id, "why": why} for model_id, why in roster.excluded],
-            "warnings": list(roster.warnings)}
+            "rankings": {TITLES[source]: {"read_at": stamp(read_at), "knows": sum(
+                source in {place[0] for place in card.standing.places} for card in roster.cards.values())}
+                for source, read_at in roster.rankings.items()},
+            "candidates": len(roster.cards), "warnings": list(roster.warnings)}
 
 
 def roster_text(result: Mapping[str, Any]) -> str:
     def rows(seats: Sequence[Mapping[str, Any]]) -> str:
-        return table([(seat["model_id"], f"${seat['usd_per_1m_tokens']:.3f} per 1M tokens" if seat["usd_per_1m_tokens"]
-                       else "free") for seat in seats]) if seats else "  none"
+        return table([(seat["model_id"], price(seat), seat["rankings"]) for seat in seats]) if seats else "  none"
 
     parts = [f"Seated, one model for each family\n{rows(result['seated'])}",
              f"On the bench, in the order in which they are called\n{rows(result['bench'])}"]
@@ -141,15 +155,25 @@ def roster_text(result: Mapping[str, Any]) -> str:
     if result["excluded"]:
         parts.append("Candidates that may not sit\n" + table(
             [(model["model_id"], model["why"]) for model in result["excluded"]]))
-    parts.append(f"From OpenRouter's model list of {moment(result['catalogue_of'])}")
+    parts.append(f"From the model lists of {moment(result['catalogue_of'])}")
+    if result["rankings"]:
+        parts.append(f"The rankings that decide who comes first, and how many of these {result['candidates']} models "
+                     "they know\n" + table([(name, moment(ranking["read_at"]), ranking["knows"], CREDITS[name])
+                                            for name, ranking in result["rankings"].items()], right=(2,)))
     return "\n\n".join([*parts, *result["warnings"]])
+
+
+def price(seat: Mapping[str, Any]) -> str:
+    if not seat["usd_per_1m_tokens"]:
+        return f"free at {seat['host']}" + (", which is overloaded" if seat["overloaded"] else "")
+    return f"${seat['usd_per_1m_tokens']:.3f} per 1M tokens" + (f" of {seat['host']}'s credit" if seat["on_credit"]
+                                                                else "")
 
 
 def status_text(result: Mapping[str, Any]) -> str:
     parts = [f"{result['quarter']}. The Speaker is {result['speaker']}. The next quarter starts on "
              f"{moment(result['next_quarter'])}.",
-             table([*result["leaders"].items(), ("OpenRouter", f"{result['floor']}, "
-                    f"{result['openrouter_requests_today']} requests today")])]
+             table([*result["leaders"].items(), *result["hosts"].items()])]
     if result["senators"]:
         parts.append(table(
             [("Senator", "merit", "signed", "vindicated", "vetoed", "YEA on vetoed", "ballots"),

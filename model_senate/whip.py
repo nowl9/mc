@@ -1,9 +1,9 @@
 """The whip: finds the senators, seats one per family, counts the quorum, keeps the bench, and paces their calls.
 
-The roster comes from OpenRouter's live catalogue (``GET /api/v1/models``, cached in the ledger). A model may sit if it
-is free, or on the micro-budget list when paid seats are allowed, and can hold a plain text conversation. Frontier
-labs, aliases of other models, routers and specialist models (embedding, reranking, audio, moderation, tool calling)
-may not.
+The roster comes from the live catalogues of OpenRouter, NVIDIA and Vercel, cached in the ledger. A model may sit if it
+costs nothing there, if Vercel's free credit covers it, or if it is on the micro-budget list and paid seats are allowed,
+and if it can hold a plain text conversation. Frontier labs, aliases of other models, routers and specialist models
+(embedding, reranking, audio, moderation, tool calling) may not. Who comes first is up to the scout's rankings.
 """
 
 from __future__ import annotations
@@ -13,36 +13,46 @@ import re
 import threading
 import time
 from collections import defaultdict
-from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta
-from typing import Any, Callable, Collection, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Callable, Collection, Iterable, Mapping, Protocol, Sequence
 
-from .config import ConstitutionConfig, Quarter, SenateError
-from .ledger import Ledger, Midterms, Score, Seat, Swap
+from .config import HOSTS, ConstitutionConfig, Quarter, SenateError
+from .ledger import OPENROUTER, Ledger, Midterms, Score, Seat, Swap
+from .scout import TITLES, Get, Scout, Standing, key, read
 
 SPECIALIST_WORDS = frozenset(
     "embed embedding embeddings rerank reranker audio speech voice tts stt asr whisper music image video ocr "
-    "guard safeguard shield safety moderation moderator translate translation mt toolcall extract summarize".split())
+    "guard safeguard shield safety moderation moderator translate translation mt mt2 toolcall extract summarize "
+    "schematron vision".split())
 HEAVY_WORDS = frozenset("ultra max pro large opus huge xl".split())
 LIGHT_WORDS = frozenset("mini nano lite small tiny flash lightning air fast turbo instant micro edge".split())
 HEAVY_BILLIONS, LIGHT_BILLIONS = 200, 15
 
 # What the package reads from a catalogue entry. The rest (descriptions, benchmarks) is not cached.
 CATALOGUE_FIELDS = ("id", "name", "created", "context_length", "architecture", "pricing", "top_provider",
-                    "supported_parameters", "alias_target", "expiration_date", "endpoints")
+                    "supported_parameters", "alias_target", "expiration_date", "endpoints", "overloaded")
 CHAT_ENDPOINT = "/api/v1/chat/completions"
 ROUNDING = 1e-9  # 0.56 * 25 must count as 14, but is a little more in floating point
+CLEARLY_BETTER = 0.01  # how much higher the scout's score of a lab's other model must be, to take over the lab's seat
+FREE, CREDIT, PAID = range(3)
 
 
 class WhipError(SenateError):
     """No senate can be seated."""
 
 
+def host_of(model_id: str) -> str:
+    """The host behind the ``@`` of a model's id. OpenRouter's models have none."""
+    return model_id.partition("@")[2] or OPENROUTER
+
+
 @dataclass(frozen=True)
 class ModelCard:
     """A model that may sit in the senate."""
 
-    model_id: str
+    model_id: str  # as in the host's catalogue, with @nvidia or @vercel behind it if it is not OpenRouter's
     org: str
     name: str
     created: int
@@ -51,6 +61,17 @@ class ModelCard:
     completion_price: float = 0.0
     max_output: int | None = None
     parameters: frozenset[str] = frozenset()
+    overloaded: bool = False  # as its host itself says
+    standing: Standing = field(default=Standing(), compare=False)
+
+    @property
+    def host(self) -> str:
+        return host_of(self.model_id)
+
+    @property
+    def wire_id(self) -> str:
+        """The model's id in a request to its host."""
+        return self.model_id.partition("@")[0]
 
     @property
     def price(self) -> float:
@@ -58,10 +79,15 @@ class ModelCard:
         return (self.prompt_price + self.completion_price) / 2
 
     @property
+    def cost(self) -> int:
+        """FREE, CREDIT for a model that draws on Vercel's free credit, or PAID."""
+        return FREE if not self.price else CREDIT if self.host == "vercel" else PAID
+
+    @property
     def strength(self) -> tuple[int, int, int]:
-        """Orders models by weight class, then by age, then by context. OpenRouter publishes no complete quality
-        score for free models, so the weight class is read from the model's name and size."""
-        slug = self.model_id.split("/", 1)[1].split(":")[0].lower()
+        """Orders models that the rankings place alike, or do not know: by weight class, then by age, then by context.
+        The weight class is read from the model's name and size."""
+        slug = self.wire_id.split("/", 1)[1].split(":")[0].lower()
         words = set(re.split(r"[^a-z0-9]+", slug))
         sizes = [float(number) * (1000 if unit == "t" else 1)
                  for number, unit in re.findall(r"(?<![a-z0-9.])(\d+(?:\.\d+)?)([bt])(?![a-z0-9])", slug)]
@@ -82,6 +108,7 @@ class Roster:
     excluded: tuple[tuple[str, str], ...]  # free or listed models that may not sit, and why
     fetched_at: datetime
     warnings: tuple[str, ...] = ()
+    rankings: Mapping[str, datetime] = field(default_factory=dict)  # the rankings that count, and when they were read
 
     def by_status(self, status: str) -> list[Seat]:
         return [seat for seat in self.seats if seat.status == status]
@@ -97,6 +124,16 @@ class Roster:
     def quorum(self, share: float) -> int:
         """How many seats have to take part before the floor may pass a bill."""
         return math.ceil(share * len(self.active) - ROUNDING)
+
+
+class Host(Protocol):
+    """What the whip needs to know about a host."""
+
+    name: str
+    title: str
+
+    def missing(self) -> str: ...
+    def models(self) -> list[dict[str, Any]]: ...
 
 
 def org_of(model_id: str, aliases: Mapping[str, str]) -> str:
@@ -153,7 +190,12 @@ def screen(entry: Mapping[str, Any], config: ConstitutionConfig, today: date) ->
         model_id=model_id, org=org, name=entry.get("name") or model_id, created=int(entry.get("created") or 0),
         context_length=int(entry.get("context_length") or 0), prompt_price=rates[0] if rates else 0.0,
         completion_price=rates[1] if rates else 0.0, parameters=parameters,
-        max_output=(entry.get("top_provider") or {}).get("max_completion_tokens"))
+        max_output=(entry.get("top_provider") or {}).get("max_completion_tokens"),
+        overloaded=bool(entry.get("overloaded")))
+    if card.host == "vercel" and rates and card.price > config.vercel_max_cost_per_1m_tokens + ROUNDING:
+        return f"its price (${card.price:.2f} per 1M tokens) would use up Vercel's credit too fast"
+    if card.host != OPENROUTER:
+        return card if rates else "its price varies or is unknown"
     if model_id.endswith(":free"):
         return card if rates == (0, 0) else "named :free, but its price is not zero"
     if not config.allow_micro_budget_seats or model_id not in config.micro_budget_models:
@@ -170,19 +212,21 @@ def is_candidate(model_id: str, config: ConstitutionConfig) -> bool:
     return model_id.endswith(":free") or (config.allow_micro_budget_seats and model_id in config.micro_budget_models)
 
 
-def rank(cards: Iterable[ModelCard]) -> list[ModelCard]:
-    """The whip's order: every family's flagship before any family's second model. Free before paid, then strength."""
-    def merit(card: ModelCard) -> tuple:
+def rank(cards: Iterable[ModelCard], hosts: Sequence[str] = HOSTS) -> list[ModelCard]:
+    """The whip's order: every family's flagship before any family's second model, overloaded models after the others,
+    and paid models last. Otherwise the scout's score decides, then strength. A family's flagship is a free model, if it
+    has one: it saves the credit."""
+    def quality(card: ModelCard) -> tuple:
         weight, created, context = card.strength
-        return card.price > 0, -weight, -created, -context, card.model_id
+        return -round(card.standing.score, 6), -weight, -created, hosts.index(card.host), -context, card.model_id
 
     place: dict[str, int] = {}
     seen: dict[str, int] = defaultdict(int)
-    ordered = sorted(cards, key=merit)
+    ordered = sorted(cards, key=lambda card: (card.cost == PAID, card.overloaded, card.cost, quality(card)))
     for card in ordered:
         place[card.model_id] = seen[card.org]
         seen[card.org] += 1
-    return sorted(ordered, key=lambda card: place[card.model_id])
+    return sorted(ordered, key=lambda card: (place[card.model_id], card.cost == PAID, card.overloaded, quality(card)))
 
 
 def apportion(ranked: Sequence[ModelCard], current: Sequence[Seat], max_seats: int,
@@ -215,8 +259,25 @@ def merit_order(seats: Iterable[Seat], scores: Mapping[str, Score]) -> list[Seat
     return sorted(seats, key=standing)
 
 
-def elect(seats: Sequence[Seat], scores: Mapping[str, Score], count: int,
-          newcomers: Collection[str] = ()) -> tuple[list[Seat], list[Swap]]:
+def succeed(seats: Sequence[Seat], scores: Mapping[str, Score],
+            standings: Mapping[str, Standing]) -> tuple[list[Seat], list[Swap]]:
+    """A lab's seat passes to its flagship of today, if that is another model and the rankings place it clearly higher.
+    The old one goes to the bench."""
+    roster = {seat.model_id: seat for seat in seats}
+    swaps = []
+    for senator in [seat for seat in seats if seat.status == "active"]:
+        flagship = min((seat for seat in seats if seat.org == senator.org and seat.status != "unseated"),
+                       key=lambda seat: seat.priority)
+        if standings[flagship.model_id].score > standings[senator.model_id].score + CLEARLY_BETTER:
+            roster[senator.model_id] = replace(senator, status="bench")
+            roster[flagship.model_id] = replace(flagship, status="active")
+            swaps.append(Swap(senator.model_id, scores.get(senator.model_id, Score(senator.model_id)).score,
+                              flagship.model_id, "succession", str(standings[flagship.model_id])))
+    return list(roster.values()), swaps
+
+
+def elect(seats: Sequence[Seat], scores: Mapping[str, Score], count: int, newcomers: Collection[str] = (),
+          standings: Mapping[str, Standing] | None = None) -> tuple[list[Seat], list[Swap]]:
     """Midterms: the ``count`` senators with the least merit give way to the bench, in the bench's order.
 
     One seat per family still holds, so a senator keeps its seat if no bench model could legally take it. The
@@ -233,7 +294,8 @@ def elect(seats: Sequence[Seat], scores: Mapping[str, Score], count: int,
         winner = min(bench, key=lambda seat: seat.priority)
         roster[loser.model_id] = replace(loser, status="unseated")
         roster[winner.model_id] = replace(winner, status="active")
-        swaps.append(Swap(loser.model_id, scores.get(loser.model_id, Score(loser.model_id)).score, winner.model_id))
+        swaps.append(Swap(loser.model_id, scores.get(loser.model_id, Score(loser.model_id)).score, winner.model_id,
+                          standing=str(standings[winner.model_id]) if standings else ""))
     return list(roster.values()), swaps
 
 
@@ -241,20 +303,21 @@ class Bench:
     """The stand-ins for one session. A stand-in covers an offline or rate-limited senator for that session only: the
     seat still belongs to the senator, because free endpoints usually come back."""
 
-    def __init__(self, roster: Roster):
-        self._waiting = roster.bench
+    def __init__(self, roster: Roster, silent: Collection[str] = ()):
+        self._waiting = sorted(roster.bench, key=lambda seat: seat.model_id in silent)
         self._voices = {seat.model_id: seat.org for seat in roster.active}  # senator -> the family now in its seat
         self._lock = threading.Lock()
 
     def _others(self, senator: Seat) -> set[str]:
         return {org for model_id, org in self._voices.items() if model_id != senator.model_id}
 
-    def promote(self, senator: Seat) -> Seat | None:
-        """The next stand-in for this senator's seat that leaves one voice per family, or None."""
+    def promote(self, senator: Seat, closed: Collection[str] = ()) -> Seat | None:
+        """The next stand-in for this senator's seat that leaves one voice per family, or None. The same model at
+        another host comes first. Hosts that are ``closed`` have no stand-ins."""
         with self._lock:
             others = self._others(senator)
-            for stand_in in self._waiting:
-                if stand_in.org not in others:
+            for stand_in in sorted(self._waiting, key=lambda seat: key(seat.model_id) != key(senator.model_id)):
+                if stand_in.org not in others and host_of(stand_in.model_id) not in closed:
                     self._waiting.remove(stand_in)
                     self._voices[senator.model_id] = stand_in.org
                     return stand_in
@@ -270,96 +333,187 @@ class Bench:
 
 
 class Pacer:
-    """Starts OpenRouter calls at least ``openrouter_spacing_seconds`` apart, across threads and, through the ledger,
+    """Starts the calls to one host at least its ``spacing_seconds`` apart, across threads and, through the ledger,
     across every process that shares it. Calls may overlap; only their starts are spaced."""
 
-    def __init__(self, ledger: Ledger, config: ConstitutionConfig, *, clock: Callable[[], float] = time.time,
-                 sleep: Callable[[float], None] = time.sleep):
-        self._ledger = ledger
+    def __init__(self, ledger: Ledger, config: ConstitutionConfig, host: str = OPENROUTER, *,
+                 clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep):
+        self.ledger = ledger
+        self.now = clock
         self._config = config
-        self._clock = clock
+        self._host = host
         self._sleep = sleep
 
     def wait(self) -> None:
         """Sleep until this call may start, and count it. Raises WhipError if today's requests are spent."""
         while True:
-            delay = self._ledger.book_slot(self._clock(), self._config.openrouter_spacing_seconds) - self._clock()
+            delay = self.ledger.book_slot(self.now(), self._config.spacing(self._host), self._host) - self.now()
             if delay > 0:
                 self._sleep(delay)
             if not self._paused():  # a pause can begin while a call is waiting for its slot
                 break
-        if not self._ledger.count_request(self._clock(), self._config.openrouter_daily_requests):
+        if self._host == OPENROUTER and not self.ledger.count_request(self.now(),
+                                                                      self._config.openrouter_daily_requests):
             raise WhipError(f"today's {self._config.openrouter_daily_requests} OpenRouter requests are spent; "
                             "the count restarts at 00:00 UTC")
 
+    def requests_today(self) -> int:
+        """How many calls went to OpenRouter today."""
+        return self.ledger.requests_on(datetime.fromtimestamp(self.now(), timezone.utc))
+
     def hold(self, until: float) -> None:
         """Start nothing before ``until``, in any process: the account has used up its requests for this minute."""
-        self._ledger.hold_requests(min(until, self._clock() + 60))
+        self.ledger.hold_requests(min(until, self.now() + 60), self._host)
 
     def _paused(self) -> bool:
         """Whether a pause is on. The last second does not matter, because clocks are not exact. What seems to last
         longer than a minute is no pause: the clock was set back."""
-        return 1 < self._ledger.held_until() - self._clock() <= 60
+        return 1 < self.ledger.held_until(self._host) - self.now() <= 60
 
 
 class Whip:
-    def __init__(self, config: ConstitutionConfig, ledger: Ledger, fetch: Callable[[], Sequence[Mapping[str, Any]]]):
+    """``router`` is OpenRouter, whose public catalogue tells what kind of model the other hosts' models are, even if
+    the user has no key for it. ``get`` fetches the scout's rankings."""
+
+    def __init__(self, config: ConstitutionConfig, ledger: Ledger, router: Host, hosts: Mapping[str, Host],
+                 get: Get | None = None):
         self.config = config
         self.ledger = ledger
-        self._fetch = fetch
+        self._router = router
+        self._hosts = hosts
+        self._get = get
 
-    def catalogue(self, now: datetime, *, refresh: bool = False) -> tuple[list[dict[str, Any]], datetime, str]:
-        """The model list, its age and a warning. A list past its cache time is still used if OpenRouter is down."""
-        models, fetched_at = self.ledger.cached_models()
-        refresh = refresh or self.ledger.models_outdated()
-        if models and not refresh and now - fetched_at < timedelta(hours=self.config.model_cache_hours):
+    # ---- the rankings
+
+    def scout(self, now: datetime) -> list[str]:
+        """Read the rankings that count. One that cannot be read stays as it was. Returns the warnings."""
+        def look(source: str) -> list[str] | Exception:
+            try:
+                return read(source, self._get)
+            except Exception as exc:
+                return exc
+
+        wanted = [source for source, weight in self.config.ranking_weights.items() if weight and self._get]
+        if not wanted:
+            return []
+        with ThreadPoolExecutor(len(wanted)) as pool:
+            found = dict(zip(wanted, pool.map(look, wanted), strict=True))
+        known, warnings = self.ledger.rankings(), []
+        for source, result in found.items():
+            if isinstance(result, Exception):
+                last, _ = known.get(source, ([], now))
+                warnings.append(f"The ranking of {TITLES[source]} cannot be read, so "
+                                + ("the last one counts" if last else "it does not count") + f": {result}")
+                result = last
+            self.ledger.cache_ranking(source, result, now)
+        return warnings
+
+    def _rankings_missing(self, now: datetime) -> bool:
+        """Whether a ranking has never been read. After a failure, that is worth another try a day later."""
+        known = self.ledger.rankings()
+        return any(source not in known or not known[source][0] and now - known[source][1] >= timedelta(days=1)
+                   for source, weight in self.config.ranking_weights.items() if weight and self._get)
+
+    # ---- the catalogues
+
+    def catalogue(self, host: Host, now: datetime, fetch: Callable[[], Iterable[Mapping[str, Any]]], *,
+                  refresh: bool = False) -> tuple[list[dict[str, Any]], datetime, str]:
+        """A host's model list, its age and a warning. A list past its cache time is still used if the host is down."""
+        models, fetched_at = self.ledger.cached_models(host.name)
+        if not refresh and not self._stale(host, now):
             return models, fetched_at, ""
         try:
-            live = [{name: entry[name] for name in CATALOGUE_FIELDS if name in entry} for entry in self._fetch()
+            live = [{name: entry[name] for name in CATALOGUE_FIELDS if name in entry} for entry in fetch()
                     if "/" in entry["id"]]
             if not live:
                 raise WhipError("the list is empty")
         except Exception as exc:
             if not models:
-                raise WhipError(f"cannot read OpenRouter's model list, and none is cached: {exc}") from exc
-            return models, fetched_at, f"OpenRouter's model list is unreachable ({exc}); using the one cached " \
+                raise WhipError(f"cannot read {host.title}'s model list, and none is cached: {exc}") from exc
+            return models, fetched_at, f"{host.title}'s model list is unreachable ({exc}); using the one cached " \
                                        f"{fetched_at:%Y-%m-%d %H:%M} UTC"
-        self.ledger.cache_models(live, now)
+        self.ledger.cache_models(live, now, host.name)
         return live, now, ""
 
-    def convene(self, now: datetime, *, refresh: bool = False) -> Roster:
-        """The current roster, brought up to date with the catalogue."""
-        models, fetched_at, warning = self.catalogue(now, refresh=refresh)
+    def _stale(self, host: Host, now: datetime) -> bool:
+        models, fetched_at = self.ledger.cached_models(host.name)
+        return not models or self.ledger.models_outdated(host.name) or \
+            now - fetched_at >= timedelta(hours=self.config.model_cache_hours)
+
+    def convene(self, now: datetime, *, refresh: bool = False,
+                progress: Callable[[str], None] = lambda message: None) -> Roster:
+        """The current roster, brought up to date with the catalogues."""
+        others = [host for host in self._hosts.values() if host is not self._router and not host.missing()]
+        if refresh or any(self._stale(host, now) for host in (self._router, *others)):
+            progress("The whip looks up which models can be had, and how they rank")
+        warnings = self.scout(now) if refresh or self._rankings_missing(now) else []
+        weights = self.config.ranking_weights
+        rankings = {source: found for source, found in self.ledger.rankings().items() if found[0] and weights[source]}
+        scout = Scout({source: names for source, (names, _) in rankings.items()}, weights)
+        public, fetched_at, warning = self.catalogue(self._router, now, self._router.models, refresh=refresh)
+        warnings += [warning] if warning else []
+        entries = list(public) if self._router.name in self._hosts and not (others and self._router.missing()) else []
+        described = {key(entry["id"]): entry for entry in reversed(public) if not entry["id"].startswith("~")}
+
+        def describe(model_id: str) -> Mapping[str, Any] | None:
+            """What OpenRouter's catalogue says about this model. None if neither it nor Arena knows it as a general
+            model: then it is probably made for something else."""
+            return described.get(key(model_id)) or ({} if scout.knows(model_id) else None)
+
+        def offers(host: Host) -> tuple[list[dict[str, Any]], str]:
+            try:
+                found, _, warning = self.catalogue(host, now, lambda: host.models(describe), refresh=refresh)
+                return found, warning
+            except WhipError as exc:
+                return [], str(exc)
+
+        if others:
+            with ThreadPoolExecutor(len(others)) as pool:
+                for found, warning in pool.map(offers, others):
+                    entries += found
+                    warnings += [warning] if warning else []
+
         cards, excluded = [], []
-        for entry in models:
+        for entry in entries:
             try:
                 verdict = screen(entry, self.config, now.date())
             except (ArithmeticError, AttributeError, TypeError, ValueError) as exc:
                 verdict = f"its catalogue entry cannot be read: {exc}"
             if isinstance(verdict, ModelCard):
-                cards.append(verdict)
+                cards.append(replace(verdict, standing=scout.standing(verdict.model_id)))
             elif is_candidate(entry["id"], self.config):
                 excluded.append((entry["id"], verdict))
-        ranked = rank(cards)
+        ranked = rank(cards, self.config.hosts)
 
         def fit(current: list[Seat]) -> list[Seat]:
             last = self.ledger.last_midterms()
-            sitting_out = {swap.unseated for swap in last.swaps} if last else set()
+            sitting_out = {swap.unseated for swap in last.swaps if swap.why == "merit"} if last else set()
             return apportion(ranked, merit_order(current, self.ledger.scores()), self.config.max_seats, sitting_out)
 
         seats = self.ledger.update_seats(fit)
         return Roster(tuple(seats), {card.model_id: card for card in ranked}, tuple(sorted(excluded)), fetched_at,
-                      (warning,) if warning else ())
+                      tuple(warnings), {source: read_at for source, (_, read_at) in rankings.items()})
 
-    def hold_midterms(self, now: datetime, *, again: bool = False) -> Midterms | None:
-        """Hold this quarter's midterms. None if they were already held and ``again`` is not set."""
+    def hold_midterms(self, now: datetime, *, again: bool = False,
+                      progress: Callable[[str], None] = lambda message: None) -> tuple[Midterms | None, Roster]:
+        """Hold this quarter's midterms, for which the scout looks up the best models that can be had now. None if they
+        were already held and ``again`` is not set. The roster is the one before, with the scout's warnings."""
         quarter = Quarter.of(now)
+        due = again or not self.ledger.held_in(quarter)
+        roster = self.convene(now, refresh=due, progress=progress)
+        if not due:
+            return None, roster
+        standings = {model_id: card.standing for model_id, card in roster.cards.items()}
 
         def vote(seats: list[Seat], scores: dict[str, Score]) -> tuple[list[Seat], list[Swap]]:
             last, senate = self.ledger.last_midterms(), self.ledger.last_senate()
             if last and last.quarter != str(quarter):  # those who lost a seat then have sat out their term
                 seats = [replace(seat, status="bench") if seat.status == "unseated" else seat for seat in seats]
             newcomers = {seat.model_id for seat in seats} - senate if senate else ()
-            return elect(seats, scores, self.config.midterm_seats, newcomers)
+            seats, swaps = elect(seats, scores, self.config.midterm_seats, newcomers, standings)
+            if self.config.midterm_successions:
+                seats, successions = succeed(seats, scores, standings)
+                swaps += successions
+            return seats, swaps
 
-        return self.ledger.hold_midterms(vote, quarter, now, again=again)
+        return self.ledger.hold_midterms(vote, quarter, now, again=again), roster

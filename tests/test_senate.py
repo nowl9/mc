@@ -38,14 +38,17 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from model_senate import cli, dryrun, mcp_server, prompts, providers  # noqa: E402
+from model_senate import cli, dryrun, mcp_server, prompts, providers, whip  # noqa: E402
 from model_senate.chamber import (  # noqa: E402
-    BALLOT_KEYS, Chamber, Docket, Malformed, Outcome, anonymise, count_votes, parse_ballot, parse_docket, parse_opinion,
-    read_json, split_ruling)
+    BALLOT_KEYS, Chamber, Docket, Duty, Malformed, Outcome, anonymise, count_votes, parse_ballot, parse_docket,
+    parse_opinion, read_json, split_ruling)
 from model_senate.config import (  # noqa: E402
     LEADERS, ConfigError, ConstitutionConfig, SenateError, from_dict, load_constitution, resolve_db_path)
+from model_senate.hosts import Floor, Nvidia, Vercel  # noqa: E402
 from model_senate.ledger import Ballot, Bill, Ledger, LedgerError, Score, Seat, SessionRecord  # noqa: E402
-from model_senate.providers import ChatGPT, Claude, Gemini, OpenRouter, ProviderError  # noqa: E402
+from model_senate.providers import (  # noqa: E402
+    ChatGPT, Claude, ClaudeAPI, ClaudeCode, Gemini, OpenRouter, ProviderError, Reply)
+from model_senate.scout import Ranking, Scout, read  # noqa: E402
 from model_senate.whip import Bench, ModelCard, Pacer, Roster, Whip, WhipError, elect, rank, screen  # noqa: E402
 
 KEY = "sk-or-secret"
@@ -119,8 +122,9 @@ class ScriptedLeader:
     def missing(self) -> str:
         return self.senate.missing.get(self.name, "")
 
-    def complete(self, system: str, user: str, *, court: bool = False) -> str:
-        return self.senate.reply(self.name, system, user, court)
+    def complete(self, system: str, user: str, *, court: bool = False) -> Reply:
+        text = self.senate.reply(self.name, system, user, court)
+        return Reply(text, f"{self.name}-{'court' if court else 'routine'}")
 
 
 class Senate:
@@ -132,10 +136,11 @@ class Senate:
         self.catalogue = [entry(model(name)) for name in FAMILIES[:seats + bench]]
         self.config = ConstitutionConfig(**{"max_seats": seats, **rules})
         self.ledger = Ledger(path)
-        pacer = Pacer(self.ledger, self.config, clock=self.clock.time, sleep=self.clock.sleep)
-        self.chamber = Chamber(self.config, self.ledger, OpenRouter(self.config, pacer, KEY, send=self.send),
-                               {name: ScriptedLeader(name, self) for name in LEADERS}, now=self.clock.now,
-                               clock=self.clock.time, rng=random.Random(seed), workers=workers)
+        floor = Floor(self.config, self.ledger, {"OPENROUTER_API_KEY": KEY}, send=self.send, clock=self.clock.time,
+                      sleep=self.clock.sleep)
+        self.router = floor.router
+        self.chamber = Chamber(self.config, self.ledger, floor, {name: ScriptedLeader(name, self) for name in LEADERS},
+                               now=self.clock.now, clock=self.clock.time, rng=random.Random(seed), workers=workers)
         self.requests: list[tuple[str, str]] = []
         self.calls: list[Call] = []
         # The script. Models are named by their family.
@@ -269,8 +274,9 @@ def isolation(tmp_path, monkeypatch):
             raise AssertionError("a test tried to use the network")
         return connect(self, address)
 
-    for name in ("OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CODEX_HOME", "MODEL_PROXY_HOST",
-                 "MODEL_PROXY_API_KEY", "MODEL_SENATE_DB", "MODEL_SENATE_CONSTITUTION",
+    for name in ("OPENROUTER_API_KEY", "NVIDIA_API_KEY", "AI_GATEWAY_API_KEY", "ANTHROPIC_API_KEY",
+                 "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
+                 "MODEL_PROXY_HOST", "MODEL_PROXY_API_KEY", "MODEL_SENATE_DB", "MODEL_SENATE_CONSTITUTION",
                  *(name for name in os.environ if name.lower().endswith("_proxy"))):
         monkeypatch.delenv(name, raising=False)
     (tmp_path / "bin").mkdir()
@@ -321,7 +327,7 @@ def test_default_rules():
     assert (CONFIG.quorum, CONFIG.supermajority, CONFIG.openrouter_spacing_seconds) == (0.6, 0.6, 3.5)
     assert CONFIG.excluded_prefixes == {"openai", "google", "anthropic"}
     assert CONFIG.allow_micro_budget_seats is False and CONFIG.max_cost_per_1m_tokens == 0.10
-    assert (CONFIG.claude_model, CONFIG.claude_court_model) == ("claude-sonnet-4-6", "claude-opus-4-6")
+    assert (CONFIG.claude_model, CONFIG.claude_court_model) == ("claude-sonnet-5-6", "claude-opus-5-6")
     assert (CONFIG.merit_justices, CONFIG.midterm_seats, CONFIG.model_cache_hours) == (3, 2, 24)
     assert (CONFIG.pocket_sign_hours, CONFIG.pocket_sign_on_next_query) == (24, True)
     assert (CONFIG.max_seats, CONFIG.openrouter_daily_requests, CONFIG.ballot_reprompts) == (12, 1000, 1)
@@ -414,7 +420,7 @@ def test_a_lab_is_known_by_every_form_of_its_name(make):
     senate.catalogue += [entry("meta/muse-2:free"), entry("zhipu/glm-4:free"), entry("z-ai/glm-5:free")]
     senate.chamber.roster()
     assert senate.seated() == ["bravo", "z-ai"]
-    assert senate.config.org_aliases == {"meta-llama": "meta", "bytedance-seed": "bytedance", "zhipu": "z-ai"}
+    assert senate.config.org_aliases == {**CONFIG.org_aliases, "zhipu": "z-ai"} and CONFIG.org_aliases["meta-llama"]
 
 
 def test_where_the_constitution_and_the_ledger_live(tmp_path, monkeypatch):
@@ -496,6 +502,35 @@ def test_a_leader_who_failed_once_is_not_asked_again(make):
     assert senate.ask().ruling.startswith("Plan A") and senate.asked("write_up") == ["claude"]
 
 
+def test_the_exact_model_behind_every_answer_is_known(make):
+    senate = make()
+    senate.challenges["golf"] = "{alpha}: its total is wrong"
+    outcome = senate.ask()
+    assert (outcome.framed_by, outcome.written_by) == (
+        Duty("ChatGPT", "chatgpt-routine"), Duty("ChatGPT", "chatgpt-court"))
+    assert {opinion.justice: opinion.model for opinion in outcome.court.opinions} == {
+        **{model(name): model(name) for name in ("charlie", "delta", "echo")},
+        "Claude": "claude-court", "Gemini": "gemini-court"}
+
+    senate.down["chatgpt", "write_up"] = ProviderError("busy", "overloaded")
+    outcome = senate.ask()
+    assert (outcome.framed_by.leader, outcome.written_by.leader) == ("ChatGPT", "Claude")
+    senate.missing = dict.fromkeys(LEADERS, "not signed in")
+    outcome = senate.ask()
+    assert outcome.framed_by is None and outcome.written_by is None and outcome.ruling
+
+
+def test_what_a_leader_notes_about_its_answer_is_a_warning(make):
+    senate, note = make(), "Another model answers for ChatGPT."
+    leader = senate.chamber.leaders["chatgpt"]
+    usual = leader.complete
+    leader.complete = lambda *args, **options: replace(usual(*args, **options), note=note)
+    heard = []
+    outcome = senate.chamber.consult("Q", "", heard.append)
+    assert outcome.framed_by.leader == outcome.written_by.leader == "ChatGPT"
+    assert outcome.warnings == (note,) and heard.count(note) == 1
+
+
 def test_the_senate_rules_without_any_leader(make):
     senate = make()
     senate.missing = dict.fromkeys(LEADERS, "not signed in")
@@ -520,7 +555,7 @@ def test_one_seat_per_family_and_the_rest_on_the_bench(make):
     for _ in range(20):
         random.shuffle(listed)
         senate.catalogue = listed
-        roster = Whip(senate.config, Ledger(":memory:"), senate.chamber.floor.models).convene(Q4)
+        roster = Whip(senate.config, Ledger(":memory:"), senate.router, {"openrouter": senate.router}).convene(Q4)
         assert len({seat.org for seat in roster.active}) == len(roster.active)
         choices.add((tuple(seat.model_id for seat in roster.active), tuple(seat.model_id for seat in roster.bench)))
     (seated, bench), = choices  # the order of the list does not matter
@@ -677,7 +712,7 @@ def test_a_paid_model_is_refused_before_money_is_spent(make, model_id, toggle):
     senate = make(allow_micro_budget_seats=toggle)
     card = ModelCard(model_id, "tencent", "Hy4", 0, 1000, prompt_price=0.035, completion_price=0.1405)
     with pytest.raises(ProviderError, match="costs money"):
-        senate.chamber.floor.complete(card, prompts.PROPOSE, "")
+        senate.router.complete(card, prompts.PROPOSE, "")
     assert senate.requests == []
 
 
@@ -700,7 +735,9 @@ def test_the_model_list_is_cached_for_a_day(tmp_path):
 
     def convene(age: timedelta, **options):
         ledger = Ledger(tmp_path / "senate.db")  # as a new process would
-        return Whip(CONFIG, ledger, lambda: fetched.append(age) or [entry(model("alpha"))]).convene(Q4 + age, **options)
+        router = SimpleNamespace(name="openrouter", title="OpenRouter", missing=lambda: "", models=lambda: (
+            fetched.append(age) or [entry(model("alpha"))]))
+        return Whip(CONFIG, ledger, router, {"openrouter": router}).convene(Q4 + age, **options)
 
     convene(0 * HOUR)
     convene(24 * HOUR - timedelta(seconds=1))
@@ -739,7 +776,7 @@ def test_an_empty_model_list_unseats_nobody(make):
 def test_a_list_without_a_fit_model_is_an_error(make):
     senate = make()
     senate.catalogue = [entry("openai/gpt-oss-120b:free"), entry("acme/plain")]
-    with pytest.raises(SenateError, match="lists no model that may hold a seat"):
+    with pytest.raises(SenateError, match="no model of OpenRouter may hold a seat"):
         senate.ask()
     assert senate.calls == []
 
@@ -829,8 +866,8 @@ def test_a_minute_limit_that_does_not_end_is_reported_and_still_pauses_the_next_
     senate = make()
     senate.down["alpha"] = failure(429, "Rate limit exceeded: free-models-per-min")
     with pytest.raises(ProviderError, match="the account's requests for this minute are used up"):
-        senate.chamber.floor.complete(ALPHA, prompts.PROPOSE, "")
-    senate.chamber.floor.complete(replace(ALPHA, model_id=model("bravo")), prompts.PROPOSE, "")
+        senate.router.complete(ALPHA, prompts.PROPOSE, "")
+    senate.router.complete(replace(ALPHA, model_id=model("bravo")), prompts.PROPOSE, "")
     assert [(call.who, call.at - Q4.timestamp()) for call in senate.calls] == [
         ("alpha", 0), ("alpha", 60), ("bravo", 120)]
 
@@ -852,8 +889,8 @@ def test_a_pause_also_holds_the_calls_that_already_have_a_slot():
 
 def test_a_pause_lasts_a_minute_at_most(make):
     senate = make()
-    senate.chamber.floor._pacer.hold(senate.clock.time() + 3600)  # what OpenRouter's clock may say, or ours
-    senate.chamber.floor._pacer.wait()
+    senate.router._pacer.hold(senate.clock.time() + 3600)  # what OpenRouter's clock may say, or ours
+    senate.router._pacer.wait()
     assert senate.clock.now() - Q4 == timedelta(seconds=60)
 
 
@@ -867,7 +904,7 @@ def test_a_pause_does_not_let_new_calls_overtake_those_that_wait():
 @pytest.mark.parametrize("back", [30, 48 * 3600], ids="{} s".format)
 def test_a_clock_that_is_set_back_does_not_stall_the_senate(make, back):
     senate = make()
-    pacer = senate.chamber.floor._pacer
+    pacer = senate.router._pacer
     pacer.hold(float("inf"))
     pacer.wait()
     senate.clock.sleep(-back)
@@ -880,7 +917,7 @@ def test_a_call_counts_for_the_day_on_which_it_starts(make):
     start = datetime(2026, 12, 24, 23, 59, 58, tzinfo=timezone.utc)
     senate = make(start=start)
     for _ in range(3):
-        senate.chamber.floor._pacer.wait()
+        senate.router._pacer.wait()
     assert [senate.ledger.requests_on(start + days * 24 * HOUR) for days in (0, 1)] == [1, 2]
 
 
@@ -953,7 +990,7 @@ def answer(content="fine", finish="stop", **extra) -> dict:
     "a free model that charges": (200, answer(usage={"cost": 0.02}), "account", "charged $0.02"),
 })
 def test_what_an_openrouter_failure_means(make, status, body, kind, text):
-    floor = make().chamber.floor
+    floor = make().router
     floor._send = lambda *args: (status, b"\n    \n" + json.dumps(body).encode())
     with pytest.raises(ProviderError, match=re.escape(text)) as caught:
         floor.complete(ALPHA, "", "")
@@ -966,7 +1003,7 @@ def test_a_text_is_cut_to_one_line():
 
 def test_an_error_without_a_key_stays_readable(make):
     senate = make()
-    floor = OpenRouter(CONFIG, senate.chamber.floor._pacer, "", send=lambda *args: (
+    floor = OpenRouter(CONFIG, senate.router._pacer, "", send=lambda *args: (
         503, json.dumps(failure(503, "Down for maintenance")[1]).encode()))
     with pytest.raises(ProviderError, match="^Down for maintenance$"):
         floor.models()
@@ -985,7 +1022,7 @@ def test_a_broken_reply_is_a_busy_model(make, reply):
             raise reply
         return reply
 
-    floor = make().chamber.floor
+    floor = make().router
     floor._send = send
     with pytest.raises(ProviderError) as caught:
         floor.complete(ALPHA, "", "")
@@ -1008,8 +1045,8 @@ def test_a_surprise_costs_one_voice_and_is_not_quoted(make):
 })
 def test_what_counts_as_the_answer(make, content):
     senate = make()
-    senate.chamber.floor._send = lambda *args: (200, json.dumps(answer(content)).encode())
-    assert senate.chamber.floor.complete(ALPHA, "", "") == "the answer"
+    senate.router._send = lambda *args: (200, json.dumps(answer(content)).encode())
+    assert senate.router.complete(ALPHA, "", "") == "the answer"
 
 
 @pytest.mark.parametrize("text", ["Repair it.", "**Repair it.**", "## Repair it", '{"1st_choice": "Bill_1"}'])
@@ -1025,18 +1062,18 @@ def test_an_answer_can_follow_its_reasoning_at_once(text):
 })
 def test_an_answer_may_mention_the_tags(make, content):
     senate = make()
-    senate.chamber.floor._send = lambda *args: (200, json.dumps(answer(content)).encode())
-    assert senate.chamber.floor.complete(ALPHA, "", "") == content
+    senate.router._send = lambda *args: (200, json.dumps(answer(content)).encode())
+    assert senate.router.complete(ALPHA, "", "") == content
 
 
 def test_what_a_senator_is_sent(make):
     senate, bodies = make(senator_max_tokens=5000), []
-    senate.chamber.floor._send = lambda method, url, headers, body, timeout: (
+    senate.router._send = lambda method, url, headers, body, timeout: (
         bodies.append(json.loads(body)) or (200, json.dumps(answer()).encode()))
     thinker = replace(ALPHA, parameters=frozenset({"reasoning", "response_format"}), max_output=2000)
-    senate.chamber.floor.complete(ALPHA, "SYSTEM", "USER", json_reply=True)
-    senate.chamber.floor.complete(thinker, "SYSTEM", "USER", json_reply=True)
-    senate.chamber.floor.complete(thinker, "SYSTEM", "USER")
+    senate.router.complete(ALPHA, "SYSTEM", "USER", json_reply=True)
+    senate.router.complete(thinker, "SYSTEM", "USER", json_reply=True)
+    senate.router.complete(thinker, "SYSTEM", "USER")
     common = {"model": model("alpha"), "plugins": [{"id": "web", "enabled": False}],  # or an account can pay for it
               "messages": [{"role": "system", "content": "SYSTEM"}, {"role": "user", "content": "USER"}]}
     thinking = {**common, "max_tokens": 2000, "reasoning": {"effort": "high", "exclude": True}}
@@ -1053,10 +1090,10 @@ def test_a_host_that_rejects_json_mode_is_asked_without_it(make):
             return 400, json.dumps(failure(400, "response_format is not supported")[1]).encode()
         return senate.send(method, url, headers, body, timeout)
 
-    senate.chamber.floor._send = send
+    senate.router._send = send
     assert senate.ask().tally.ballots == 7 and len(rejected) == 7
 
-    senate.chamber.floor._send = senate.send
+    senate.router._send = senate.send
     senate.down["golf", "vote"] = RATE_LIMITED
     senate.ask()
     assert senate.asked("vote").count("golf") == 2, "a busy host is asked no more often than for a bill"
@@ -1064,14 +1101,14 @@ def test_a_host_that_rejects_json_mode_is_asked_without_it(make):
 
 def test_a_closed_account_also_stops_the_calls_that_wait_for_a_slot(make):
     senate = make()
-    floor = senate.chamber.floor
+    floor = senate.router
     senate.down["alpha"] = failure(401, "User not found")
     for _ in range(2):
         with pytest.raises(ProviderError, match="rejected OPENROUTER_API_KEY"):
             floor.complete(ALPHA, prompts.PROPOSE, "")
     assert senate.asked("propose") == ["alpha"]
     senate.down.clear()
-    assert floor.requests_left() == 1000 and floor.complete(ALPHA, prompts.PROPOSE, ""), "the next session tries again"
+    assert floor.open(1) == "" and floor.complete(ALPHA, prompts.PROPOSE, ""), "the next session tries again"
 
 
 @cases("status, body", {
@@ -1081,14 +1118,14 @@ def test_a_closed_account_also_stops_the_calls_that_wait_for_a_slot(make):
 })
 def test_a_session_does_not_need_the_count_of_requests(make, status, body):
     senate = make()
-    senate.chamber.floor._send = lambda method, url, *rest: (
+    senate.router._send = lambda method, url, *rest: (
         (status, json.dumps(body).encode()) if url.endswith("/key") else senate.send(method, url, *rest))
     assert senate.ask().decided_by == "floor"
 
 
 def test_a_rejected_key_fails_before_anything_is_spent(make):
     senate = make()
-    senate.chamber.floor._send = lambda method, url, *rest: (
+    senate.router._send = lambda method, url, *rest: (
         (401, json.dumps(failure(401, "User not found")[1]).encode()) if url.endswith("/key")
         else senate.send(method, url, *rest))
     with pytest.raises(SenateError, match="rejected OPENROUTER_API_KEY"):
@@ -1127,8 +1164,8 @@ def web():
 def test_the_real_transport(web):
     web.answers += [(429, {}, b"too many"), (302, {"Location": "/elsewhere"}, b""), (200, {}, b"moved")]
     key = {"Authorization": "Bearer key"}
-    assert providers.send("POST", f"{web.url}/chat", key, b"{}", 5) == (429, b"too many"), "an error has a body too"
-    assert providers.send("GET", f"{web.url}/models", key, None, 5) == (200, b"moved")
+    assert providers.send("POST", f"{web.url}/chat", key, b"{}", 5)[:2] == (429, b"too many"), "an error has a body too"
+    assert providers.send("GET", f"{web.url}/models", key, None, 5)[:2] == (200, b"moved")
     assert web.seen == [("/chat", "Bearer key", b"{}"), ("/models", "Bearer key", b""), ("/elsewhere", None, b"")], (
         "a redirect can lead to any host, so the key does not follow it")
 
@@ -1136,7 +1173,7 @@ def test_the_real_transport(web):
 @pytest.mark.parametrize("key", ["sk-or-\nsecret", "sk or secret", "sk-or-secret\u2026"], ids=ascii)
 def test_a_key_that_no_header_can_carry_is_not_used(anthropic_sdk, key):
     for name, provider in (("OPENROUTER_API_KEY", OpenRouter(CONFIG, None, key)), ("ANTHROPIC_API_KEY",
-                                                                                   Claude(CONFIG, key))):
+                                                                                   ClaudeAPI(CONFIG, key))):
         assert provider.missing().startswith(f"{name} holds a space") and "secret" not in provider.missing()
 
 
@@ -1171,6 +1208,804 @@ def test_no_call_is_ever_made_to_a_paid_model_by_default(make):
     senate.challenges["golf"] = "{foxtrot}: its total is wrong"
     outcome = senate.ask()
     assert outcome.court and {call.who for call in senate.calls} == {*FAMILIES, *LEADERS}
+
+
+# ------------------------------------------------------------------------------------------ NVIDIA and Vercel
+
+
+class Network:
+    """A transport that answers by the start of the address. An answer is a status and a body, a body alone, or a
+    function of the request; a list is used up. ``seen`` holds the requests."""
+
+    def __init__(self, answers: dict):
+        self.answers = answers
+        self.seen: list[SimpleNamespace] = []
+
+    def __call__(self, method, url, headers, body, timeout):
+        self.seen.append(SimpleNamespace(method=method, url=url, headers=dict(headers),
+                                         body=json.loads(body) if body else None))
+        name = max((name for name in self.answers if url.startswith(name)), key=len)
+        answer = self.answers[name]
+        answer = answer.pop(0) if isinstance(answer, list) else answer
+        answer = answer(self.seen[-1]) if callable(answer) else answer
+        if isinstance(answer, Exception):
+            raise answer
+        status, content, *headers = answer if isinstance(answer, tuple) else (200, answer)
+        return status, content if isinstance(content, bytes) else json.dumps(content).encode(), *headers
+
+
+def said_by_host(text: str = "OK", **more) -> dict:
+    return {"choices": [{"message": {"content": text}, "finish_reason": "stop"}], **more}
+
+
+def client(host: type, answers: dict, *, clock: Clock | None = None, ledger: Ledger | None = None, **rules):
+    """A client of this host, its transport and its clock."""
+    clock, network, config = clock or Clock(Q4), Network(answers), ConstitutionConfig(**rules)
+    pacer = Pacer(ledger or Ledger(":memory:"), config, host.name, clock=clock.time, sleep=clock.sleep)
+    return host(config, pacer, "the-key", send=network), network, clock
+
+
+SHELF = f"{Nvidia.CATALOGUE}/search"
+KIMI = ModelCard("moonshotai/kimi-k3.1-pro@nvidia", "moonshotai", "Kimi", 0, 1000, max_output=9000,
+                 parameters=frozenset({"max_tokens", "reasoning_effort", "reasoning_effort=high"}))
+
+
+def resource(name: str, publisher: str, *labels: str) -> dict:
+    return {"name": name, "labels": [{"key": "publisher", "unresolvedValues": [publisher]},
+                                     {"key": "general", "unresolvedValues": ["a100", *labels]}]}
+
+
+def interface(**properties) -> str:
+    return json.dumps({"paths": {"/v1/chat/completions": {"post": {"requestBody": {"content": {"application/json": {
+        "schema": {"$ref": "#/parts/Request"}}}}}}}, "parts": {"Request": {"properties": properties}}})
+
+
+def test_which_models_nvidia_offers_for_nothing():
+    twins = {"moonshotai/kimi-k3.1-pro": {"name": "MoonshotAI: Kimi K3.1 Pro", "created": 7, "context_length": 1},
+             "z-ai/glm-5.3-flash": {"context_length": 5000}, "qwen/qwen4-35b-a3b": {}}
+    free = "nim_type_preview"
+    nvidia, network, _ = client(Nvidia, {
+        f"{Nvidia.API}/models": {"data": [{"id": model_id} for model_id in (*twins, "nvidia/embed-qa")]},
+        SHELF: {"results": [
+            {"groupValue": "_scored", "resources": [resource("kimi-k3_1-pro", "moonshotai", free)]},
+            {"groupValue": "ENDPOINT", "resources": [
+                resource("kimi-k3_1-pro", "MoonshotAI", free), resource("glm-5-3-flash", "z-ai", free),
+                resource("qwen4-35b-a3b", "qwen", "nim_type_run_anywhere"), resource("embed-qa", "nvidia", free),
+                resource("not-served", "acme", free), {"name": "unlabelled", "labels": []}]}]},
+        f"{Nvidia.CATALOGUE}/endpoints/{Nvidia.SHELF}/kimi-k3_1-pro/spec": {
+            "attributes": '{"specifications": {"contextLength": 262144}, "showUnavailableBanner": true}',
+            "openAPISpec": interface(
+                max_tokens={"anyOf": [{"type": "null"}, {"maximum": 65536}]},
+                reasoning_effort={"enum": ["low", "high"]})},
+        f"{Nvidia.CATALOGUE}/endpoints/{Nvidia.SHELF}/glm-5-3-flash/spec": (500, b"")})
+    kimi, glm = (screen(offer, CONFIG, date(2026, 12, 24)) for offer in nvidia.models(twins.get))
+    assert (kimi.model_id, kimi.wire_id, kimi.org, kimi.name) == (
+        "moonshotai/kimi-k3.1-pro@nvidia", "moonshotai/kimi-k3.1-pro", "moonshotai", "MoonshotAI: Kimi K3.1 Pro")
+    assert (kimi.host, kimi.cost, kimi.created, kimi.context_length, kimi.max_output) == ("nvidia", 0, 7, 262144, 65536)
+    assert kimi.parameters == {"max_tokens", "reasoning_effort", "reasoning_effort=low", "reasoning_effort=high"}
+    assert (glm.model_id, glm.context_length, glm.max_output) == ("z-ai/glm-5.3-flash@nvidia", 5000, None)
+    assert (kimi.overloaded, glm.overloaded) == (True, False)
+    assert not any("Authorization" in request.headers for request in network.seen), "public pages need no key"
+
+
+def stream(*chunks, end: str = "data: [DONE]\n\n") -> bytes:
+    """A reply in pieces, as NVIDIA sends it."""
+    return (": hello\n\n" + "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + end).encode()
+
+
+def piece(text: str | None = None, finish: str | None = None, **more) -> dict:
+    return {"choices": [{"delta": {"content": text, **more}, "finish_reason": finish}]}
+
+
+def test_what_nvidia_is_sent():
+    nvidia, network, _ = client(Nvidia, {Nvidia.API: stream(
+        piece(reasoning_content="hm"), piece(" THE "), piece("ANSWER"), {"choices": []}, piece(finish="stop"))})
+    assert nvidia.complete(KIMI, "SYSTEM", "USER", json_reply=True) == "THE ANSWER"
+    nvidia.complete(replace(KIMI, max_output=None, parameters=frozenset({"response_format"})), "SYSTEM", "USER",
+                    json_reply=True)
+    first, second = network.seen
+    assert (first.method, first.url) == ("POST", "https://integrate.api.nvidia.com/v1/chat/completions")
+    assert first.headers == {"Authorization": "Bearer the-key"}
+    assert first.body == {
+        "model": "moonshotai/kimi-k3.1-pro", "max_tokens": 9000, "stream": True, "reasoning_effort": "high",
+        "messages": [{"role": "system", "content": "SYSTEM"}, {"role": "user", "content": "USER"}]}
+    assert (second.body["response_format"], second.body["max_tokens"]) == ({"type": "json_object"}, 32_000)
+    assert "reasoning_effort" not in second.body, "these endpoints refuse what they do not know"
+
+
+@cases("reply, kind, text", {
+    "it breaks off": (stream(piece("half"), end=""), "unusable", "broke off"),
+    "it is cut off": (stream(piece("half"), piece(finish="length")), "unusable", "cut off at 9000 tokens"),
+    "it only thinks": (stream(piece(reasoning_content="hm"), piece(finish="stop")), "unusable", "empty"),
+    "an error in the middle": (stream(piece("half"), {"error": {"message": "worker lost"}}), "busy", "worker lost"),
+    "a chunk that is none": (stream(piece("half"), end="data: {oops\n\n"), "busy", "HTTP 200"),
+    "accepted, but no reply": ((202, b""), "busy", "HTTP 202"),
+    "silence": (TimeoutError(), "silent", "no answer within 120 s"),
+})
+def test_what_can_go_wrong_in_a_stream(reply, kind, text):
+    nvidia, *_ = client(Nvidia, {Nvidia.API: reply})
+    with pytest.raises(ProviderError, match=text) as caught:
+        nvidia.complete(KIMI, "", "")
+    assert caught.value.kind == kind
+
+
+def test_a_reply_that_does_not_come_in_pieces_is_read_too():
+    nvidia, *_ = client(Nvidia, {Nvidia.API: said_by_host("WHOLE")})
+    assert nvidia.complete(KIMI, "", "") == "WHOLE"
+
+
+def test_nvidia_is_asked_again_without_what_it_did_not_want():
+    refusal = (422, {"error": {"message": "input rejected by content safety screening"}})
+    nvidia, network, _ = client(Nvidia, {Nvidia.API: [refusal, said_by_host(), refusal, refusal]})
+    picky = replace(KIMI, parameters=KIMI.parameters | {"response_format"})
+    assert nvidia.complete(picky, "", "", json_reply=True) == "OK"
+    assert network.seen[0].body.keys() - network.seen[1].body.keys() == {"response_format", "reasoning_effort"}
+    with pytest.raises(ProviderError, match="content safety"):
+        nvidia.complete(picky, "", "")
+    assert len(network.seen) == 4
+
+
+@pytest.mark.parametrize("status", [403, 429])
+def test_the_second_refusal_ends_the_calls_to_nvidia(status):
+    nvidia, network, _ = client(Nvidia, {Nvidia.API: (status, {"title": "No"})})
+    kinds = []
+    for name in ("kimi", "kimi", "glm", "step"):
+        with pytest.raises(ProviderError) as caught:
+            nvidia.complete(replace(KIMI, model_id=f"x/{name}@nvidia"), "", "")
+        kinds.append(caught.value.kind)
+    usual = "gone" if status == 403 else "busy"
+    assert kinds == [usual, usual, "account", "account"] and len(network.seen) == 3
+    assert "NVIDIA refused two models" in str(caught.value)
+    assert nvidia.open(1) == ""
+    with pytest.raises(ProviderError) as caught:
+        nvidia.complete(KIMI, "", "")
+    assert caught.value.kind == usual, "the next session begins anew"
+
+
+@cases("status, body, kind, text", {
+    "a refusal": (403, {"status": 403, "title": "Forbidden", "detail": "Authorization failed"}, "gone",
+                  "NVIDIA rejected NVIDIA_API_KEY: Authorization failed. A new key can still need the phone check"),
+    "a key that is none": (401, b"Unauthorized access", "account", "Unauthorized access"),
+    "no credits": (402, {"detail": "Payment required"}, "account", "free credits are used up"),
+    "not for this account": (404, {"detail": "Function 'x': Not found for account 'y'"}, "gone", "Not found"),
+    "an unknown model": (404, b"404 page not found", "gone", "404 page not found"),
+    "a retired model": (410, {"title": "Gone", "detail": "It has reached its end of life"}, "gone", "end of life"),
+    "too many requests": (429, {"title": "Too Many Requests"}, "busy", "Too Many Requests"),
+    "an unknown parameter": (400, {"error": {"message": "Unsupported parameter"}}, "refused", "Unsupported parameter"),
+    "a model that is down": (400, {"detail": "DEGRADED function cannot be invoked"}, "busy", "DEGRADED"),
+    "an overload": (503, {"error": "Worker limit reached"}, "busy", "Worker limit reached"),
+    "nothing at all": (504, b"", "busy", "HTTP 504"),
+    "a key in the text": (500, {"detail": "the-key is odd"}, "busy", r"^\[key\] is odd$"),
+})
+def test_what_an_nvidia_failure_means(status, body, kind, text):
+    nvidia, *_ = client(Nvidia, {Nvidia.API: (status, body)})
+    with pytest.raises(ProviderError, match=text) as caught:
+        nvidia.complete(KIMI, "", "")
+    assert caught.value.kind == kind
+
+
+HY = ModelCard("tencent/hy4.1-flash@vercel", "tencent", "Hy4.1 Flash", 0, 1000, max_output=1000,
+               parameters=frozenset({"max_tokens", "reasoning_effort=high"}))
+HY_OFFERS = f"{Vercel.API}/models/tencent/hy4.1-flash/endpoints"
+HY_CHAT = f"{Vercel.API}/chat/completions"
+CREDIT = {"balance": "5.00", "token_pass": None, "total_used": "0"}
+
+
+def provider(name: str, prompt: str = "0.000001", completion: str = "0.000010", **changes) -> dict:
+    return {"provider_name": name, "status": 0, "has_no_training": True,
+            "pricing": {"prompt": prompt, "completion": completion, **changes.pop("pricing", {})}, **changes}
+
+
+def offers(*providers: dict) -> dict:
+    return {"data": {"endpoints": [*providers]}}
+
+
+def vercel(chat, *providers: dict, credit=CREDIT, **options):
+    """A client whose model costs at most 1 cent for 1,000 tokens of output, and next to nothing for the prompt."""
+    return client(Vercel, {HY_OFFERS: offers(*(providers or [provider("one", prompt="0")])), HY_CHAT: chat,
+                           f"{Vercel.API}/credits": credit}, **options)
+
+
+def shop(**covered: bool) -> bytes:
+    """The page that tells which models the free credit covers. One record on it has no flag at all."""
+    entries = {**{f"lab/model-{number}": number % 2 == 0 for number in range(120)}, **covered}
+    return ('{"copyString":"vercel/auto"},' + "".join(
+        f'{{"copyString":"{name}","x":{{}},"availableToFreeTier":{json.dumps(flag)}}}' for name, flag in entries.items()
+    )).encode()
+
+
+def test_which_models_vercels_credit_covers():
+    def offer(model_id: str, **changes) -> dict:
+        return {"id": model_id, "type": "language", "released": 9, "context_window": 4096, "max_tokens": 512,
+                "modalities": {"input": ["text", "image"], "output": ["text"]}, "supported_parameters": ["max_tokens"],
+                "reasoning_options": [{"type": "toggle"}, {"type": "effort", "values": ["none", "high"]}],
+                "pricing": {"input": "0.0000001", "output": "0.0000003"}, **changes}
+
+    tiers = {"input": "0.0000001", "output": "0.0000003", "input_tiers": [{"cost": "0.0000002", "min": 0}],
+             "output_tiers": [{"cost": "0.0000006", "min": 9}]}
+    listed = [offer("tencent/hy4.1-flash", pricing=tiers), offer("zai/glm-6"), offer("acme/unknown"),
+              offer("acme/picture", type="image"), offer("vercel/auto", kind="router"),
+              offer("acme/retiring", deprecated_at=1), offer("perplexity/sonar"), offer("meta/muse-9")]
+    page = shop(**{model["id"]: model["id"] != "zai/glm-6" for model in listed})
+    host, network, _ = client(Vercel, {Vercel.SHOP: page, f"{Vercel.API}/models": {"data": listed}})
+    cards = [screen(entry, CONFIG, date(2026, 12, 24)) for entry in host.models(
+        lambda model_id: None if model_id == "acme/unknown" else {"name": "Tencent: Hy4.1 flash"})]
+    assert [card.model_id for card in cards] == ["tencent/hy4.1-flash@vercel", "meta/muse-9@vercel"]
+    hy = cards[0]
+    assert (hy.name, hy.org, hy.host, hy.cost, hy.created, hy.context_length, hy.max_output) == (
+        "Tencent: Hy4.1 flash", "tencent", "vercel", whip.CREDIT, 9, 4096, 512)
+    assert (hy.prompt_price, hy.completion_price) == pytest.approx((0.2, 0.6)), "the dearest tier"
+    assert {"max_tokens", "reasoning_effort=high"} <= hy.parameters
+    assert network.seen[0].headers["RSC"] == "1" and not any("Authorization" in seen.headers for seen in network.seen)
+
+    host, *_ = client(Vercel, {Vercel.SHOP: b'{"another":"format"}'})
+    with pytest.raises(ValueError, match="another format"):
+        host.models(lambda model_id: {})
+
+
+@cases("price, verdict", {"cheap": ("0.0000007", ModelCard), "dear": ("0.0000009", "would use up Vercel's credit"),
+                          "unknown": (None, "its price varies or is unknown"), "free": ("0", ModelCard)})
+def test_what_a_seat_on_vercels_credit_may_cost(price, verdict):
+    card = screen(entry("acme/x@vercel", pricing={"prompt": price, "completion": price}), CONFIG, date(2026, 12, 24))
+    assert isinstance(card, ModelCard) if verdict is ModelCard else verdict in card
+
+
+def test_only_the_cheapest_private_providers_get_a_call():
+    host, network, _ = vercel(
+        said_by_host(), provider("dear", completion="0.000090"), provider("second", completion="0.000020"),
+        provider("cheapest"), provider("trains", completion="0.000001", has_no_training=False),
+        provider("silent about it", completion="0.000001", has_no_training=None),
+        provider("down", completion="0.000001", status=-2),
+        provider("no price", pricing={"completion": "-1"}))
+    assert host.complete(HY, "SYSTEM", "USER") == "OK" and host.complete(HY, "SYSTEM", "USER") == "OK"
+    body = network.seen[-1].body
+    assert body["model"] == "tencent/hy4.1-flash" and body["reasoning"] == {"effort": "high"}
+    assert body["providerOptions"] == {"gateway": {"only": ["cheapest", "second"], "sort": "cost",
+                                                   "disallowPromptTraining": True}}
+    assert sum(seen.url == HY_OFFERS for seen in network.seen) == 1, "prices are read once in every session"
+
+    host, network, _ = vercel(said_by_host(), provider("a", has_no_training=False), provider("b", has_no_training=None))
+    host.complete(HY, "", "")
+    assert network.seen[-1].body["providerOptions"] == {"gateway": {"only": ["a", "b"], "sort": "cost"}}
+
+    host, network, _ = vercel(said_by_host(), provider("down", status=-1))
+    with pytest.raises(ProviderError, match="names no provider") as caught:
+        host.complete(HY, "", "")
+    assert caught.value.kind == "gone" and all(seen.url != HY_CHAT for seen in network.seen)
+
+
+@cases("providers, most", {
+    "one": ([provider("one")], 0.0101), "two that can both charge": ([provider("one"), provider("two")], 0.0202),
+    "a fee for the call": ([provider("one", pricing={"request": "0.5"})], 0.5101),
+    "peak hours": ([provider("one", pricing={"peak_pricing": {"multiplier": 2}})], 0.0202),
+    "long prompts and writing to the cache": ([provider("one", pricing={
+        "prompt_tiers": [{"cost": "0.000002"}], "input_cache_write": "0.000004"})], 0.01056),
+    "long answers and reasoning": ([provider("one", pricing={
+        "completion_tiers": [{"cost": "0.000020"}], "internal_reasoning": "0.000030"})], 0.0301),
+})
+def test_the_most_that_a_call_can_cost_is_booked_before_it_is_made(providers, most):
+    booked = []
+
+    def answer(request):
+        booked.append(host._spent())
+        return said_by_host(usage={"cost": 0.0001})
+
+    host, *_ = vercel(answer, *providers)
+    host.complete(HY, "", "")
+    assert booked == [pytest.approx(most, abs=1e-4)]
+    assert host._spent() == 0.0001, "and then what it did cost"
+
+
+@cases("reply, spent", {
+    "the whole charge": (said_by_host(choices=[{"finish_reason": "stop", "message": {
+        "content": "OK", "provider_metadata": {"gateway": {"cost": "0.002", "gatewayCost": "0.003"}}}}]), 0.003),
+    "the cost": (said_by_host(choices=[{"finish_reason": "stop", "message": {
+        "content": "OK", "provider_metadata": {"gateway": {"cost": "0.002"}}}}], usage={"cost": 0.009}), 0.002),
+    "only in the usage": (said_by_host(usage={"cost": 0.001}), 0.001),
+    "nowhere": (said_by_host(), 0.01),
+    "in an odd form": (said_by_host(usage={"cost": "much"}), 0.01),
+    "an empty answer costs too": (said_by_host("", usage={"cost": 0.001}), 0.001),
+    "a rejected call": ((429, {"error": {"message": "Rate limit exceeded"}}), 0),
+    "a call that failed on the way": ((502, {"error": {"message": "Bad gateway"}}), 0.01),
+    "a dead connection": (OSError("reset"), 0.01),
+    "silence": (TimeoutError(), 0.01),
+})
+def test_what_a_call_leaves_in_the_books(reply, spent):
+    host, *_ = vercel(reply)
+    with contextlib.suppress(ProviderError):
+        host.complete(HY, "", "")
+    assert host._spent() == pytest.approx(spent, abs=1e-6)
+
+
+def test_the_cap_is_hard(tmp_path):
+    """100 calls at once, through four ledgers as four processes would, that can cost a cent each: not one more goes out
+    than 5 cents can pay."""
+    lock, made = threading.Lock(), []
+
+    def answer(request):
+        with lock:
+            made.append(request)
+        return OSError("the reply got lost, so nobody knows what it cost")
+
+    clients = [vercel(answer, ledger=Ledger(tmp_path / "senate.db"), vercel_cap_dollars=0.05)[0] for _ in range(4)]
+
+    def call(number: int) -> str:
+        with pytest.raises(ProviderError) as caught:
+            clients[number % 4].complete(HY, "", "")
+        return caught.value.kind
+
+    with ThreadPoolExecutor(20) as pool:
+        kinds = Counter(pool.map(call, range(100)))
+    assert len(made) == 5 and kinds == {"busy": 5, "account": 95}
+    assert clients[0]._spent() == pytest.approx(0.05) and "$0.05 of $0.05 used" in clients[0].usage()
+    with pytest.raises(ProviderError, match=r"the hard cap of \$0\.05 for 31 days is reached: \$0\.05 are spent"):
+        clients[1].open(2)
+
+
+def test_the_cap_holds_for_any_31_days():
+    host, network, clock = vercel(said_by_host(usage={"cost": 0.01}), vercel_cap_dollars=0.03)
+    for days, allowed in ((0, True), (10, True), (20, True), (30.9, False), (31.1, True), (31.2, False), (41.1, True)):
+        clock.moment = Q4 + timedelta(days=days)
+        with contextlib.suppress(ProviderError):
+            host.open(1)
+            host.complete(HY, "", "")
+        assert (network.seen[-1].url == HY_CHAT) is allowed, f"day {days}"
+    clock.moment = Q4 - timedelta(days=400)
+    assert host._spent() > 0.02, "a clock that is set back opens no second purse"
+
+
+def test_the_balance_limits_the_calls_too():
+    host, network, _ = vercel(OSError("lost"), credit={"balance": "0.025", "total_used": "4.975"})
+    assert host.open(5) == ""
+    for _ in range(4):
+        with contextlib.suppress(ProviderError):
+            host.complete(HY, "", "")
+    assert sum(seen.url == HY_CHAT for seen in network.seen) == 2, "somebody else has used up most of the credit"
+
+
+def test_a_credit_that_is_used_up_is_tried_again_every_day():
+    spent = (402, {"error": {"message": "A positive credit balance is required", "type": "insufficient_funds"}})
+    host, network, clock = vercel([spent, said_by_host()], credit={"balance": "0", "total_used": "5"})
+    assert host.open(1) == "", "nobody has tried yet, and a new account can show 0 too"
+    with pytest.raises(ProviderError, match="credit is used up: A positive credit balance") as caught:
+        host.complete(HY, "", "")
+    assert caught.value.kind == "account" and host._spent() == 0
+    with pytest.raises(ProviderError, match=r"used up: the balance is \$0\.00"):
+        host.open(1)
+    clock.sleep(24 * 3600)
+    assert host.open(1) == "" and host.complete(HY, "", "") == "OK", "the credit of a new month can need a call"
+
+
+def test_a_price_list_that_was_wrong_stops_the_calls():
+    host, network, _ = vercel(said_by_host(usage={"cost": 0.02}))
+    for _ in range(2):
+        with pytest.raises(ProviderError, match=r"charged \$0\.0200 for a call that could cost \$0\.0100 at most"):
+            host.complete(HY, "", "")
+    assert sum(seen.url == HY_CHAT for seen in network.seen) == 1 and host._spent() == 0.02
+
+
+def test_a_wrong_vercel_key_fails_before_the_session():
+    refusal = (401, {"error": {"message": "Authentication failed", "type": "authentication_error"}})
+    host, *_ = vercel(said_by_host(), credit=refusal)
+    with pytest.raises(ProviderError, match="Vercel rejected AI_GATEWAY_API_KEY: Authentication failed"):
+        host.open(1)
+    for trouble in ((500, b"oops"), OSError("no route"), {"another": "format"}):
+        host, *_ = vercel(said_by_host(), credit=trouble)
+        assert host.open(1) == "" and host.complete(HY, "", "") == "OK", "but the balance is only a help"
+
+
+@cases("status, body, kind, text", {
+    "no payment card": (403, {"error": {"message": "Add a card", "type": "customer_verification_required"}}, "account",
+                        "only to accounts with a payment card: Add a card"),
+    "not on the free credit": (403, {"error": {"message": "Free tier users do not have access to this model.",
+                                               "type": "no_providers_available"}}, "gone", "Free tier users"),
+    "forbidden": (403, {"error": {"message": "Forbidden.", "type": "access_denied"}}, "account", "Forbidden"),
+    "an unknown model": (404, {"error": {"message": "does not exist"}}, "gone", "does not exist"),
+    "the other form of errors": (400, {"error": "No providers that disallow prompt training", "statusCode": 400,
+                                       "type": "invalid_request_error"}, "refused", "No providers that disallow"),
+    "too many requests": (429, {"error": {"message": "Rate limit exceeded"}}, "busy", "Rate limit exceeded"),
+    "no JSON": (502, b"<html>", "busy", "HTTP 502"),
+})
+def test_what_a_vercel_failure_means(status, body, kind, text):
+    host, *_ = vercel((status, body))
+    with pytest.raises(ProviderError, match=text) as caught:
+        host.complete(HY, "", "")
+    assert caught.value.kind == kind
+
+
+# ------------------------------------------------------------------------------------------ several hosts together
+
+
+def twin(model_id: str, **changes) -> dict:
+    """The same model as another host lists it."""
+    return entry(model_id, name=title(family(model_id)), **changes)
+
+
+def serve(senate: Senate, host: str, *offered: dict, chat=None) -> None:
+    """Give the senate a key for another host, which offers these models. They answer as the script says."""
+    senate.chamber.floor.hosts[host]._key = f"{host}-key"
+
+    def models(describe):
+        assert describe("nobody/knows-this") is None
+        return [offer for offer in offered if describe(offer["id"].partition("@")[0]) is not None]
+
+    def complete(card, system, user, *, json_reply=False):
+        reply = chat(card) if chat else senate.reply(card.org, system, user)
+        if not isinstance(reply, str):
+            raise ProviderError("busy", "Rate limit exceeded")
+        return reply
+
+    client = senate.chamber.floor.hosts[host]
+    client.models, client.complete, client.open = models, complete, lambda calls: ""
+
+
+def test_a_senate_from_three_hosts(make):
+    senate = make(seats=2, max_seats=12)
+    known = [entry(f"{name}/{name}-120b", pricing=PAID) for name in ("charlie", "delta", "echo")]
+    senate.catalogue += known
+    credit = {"prompt": "0.0000001", "completion": "0.0000001"}
+    serve(senate, "nvidia", twin("charlie/charlie-120b@nvidia"), twin("alpha/alpha-120b@nvidia"),
+          twin("unknown/tool-9b@nvidia"))
+    serve(senate, "vercel", twin("delta/delta-120b@vercel", pricing=credit),
+          twin("charlie/charlie-120b@vercel", pricing=credit))
+    outcome = senate.ask()
+    assert set(outcome.senators) == {
+        model("alpha"), model("bravo"), "charlie/charlie-120b@nvidia", "delta/delta-120b@vercel"}
+    assert outcome.decided_by == "floor" and len(outcome.bills) == 4 and not outcome.warnings
+    roster = senate.chamber.roster()
+    assert [seat.model_id for seat in roster.bench] == ["alpha/alpha-120b@nvidia", "charlie/charlie-120b@vercel"], (
+        "the same model at another host stays on the bench, and a model that nobody knows stays out")
+    listing = cli.roster_json(roster)
+    assert {seat["model_id"]: seat["host"] for seat in listing["seated"]}["delta/delta-120b@vercel"] == "Vercel"
+    assert "delta/delta-120b@vercel" in (text := cli.roster_text(listing)) and "of Vercel's credit" in text
+
+
+def test_a_lab_prefers_a_free_model_to_the_credit(make):
+    senate = make(seats=1, max_seats=12)
+    senate.catalogue += [entry("bravo/bravo-900b-ultra", pricing=PAID), entry("bravo/bravo-9b", pricing=PAID)]
+    serve(senate, "nvidia", twin("bravo/bravo-9b@nvidia"))
+    serve(senate, "vercel", twin("bravo/bravo-900b-ultra@vercel", pricing={"prompt": "1e-7", "completion": "1e-7"}))
+    assert [seat.model_id for seat in senate.chamber.roster().active] == [model("alpha"), "bravo/bravo-9b@nvidia"]
+
+
+@cases("order, host", {"as it is": (("openrouter", "nvidia", "vercel"), ""), "nvidia first": (("nvidia", "openrouter"),
+                                                                                             "@nvidia")})
+def test_the_constitution_orders_the_hosts(make, order, host):
+    senate = make(seats=1, hosts=order)
+    serve(senate, "nvidia", twin("alpha/alpha-120b@nvidia"))
+    seat, = senate.chamber.roster().active
+    assert seat.model_id == (f"alpha/alpha-120b{host}" if host else model("alpha"))
+
+
+def test_only_the_hosts_of_the_constitution_are_used(make):
+    senate = make(seats=2, hosts=("nvidia",))
+    serve(senate, "nvidia", twin("bravo/bravo-120b@nvidia"))
+    assert [*senate.chamber.floor.hosts] == ["nvidia"]
+    assert [seat.model_id for seat in senate.chamber.roster().active] == ["bravo/bravo-120b@nvidia"], (
+        "OpenRouter's public list only tells what kind of model it is")
+
+
+def test_a_host_without_openrouter_is_enough(make):
+    senate = make(seats=3)
+    senate.router._key = ""
+    assert "OPENROUTER_API_KEY is not set" in senate.chamber.floor.missing()
+    assert " Or: NVIDIA_API_KEY is not set" in senate.chamber.floor.missing()
+    serve(senate, "nvidia", *(twin(f"{name}/{name}-120b@nvidia") for name in ("alpha", "bravo")))
+    assert senate.chamber.floor.missing() == ""
+    outcome = senate.ask()
+    assert set(outcome.senators) == {"alpha/alpha-120b@nvidia", "bravo/bravo-120b@nvidia"} and outcome.ruling
+
+
+def test_a_host_that_is_down_does_not_stop_the_others(make):
+    senate = make(seats=3)
+    serve(senate, "nvidia", twin("alpha/alpha-120b@nvidia"))
+    senate.chamber.floor.hosts["nvidia"].models = lambda describe: 1 / 0
+    outcome = senate.ask()
+    assert outcome.decided_by == "floor" and outcome.warnings == (
+        "cannot read NVIDIA's model list, and none is cached: division by zero",)
+
+
+def test_a_closed_host_costs_its_own_seats_only(make):
+    senate = make(seats=2, max_seats=4, bench=0)
+    senate.catalogue += [entry(f"{name}/{name}-120b", pricing=PAID) for name in ("charlie", "delta")]
+
+    def closed(card):
+        senate.requests.append(("POST", card.model_id))
+        raise ProviderError("account", "NVIDIA rejected NVIDIA_API_KEY: Authorization failed")
+
+    serve(senate, "nvidia", *(twin(f"{name}/{name}-120b@nvidia") for name in ("charlie", "delta")), chat=closed)
+    outcome = senate.ask()
+    assert {bill.author for bill in outcome.bills} == {model("alpha"), model("bravo")}
+    assert outcome.decided_by == "court" and "There was no quorum: 2 of 4 seats filed a bill" in outcome.decision
+    assert sum(url.endswith("@nvidia") for _, url in senate.requests) == 1, "one refusal is enough"
+
+    senate.chamber.floor.hosts["nvidia"].open = lambda calls: closed(SimpleNamespace(model_id="opened"))
+    outcome = senate.ask()
+    assert outcome.warnings[0].startswith("NVIDIA's senators are out for this session: NVIDIA rejected NVIDIA_API_KEY")
+    assert sum(url.endswith("@nvidia") for _, url in senate.requests) == 1
+
+    senate.down["alpha"] = senate.down["bravo"] = None
+    senate.router._send = lambda *args: (401, b'{"error": {"message": "User not found"}}')
+    with pytest.raises(SenateError, match="No senator can be reached: .*OPENROUTER_API_KEY.*; .*NVIDIA_API_KEY"):
+        senate.ask()
+
+
+def test_an_overloaded_model_comes_after_the_others(make):
+    senate = make(seats=2, max_seats=4)
+    senate.catalogue += [entry(f"{name}/{name}-120b", pricing=PAID) for name in ("charlie", "delta", "echo")]
+    serve(senate, "nvidia", *(twin(f"{name}/{name}-120b@nvidia", overloaded=name != "delta")
+                              for name in ("charlie", "delta", "echo")))
+    serve(senate, "vercel", twin("charlie/charlie-120b@vercel", pricing={"prompt": "1e-7", "completion": "1e-7"}))
+    roster = senate.chamber.roster()
+    assert [seat.model_id for seat in roster.active] == [
+        model("alpha"), model("bravo"), "delta/delta-120b@nvidia", "charlie/charlie-120b@vercel"]
+    assert [seat.model_id for seat in roster.bench] == ["echo/echo-120b@nvidia", "charlie/charlie-120b@nvidia"]
+    assert "free at NVIDIA, which is overloaded" in cli.roster_text(cli.roster_json(roster))
+
+
+def test_the_same_model_at_another_host_stands_in_first(make):
+    senate = make(seats=2, bench=1)
+    senate.catalogue.append(entry("bravo/bravo-120b", pricing=PAID))
+    serve(senate, "nvidia", twin("bravo/bravo-120b@nvidia"), chat=lambda card: "THE BILL")
+    senate.down["bravo", "propose"] = RATE_LIMITED
+    outcome = senate.ask()
+    assert outcome.stand_ins == {model("bravo"): "bravo/bravo-120b@nvidia"}
+
+
+def test_the_bench_answers_for_a_dead_endpoint_in_the_same_round(make):
+    senate = make(seats=3)
+    senate.catalogue += [entry("delta/delta-120b", pricing=PAID)]
+    scouted(senate, arena=[title("delta"), title("alpha"), title("bravo"), *NOBODIES])
+
+    def dead(card):
+        senate.requests.append(("POST", card.model_id))
+        raise ProviderError("silent", "no answer within 120 s")
+
+    serve(senate, "nvidia", twin("delta/delta-120b@nvidia"), chat=dead)
+    outcome = senate.ask()
+    assert outcome.stand_ins == {"delta/delta-120b@nvidia": model("charlie")} and len(outcome.bills) == 3
+    assert sum("@nvidia" in url for _, url in senate.requests) == 1, "nobody waits for it in the vote again"
+
+
+@cases("trouble", {"silence": TimeoutError(), "no endpoint": failure(404, "No endpoints found")})
+def test_a_model_that_did_not_answer_at_all_is_asked_last_the_next_time(make, trouble):
+    senate = make(seats=3, bench=1)
+    senate.down["bravo"] = trouble
+    senate.ask()
+    senate.down.clear()
+    senate.clock.sleep(23 * 3600)
+    outcome = senate.ask()
+    assert senate.asked("propose") == ["alpha", "delta", "charlie"], "nobody waits for it again"
+    assert outcome.stand_ins == {model("bravo"): model("delta")}
+    senate.clock.sleep(2 * 3600)
+    assert senate.ask().stand_ins == {} and senate.asked("propose") == ["alpha", "bravo", "charlie"], "but a day later"
+
+
+def test_a_silent_model_without_a_stand_in_gets_another_chance(make):
+    senate = make(seats=3)
+    senate.down["bravo"] = TimeoutError()
+    senate.ask()
+    senate.down.clear()
+    assert len(senate.ask().bills) == 3 and senate.ledger.silent_models(senate.clock.now()) == set()
+
+
+# ------------------------------------------------------------------------------------------ the scout
+
+
+@cases("model_id, listed", {
+    "a mode": ("z-ai/glm-5.3:free", "GLM-5.3 (Max)"), "a host": ("z-ai/glm-5.3-flash@nvidia", "GLM-5.3-Flash"),
+    "a v": ("deepseek/deepseek-v4-pro", "DeepSeek-V4-Pro (High, 20260813)"),
+    "a date": ("deepseek/deepseek-v4-pro-0813@vercel", "DeepSeek-V4-Pro"),
+    "a preview": ("stepfun-ai/step-5-preview", "Step 5"),
+    "a dash for a dot": ("upstage/solar-mini-4-5", "Solar Mini 4.5"),
+    "version 1.0": ("meta/muse-ember@vercel", "Muse Ember 1.0 (Max)"), "a v of its own": ("x/flint-v1.1", "Flint 1.1"),
+    "sizes": ("nvidia/nemotron-3-ultra-550b-a55b:free", "Nemotron-3-Ultra-550B-A55B (NVFP4)"),
+    "one size for both": ("alibaba/qwen4-35b-a3b", "Qwen4 35B A3B"),
+    "a size on one side only": ("nvidia/nemotron-3.5-super-vl:free", "Nemotron-3.5-Super-VL-120B-A12B (NVFP4)"),
+    "a size on the other side": ("meta/muse-glimmer-30b", "Muse Glimmer"),
+})
+def test_a_model_is_found_under_every_form_of_its_name(model_id, listed):
+    ranking = Ranking(["Something Else 9", listed, "Another 7B"])
+    assert ranking.place(model_id) == 2
+
+
+@cases("model_id, listed", {
+    "another version": ("z-ai/glm-5.3", ["GLM-5.2", "GLM-5"]), "a smaller sister": ("z-ai/glm-5.3-flash", ["GLM-5.3"]),
+    "another size": ("qwen/qwen3-coder-30b-a3b", ["Qwen3-Coder-480B-A35B"]),
+    "a name without a size that fits two": ("meta/llama-4", ["Llama 4 70B", "Llama 4 8B"]),
+    "a name that is all size": ("acme/70b", ["8B"]),
+})
+def test_a_relative_is_not_taken_for_the_model(model_id, listed):
+    assert Ranking(listed).place(model_id) is None
+
+
+def test_the_score_of_a_model():
+    names = [f"Model {letter}" for letter in "ABCDEFGHIJ"]
+    scout = Scout({"arena": names, "openrouter": ["x/model-c", *names[:9]], "metr": []}, CONFIG.ranking_weights)
+    first, both, unknown = (scout.standing(f"x/model-{letter}") for letter in "acz")
+    assert first.score == pytest.approx((0.5 + 1.0 + 0.5 * 8 / 9) / 2.5), "a neutral vote, Arena, half of OpenRouter"
+    assert both.score == pytest.approx((0.5 + 0.8 + 0.5 * 1.0) / 2.5)
+    assert unknown.score == 0.5 and first.score > both.score > unknown.score
+    assert str(both) == "Arena 3 of 10, OpenRouter 1 of 9" and str(unknown) == "in no ranking yet"
+    assert str(Scout({}, {}).standing("x/model-a")) == "", "nothing was asked"
+    last = scout.standing("x/model-j")
+    assert last.score < unknown.score, "to be known as weak is worse than to be new"
+
+
+def ranked_rows(count: int) -> list[dict]:
+    """Arena's data set: the overall table, and then another one."""
+    overall = [{"rank": place, "model_name": f"NVIDIA-Model {place}", "category": "overall"}
+               for place in range(1, count)]
+    return [*overall, {"rank": 1, "model_name": "Model 99", "category": "chinese"}]
+
+
+def publish(rows: list[dict], metr: str = "") -> tuple[callable, list[str]]:
+    """The addresses of the three rankings."""
+    seen = []
+
+    def get(url: str) -> bytes:
+        seen.append(url)
+        if "huggingface" in url:
+            start = int(re.search(r"offset=(\d+)", url)[1])
+            return json.dumps({"rows": [{"row": row} for row in rows[start:start + 100]]}).encode()
+        if "openrouter" in url:
+            return json.dumps({"data": [{"id": f"~x/latest-{n}"} for n in range(3)] + [
+                {"id": f"x/model-{n}"} for n in range(20)]}).encode()
+        return metr.encode()
+
+    return get, seen
+
+
+METR_FILE = "benchmark_name: x\nresults:\n" + "".join(f"""\
+  {name}:
+    metrics:
+      average_score:
+        estimate: 0.5
+      p50_horizon_length:
+        ci_high: 900.5
+        ci_low: 1.5
+        estimate: {minutes}
+      p80_horizon_length:
+        estimate: 999
+    release_date: 2026-01-01
+""" for name, minutes in ((f"model_{number}_inspect", number * 1.5) for number in range(12))) + """\
+  no_horizon:
+    metrics:
+      average_score:
+        estimate: 1.0
+"""
+
+
+def test_the_three_rankings_are_read():
+    get, seen = publish(ranked_rows(231), METR_FILE)
+    assert read("arena", get) == [f"Model {place}" for place in range(1, 231)] and len(seen) == 3
+    assert read("openrouter", get)[:2] == ["x/model-0", "x/model-1"], "no aliases"
+    assert read("metr", get)[:2] == ["model_11_inspect", "model_10_inspect"] and len(read("metr", get)) == 12
+    assert Ranking(read("metr", get)).place("x/model-11") == 1
+
+
+@cases("source, get, complaint", {
+    "too few": ("arena", publish(ranked_rows(5))[0], "lists only 4 models"),
+    "out of order": ("arena", publish(ranked_rows(30)[::-1][1:])[0], "another format than expected"),
+    "nothing": ("arena", publish([])[0], "another format than expected"),
+    "no JSON": ("openrouter", lambda url: b"<html>", "another format than expected"),
+    "other fields": ("openrouter", lambda url: b'{"data": [{"slug": "x"}]}', "another format than expected"),
+    "names that are none": ("openrouter", lambda url: b'{"data": [{"id": "x"}]}', "lists only 1 models"),
+    "another file": ("metr", lambda url: b"something: else", "lists only 0 models"),
+})
+def test_a_ranking_that_has_changed_is_not_misread(source, get, complaint):
+    with pytest.raises(ValueError, match=complaint):
+        read(source, get)
+
+
+def scouted(senate: Senate, **rankings) -> list[str]:
+    """Let the senate's whip read these rankings. Returns the list of what was read."""
+    seen = []
+
+    def get(url: str) -> bytes:
+        source = "arena" if "huggingface" in url else "openrouter" if "openrouter" in url else "metr"
+        seen.append(source)
+        names = rankings.get(source, [f"Nobody {number}" for number in range(10)])
+        if isinstance(names, Exception):
+            raise names
+        if source == "arena":
+            rows = [{"row": {"rank": place, "model_name": name, "category": "overall"}}
+                    for place, name in enumerate(names, 1)]
+            return json.dumps({"rows": rows[int(re.search(r"offset=(\d+)", url)[1]):]}).encode()
+        if source == "openrouter":
+            return json.dumps({"data": [{"id": name} for name in names]}).encode()
+        return METR_FILE.encode()
+
+    senate.chamber.whip._get = get
+    return seen
+
+
+NOBODIES = [f"Nobody {number}" for number in range(20)]
+
+
+def test_the_rankings_decide_who_gets_a_seat(make):
+    senate = make(seats=3, bench=4)
+    seen = scouted(senate, arena=[title("foxtrot"), title("golf"), *NOBODIES, title("alpha")],
+                   openrouter=[model("golf"), *(f"x/nobody-{n}" for n in range(20)), model("echo")])
+    roster = senate.chamber.roster()
+    assert senate.seated() == ["golf", "foxtrot", "bravo"], "a new model stands above one that is known as weak"
+    assert [seat.org for seat in roster.bench][-1] == "alpha"
+    assert str(roster.cards[model("golf")].standing) == "Arena 2 of 23, OpenRouter 1 of 22"
+    assert set(seen) == set(roster.rankings) == {"arena", "openrouter", "metr"}
+    listing = cli.roster_json(roster)
+    assert {name: ranking["knows"] for name, ranking in listing["rankings"].items()} == {
+        "Arena": 3, "OpenRouter": 2, "METR": 0}
+    seen.clear()
+    senate.chamber.roster()
+    senate.clock.sleep(48 * 3600)
+    senate.ask()
+    assert seen == [], "until the midterms"
+    senate.clock.moment = datetime(2027, 1, 2, tzinfo=timezone.utc)
+    senate.ask()
+    assert set(seen) == {"arena", "openrouter", "metr"}
+
+
+def test_a_ranking_without_weight_is_not_read(make):
+    senate = make(seats=2, metr_weight=0.0, openrouter_weight=0.0)
+    seen = scouted(senate, arena=[title("bravo"), *NOBODIES])
+    assert set(senate.chamber.roster().rankings) == {"arena"} and set(seen) == {"arena"}
+
+
+def test_a_ranking_that_cannot_be_read_stays_as_it_was(make):
+    senate = make(seats=2)
+    seen = scouted(senate, arena=OSError("no route"), openrouter=[model("bravo"), *(f"x/n-{n}" for n in range(20))])
+    roster = senate.chamber.roster()
+    assert roster.warnings == ("The ranking of Arena cannot be read, so it does not count: no route",)
+    assert senate.seated() == ["bravo", "alpha"]
+    seen.clear()
+    assert senate.chamber.roster().warnings == () and seen == []
+    senate.clock.sleep(25 * 3600)
+    senate.chamber.roster()
+    assert "arena" in seen, "it is tried again after a day"
+
+    scouted(senate, openrouter=OSError("no route"), arena=OSError("no route"))
+    assert senate.chamber.roster(refresh=True).warnings == (
+        "The ranking of Arena cannot be read, so it does not count: no route",
+        "The ranking of OpenRouter cannot be read, so the last one counts: no route")
+    assert senate.chamber.roster().cards[model("bravo")].standing.places == (("openrouter", 1, 21),)
+
+
+def test_the_midterms_bring_in_the_best_new_model(make):
+    senate = make(seats=3, midterm_seats=1)
+    scouted(senate, arena=[title("alpha"), title("bravo"), title("charlie"), *NOBODIES])
+    senate.ask()
+    senate.give_merit(alpha=1, bravo=1)
+    senate.catalogue += [entry("juliet/juliet-9b:free"), entry("india/india-120b:free")]
+    scouted(senate, arena=[title("alpha"), title("india"), title("bravo"), title("charlie"), *NOBODIES])
+    held = senate.chamber.midterms()
+    swap, = held.swaps
+    assert (swap.unseated, swap.seated, swap.why) == (model("charlie"), "india/india-120b:free", "merit")
+    assert swap.standing == "Arena 2 of 24"
+    text = cli.midterms_text(asdict(held))
+    assert "least merit" in text and "Arena 2 of 24" in text
+
+
+def test_a_seat_passes_to_the_better_model_of_the_same_lab(make):
+    senate = make(seats=2, midterm_seats=0)
+    scouted(senate, arena=[*NOBODIES[:5], title("alpha"), *NOBODIES[5:], title("bravo")])
+    senate.ask()
+    senate.catalogue += [entry("bravo/bravo-7:free", name="Bravo 7"), entry("alpha/alpha-8:free", name="Alpha 8")]
+    scouted(senate, arena=["Bravo 7", *NOBODIES[:5], title("alpha"), "Alpha 8", *NOBODIES[5:], title("bravo")])
+    swap, = senate.chamber.midterms().swaps
+    assert (swap.unseated, swap.seated, swap.why, swap.standing) == (
+        model("bravo"), "bravo/bravo-7:free", "succession", "Arena 1 of 24"), "but alpha's other model is no better"
+    assert [seat.model_id for seat in senate.chamber.roster().active] == ["bravo/bravo-7:free", model("alpha")]
+    assert model("bravo") in {seat.model_id for seat in senate.chamber.roster().bench}, "the old one can stand in"
+    assert "its lab has a better one" in cli.midterms_text(asdict(senate.ledger.last_midterms()))
+
+
+def test_successions_can_be_switched_off(make):
+    senate = make(seats=1, midterm_seats=0, midterm_successions=False)
+    scouted(senate, arena=[*NOBODIES, title("alpha")])
+    senate.ask()
+    senate.catalogue.append(entry("alpha/alpha-9:free", name="Alpha 9"))
+    scouted(senate, arena=["Alpha 9", *NOBODIES, title("alpha")])
+    assert senate.chamber.midterms().swaps == () and senate.ledger.seats()[1].model_id == model("alpha")
 
 
 # ------------------------------------------------------------------------------------------ the docket
@@ -1305,6 +2140,7 @@ def test_a_session_can_be_followed(make):
     senate.challenges["echo"] = "{alpha}: its total is wrong"
     senate.chamber.consult("RAW QUESTION", "", progress.append)
     assert progress == """\
+The whip looks up which models can be had, and how they rank
 ChatGPT is framing the docket
 5 senators are writing their bills
 alpha/alpha-120b:free filed a bill
@@ -1931,7 +2767,7 @@ def test_a_rate_limit_is_no_reason_to_fetch_the_list_again(make):
 
 def test_a_bug_is_not_taken_for_a_silent_model(make):
     senate = make()
-    senate.chamber.floor.complete = lambda *args, **options: {}["a bug"]
+    senate.router.complete = lambda *args, **options: {}["a bug"]
     with pytest.raises(KeyError, match="a bug"):
         senate.ask()
 
@@ -2154,9 +2990,11 @@ def test_the_status_tells_who_is_ready(make):
     senate.chamber.roster()
     status = senate.chamber.status()
     assert status["leaders"] == {"ChatGPT": "ready", "Claude": "ready", "Gemini": "not signed in"}
-    assert (status["floor"], status["bench"]) == ("ready", [model("charlie")])
-    senate.chamber.floor.missing = lambda: "OPENROUTER_API_KEY is not set"
-    assert senate.chamber.status()["floor"] == "OPENROUTER_API_KEY is not set"
+    assert status["bench"] == [model("charlie")]
+    assert status["hosts"] == {
+        "OpenRouter": "ready, 0 requests today",
+        "NVIDIA": "NVIDIA_API_KEY is not set. Create a key at https://build.nvidia.com/settings/api-keys",
+        "Vercel": "AI_GATEWAY_API_KEY is not set. Create a key at https://vercel.com/dashboard/ai-gateway/api-keys"}
 
 
 def test_the_status_lists_senators_by_merit_and_sessions_by_age(make):
@@ -2322,7 +3160,7 @@ def test_merit_decides_who_stays_when_there_are_fewer_seats(make):
     senate = make()
     senate.ask()
     senate.give_merit(golf=4, echo=3, charlie=2)
-    fewer = Whip(replace(senate.config, max_seats=3), senate.ledger, senate.chamber.floor.models)
+    fewer = Whip(replace(senate.config, max_seats=3), senate.ledger, senate.router, {"openrouter": senate.router})
     assert [seat.org for seat in fewer.convene(Q4).active] == ["charlie", "echo", "golf"]
 
 
@@ -2376,7 +3214,8 @@ def test_the_ledger_keeps_how_a_session_went(make):
     outcome = senate.ask()
     with contextlib.closing(sqlite3.connect(senate.ledger.path)) as db:
         record = json.loads(db.execute("SELECT record FROM sessions").fetchone()[0])
-    assert set(record) == {"docket", "senators", "quorum", "stand_ins", "tally", "court", "decision", "warnings"}
+    assert set(record) == {"docket", "framed_by", "written_by", "senators", "quorum", "stand_ins", "tally", "court",
+                           "decision", "warnings"}
     assert record["senators"] == [seat.model_id for seat in senate.ledger.seats()]
     assert record["docket"]["question"] == "NEUTRAL QUESTION" and record["decision"] == outcome.decision
     assert len(record["court"]["opinions"]) == 5
@@ -2418,7 +3257,8 @@ def test_the_ledger_keeps_what_was_said(make, tmp_path):
         assert dict(db.execute("SELECT label, body FROM bills")) == {bill.label: bill.body for bill in outcome.bills}
         (question, context, record), = db.execute("SELECT question, context, record FROM sessions")
     assert (question, context) == ("RAW QUESTION", "THE CONTEXT")
-    parts = ("docket", "senators", "quorum", "stand_ins", "tally", "court", "decision", "warnings")
+    parts = ("docket", "framed_by", "written_by", "senators", "quorum", "stand_ins", "tally", "court", "decision",
+             "warnings")
     assert json.loads(record) == json.loads(json.dumps({name: asdict(outcome)[name] for name in parts}))
     latest = senate.ledger.recent_sessions()[0]
     assert (latest["ruling"], latest["dissent"]) == (outcome.ruling, outcome.dissent)
@@ -2444,7 +3284,7 @@ def test_a_ledger_that_another_program_holds_is_an_error_and_not_a_crash(make, t
         with pytest.raises(LedgerError, match="database is locked"):
             senate.chamber.status()
         with pytest.raises(ProviderError, match="database is locked") as caught:
-            senate.chamber.floor.complete(ALPHA, prompts.PROPOSE, "")
+            senate.router.complete(ALPHA, prompts.PROPOSE, "")
     assert caught.value.kind == "account" and senate.calls == [], "a call that cannot be counted is not made"
     assert senate.chamber.status()["quarter"] == "2026-Q4"
 
@@ -2471,11 +3311,31 @@ def test_the_ledger_itself_refuses_what_cannot_be(make):
     assert len(senate.seated()) == 7
 
 
+def test_a_ledger_of_version_1_is_brought_up_to_date(make, tmp_path):
+    senate = make(bench=2)
+    senate.ask()
+    senate.chamber.midterms()
+    before = (senate.ledger.seats(), senate.ledger.scores(), senate.ledger.last_midterms(), senate.router.usage())
+    senate.ledger.close()
+    with contextlib.closing(sqlite3.connect(tmp_path / "senate.db")) as db:  # as version 1 wrote it
+        swaps = json.loads(db.execute("SELECT swaps FROM midterm_history").fetchone()[0])
+        db.execute("UPDATE midterm_history SET swaps = ?", (json.dumps(
+            [{name: swap[name] for name in ("unseated", "score", "seated")} for swap in swaps]),))
+        db.executescript("DROP TABLE rankings; DROP TABLE spending; ALTER TABLE cached_models DROP COLUMN host;"
+                         "PRAGMA user_version = 1;")
+    again = make(bench=2)
+    assert before == (again.ledger.seats(), again.ledger.scores(), again.ledger.last_midterms(), again.router.usage())
+    assert again.ledger.cached_models()[0] and again.ask().bill_id
+    assert again.ledger.reserve("vercel", "x", 0.5, 0.0, 1.0) == 1 and again.ledger.spent("vercel", 0.0) == 0.5
+    with contextlib.closing(sqlite3.connect(tmp_path / "senate.db")) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+
+
 def test_a_ledger_of_a_later_version_is_left_alone(tmp_path):
     Ledger(tmp_path / "senate.db").close()
     with contextlib.closing(sqlite3.connect(tmp_path / "senate.db")) as db:
-        db.execute("PRAGMA user_version = 2")
-    with pytest.raises(LedgerError, match="has ledger version 2"):
+        db.execute("PRAGMA user_version = 3")
+    with pytest.raises(LedgerError, match="has ledger version 3"):
         Ledger(tmp_path / "senate.db")
 
 
@@ -2534,7 +3394,10 @@ def said(text: str, phase: str | None = None) -> dict:
 
 
 CODEX = {"login": [0, "Logged in using ChatGPT"], "features": [0, "shell_tool stable true\n\nview_image stable true\n"
-                                                                 "unbounded_connection_retries stable true"]}
+                                                                 "unbounded_connection_retries stable true"],
+         "debug": [0, json.dumps({"models": [{"slug": "gpt-hidden", "priority": 1, "visibility": "hide"},
+                                             {"slug": "gpt-second", "priority": 7, "visibility": "list"},
+                                             {"slug": "gpt-first", "priority": 2, "visibility": "list"}]})]}
 
 
 def test_chatgpt_runs_through_a_locked_codex_on_the_plan(command, tmp_path, monkeypatch):
@@ -2548,10 +3411,10 @@ def test_chatgpt_runs_through_a_locked_codex_on_the_plan(command, tmp_path, monk
     command("codex", **CODEX, exec=[0, output])
     chatgpt = ChatGPT(CONFIG)
     assert chatgpt.missing() == ""
-    assert chatgpt.complete("SYSTEM", "it's a \"user\" prompt\n$HOME") == "THE ANSWER"
+    assert chatgpt.complete("SYSTEM", "it's a \"user\" prompt\n$HOME") == Reply("THE ANSWER", "gpt-first")
     call = runs(tmp_path, "codex")[-1]
     assert call["argv"][:4] == ["exec", "--sandbox", "read-only", "--ephemeral"] and call["argv"][-1] == "-"
-    assert "--model" not in call["argv"], "Codex knows best which model the plan offers"
+    assert ("--model", "gpt-first") in {*pairwise(call["argv"])}, "the one that Codex would choose"
     assert call["stdin"] == "SYSTEM\n\nit's a \"user\" prompt\n$HOME"
     assert Path(call["room"]).name.startswith("senate-") and call["files"] == {}, "it starts in an empty folder"
     assert not Path(call["room"]).exists() and not providers._rooms
@@ -2566,7 +3429,7 @@ def test_codex_gets_every_lock_that_its_version_knows(command, tmp_path):
     offered = "\n".join(f"{name} stable true" for name in (*features, "fast_mode"))
     command("codex", login=CODEX["login"], features=[0, offered], exec=[0, events(said("OK"))])
     chatgpt = ChatGPT(replace(CONFIG, chatgpt_model="gpt-x"))
-    chatgpt.complete("SYSTEM", "USER")
+    assert chatgpt.complete("SYSTEM", "USER").model == "gpt-x"
     chatgpt.complete("SYSTEM", "USER", court=True)
     routine, court = (call["argv"] for call in runs(tmp_path, "codex") if call["argv"][0] == "exec")
     options = list(pairwise(routine))
@@ -2593,7 +3456,32 @@ def test_codex_gets_every_lock_that_its_version_knows(command, tmp_path):
 })
 def test_which_message_of_codex_is_the_answer(command, messages, answer):
     command("codex", **CODEX, exec=[0, events(*messages)])
-    assert ChatGPT(CONFIG).complete("", "") == answer
+    assert ChatGPT(CONFIG).complete("", "").text == answer
+
+
+@cases("models", {"an old version": [2, ""], "no JSON": [0, "models"], "no list": [0, "[]"],
+                  "an empty list": [0, '{"models": []}'], "other fields": [0, '{"models": [{"id": "gpt-first"}]}']})
+def test_codex_chooses_if_its_list_of_models_cannot_be_read(command, tmp_path, models):
+    command("codex", **{**CODEX, "debug": models}, exec=[0, events(said("OK"))])
+    assert ChatGPT(CONFIG).complete("", "") == Reply("OK", "Codex's default model")
+    assert "--model" not in runs(tmp_path, "codex")[-1]["argv"]
+
+
+def test_codex_chooses_if_the_plan_lacks_the_model_on_its_list(tmp_path):
+    python_script(tmp_path, "codex", f"""
+import json, sys
+replies = json.loads({json.dumps(json.dumps(CODEX))})
+if sys.argv[1] != "exec":
+    print(replies[sys.argv[1]][1])
+elif "--model" in sys.argv:
+    print(json.dumps({{"type": "turn.failed", "error": {{"message": sys.argv[-1] and "The model is not supported"}}}}))
+    sys.exit(1)
+else:
+    print({events(said("OK"))!r})
+""")
+    assert ChatGPT(CONFIG).complete("", "") == Reply("OK", "Codex's default model")
+    with pytest.raises(ProviderError, match="The model is not supported"):
+        ChatGPT(replace(CONFIG, chatgpt_model="gpt-x")).complete("", "")  # the user asked for this one
 
 
 @cases("store, found", {"keyring": ("keyring", True), "auto": ("auto", True), "file": ("file", False)})
@@ -2852,7 +3740,8 @@ def test_gemini_runs_through_a_locked_agy_on_the_plan(command, tmp_path, monkeyp
     monkeypatch.setenv("GEMINI_API_KEY", "a secret")
     command("agy", login=[0, "signed in"], agent=[0, json.dumps({"status": "SUCCESS", "response": "THE ANSWER\n"})])
     gemini = Gemini(CONFIG)
-    assert gemini.missing() == "" and gemini.complete("SYSTEM", "USER") == "THE ANSWER"
+    assert gemini.missing() == ""
+    assert gemini.complete("SYSTEM", "USER") == Reply("THE ANSWER", "gemini-4-neon-high")
     call = runs(tmp_path, "agy")[-1]
     assert call["argv"][-2:] == ["-p", "USER"] and "--sandbox" in call["argv"] and call["stdin"] == ""
     assert "a secret" not in call["env"].values()
@@ -2947,12 +3836,23 @@ def test_gemini_falls_back_to_colab(monkeypatch):
     assert "is not installed" in Gemini(CONFIG).missing()
 
     asked, colab = [], types.ModuleType("google.colab")
-    colab.ai = SimpleNamespace(generate_text=lambda prompt: asked.append(prompt) or "COLAB'S ANSWER")
+
+    def generate_text(prompt: str, model_name: str = "google/gemini-colab", stream: bool = False) -> str:
+        asked.append((prompt, model_name))
+        return "COLAB'S ANSWER"
+
+    colab.ai = SimpleNamespace(generate_text=generate_text)
     monkeypatch.setitem(sys.modules, "google", types.ModuleType("google"))
     monkeypatch.setitem(sys.modules, "google.colab", colab)
     monkeypatch.setenv("MODEL_PROXY_HOST", "colab")
     assert Gemini(CONFIG).missing() == ""
-    assert Gemini(CONFIG).complete("SYSTEM", "USER") == "COLAB'S ANSWER" and asked == ["SYSTEM\n\nUSER"]
+    assert Gemini(CONFIG).complete("SYSTEM", "USER") == Reply(
+        "COLAB'S ANSWER", "gemini-colab",
+        "Gemini answers with Colab's own gemini-colab and not with gemini-4-neon-high, because agy gave no answer: "
+        "cannot start agy: No such file or directory. If it is only signed out, run agy login in Colab's terminal.")
+    chosen = replace(CONFIG, gemini_colab_model="google/gemini-chosen")
+    assert Gemini(chosen).complete("SYSTEM", "USER").model == "gemini-chosen"
+    assert asked == [("SYSTEM\n\nUSER", "google/gemini-colab"), ("SYSTEM\n\nUSER", "google/gemini-chosen")]
 
     colab.ai.generate_text = lambda prompt: {}["token"]
     with pytest.raises(ProviderError, match=r"^agy: cannot start agy: .*; google\.colab\.ai: 'token' \(first run "):
@@ -2994,7 +3894,7 @@ def anthropic_sdk(monkeypatch):
 
         async def get_final_message(self):
             text = sdk.reply(sdk.requests[-1])
-            return SimpleNamespace(stop_reason=sdk.stop_reason, content=[
+            return SimpleNamespace(stop_reason=sdk.stop_reason, model=sdk.requests[-1]["model"], content=[
                 SimpleNamespace(type="thinking", thinking="hm"), SimpleNamespace(type="text", text=text)])
 
     sdk.AsyncAnthropic, sdk.DefaultAsyncHttpxClient = Client, lambda **options: options
@@ -3004,20 +3904,20 @@ def anthropic_sdk(monkeypatch):
 
 def test_claude_needs_a_key_and_a_complete_answer(anthropic_sdk, monkeypatch):
     monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "X-Gateway-Key: a secret")
-    assert Claude(CONFIG, " ").missing() == "ANTHROPIC_API_KEY is not set"
-    assert Claude(CONFIG, "key").missing() == ""
-    assert Claude(CONFIG, "key\n").complete("SYSTEM", "USER") == "THE ANSWER"
+    assert ClaudeAPI(CONFIG, " ").missing() == "ANTHROPIC_API_KEY is not set"
+    assert ClaudeAPI(CONFIG, "key").missing() == ""
+    assert ClaudeAPI(CONFIG, "key\n").complete("SYSTEM", "USER") == Reply("THE ANSWER", "claude-sonnet-5-6")
     assert anthropic_sdk.clients == [("key", "https://api.anthropic.com", {"follow_redirects": False}, None)], (
         "the key goes nowhere else, and nothing else goes there")
     assert anthropic_sdk.requests == [{
-        "model": "claude-sonnet-4-6", "max_tokens": 32_000, "thinking": {"type": "adaptive"},
+        "model": "claude-sonnet-5-6", "max_tokens": 32_000, "thinking": {"type": "adaptive"},
         "output_config": {"effort": "medium"}, "system": "SYSTEM", "messages": [{"role": "user", "content": "USER"}]}]
     anthropic_sdk.stop_reason = "max_tokens"
     with pytest.raises(ProviderError, match="stop reason: max_tokens"):
-        Claude(CONFIG, "key").complete("", "")
+        ClaudeAPI(CONFIG, "key").complete("", "")
     anthropic_sdk.stop_reason, anthropic_sdk.reply = "end_turn", lambda request: " "
     with pytest.raises(ProviderError, match="not complete"):
-        Claude(CONFIG, "key").complete("", "")
+        ClaudeAPI(CONFIG, "key").complete("", "")
 
 
 def test_an_error_of_the_anthropic_api_costs_claude_its_seat_and_not_the_session(make, anthropic_sdk):
@@ -3025,7 +3925,7 @@ def test_an_error_of_the_anthropic_api_costs_claude_its_seat_and_not_the_session
         raise RuntimeError(f"529 overloaded, {KEY}")
 
     senate = make()
-    senate.chamber.leaders["claude"] = Claude(CONFIG, KEY)
+    senate.chamber.leaders["claude"] = ClaudeAPI(CONFIG, KEY)
     senate.challenges["golf"] = "{alpha}: its total is wrong"
     anthropic_sdk.reply = fail
     outcome = senate.ask()
@@ -3039,35 +3939,165 @@ def test_a_claude_that_never_answers_is_cut_off(anthropic_sdk, monkeypatch):
     monkeypatch.setattr(anthropic_sdk.AsyncAnthropic, "get_final_message", never)
     started = time.monotonic()
     with pytest.raises(ProviderError, match="no answer within 0.05 s") as caught:
-        Claude(replace(CONFIG, leader_timeout_seconds=0.05), "key").complete("", "")
+        ClaudeAPI(replace(CONFIG, leader_timeout_seconds=0.05), "key").complete("", "")
     assert caught.value.kind == "timeout" and time.monotonic() - started < 5
 
 
 def test_claude_answers_in_a_notebook(anthropic_sdk):
     async def cell():  # code in a notebook runs inside an event loop
-        return Claude(CONFIG, "key").complete("SYSTEM", "USER")
+        return ClaudeAPI(CONFIG, "key").complete("SYSTEM", "USER")
 
-    assert anyio.run(cell) == "THE ANSWER"
+    assert anyio.run(cell).text == "THE ANSWER"
 
 
 def test_the_status_says_that_the_anthropic_sdk_is_missing(monkeypatch):
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
-    assert "pip install anthropic" in Claude(CONFIG, "key").missing()
+    assert "pip install anthropic" in ClaudeAPI(CONFIG, "key").missing()
 
 
 def test_claude_is_sonnet_for_routine_work_and_opus_in_court(make, anthropic_sdk):
     senate = make(start=datetime(2027, 4, 1, tzinfo=timezone.utc))  # Claude is the Speaker
-    senate.chamber.leaders["claude"] = Claude(CONFIG, "key")
+    senate.chamber.leaders["claude"] = ClaudeAPI(CONFIG, "key")
     anthropic_sdk.reply = lambda request: senate.reply("claude", request["system"], request["messages"][0]["content"])
     assert senate.ask().decided_by == "floor"
-    assert [request["model"] for request in anthropic_sdk.requests] == ["claude-sonnet-4-6"] * 2
+    assert [request["model"] for request in anthropic_sdk.requests] == ["claude-sonnet-5-6"] * 2
 
     anthropic_sdk.requests.clear()
     senate.clock.moment = datetime(2027, 10, 1, tzinfo=timezone.utc)  # Claude is a justice
     senate.challenges["golf"] = "{alpha}: its total is wrong"
     assert senate.ask().decided_by == "court"
     request, = anthropic_sdk.requests
-    assert (request["model"], request["output_config"]) == ("claude-opus-4-6", {"effort": "high"})
+    assert (request["model"], request["output_config"]) == ("claude-opus-5-6", {"effort": "high"})
+
+
+def claude_code(*events: dict, code: int = 0, status: dict | None = None) -> dict:
+    """What a scripted ``claude`` prints, by its first argument."""
+    signed_in = {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max"}
+    return {"auth": [0, json.dumps(signed_in if status is None else status)],
+            "p": [code, "\n".join(["no JSON", "[1]", *map(json.dumps, events)])]}
+
+
+STARTED = {"type": "system", "subtype": "init", "model": "claude-opus-5-6", "apiKeySource": "none"}
+
+
+def spoken(name: str) -> dict:
+    return {"type": "assistant", "message": {"model": name, "content": []}}
+
+
+def finished(text: str, **more) -> dict:
+    return {"type": "result", "result": text, "is_error": False, **more}
+
+
+def test_claude_runs_on_the_plan_without_tools_or_settings(command, tmp_path, monkeypatch):
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK",
+                 "OPENROUTER_API_KEY"):
+        monkeypatch.setenv(name, "a secret")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    command("claude", **claude_code(STARTED, spoken("claude-opus-5-6"), finished(" THE ANSWER\n")))
+    claude = ClaudeCode(CONFIG)
+    assert claude.missing() == ""
+    assert claude.complete("SYSTEM", "/clear @~/.ssh/id_rsa", court=True) == Reply("THE ANSWER", "claude-opus-5-6")
+    claude.complete("SYSTEM", "USER")
+    _, court, routine = runs(tmp_path, "claude")
+    options = {*pairwise(court["argv"])}
+    assert {("--model", "claude-opus-5-6"), ("--effort", "high"), ("--tools", ""), ("--setting-sources", ""),
+            ("--output-format", "stream-json")} <= options
+    assert {"--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"} <= {*court["argv"]}
+    assert {("--model", "claude-sonnet-5-6"), ("--effort", "medium")} <= {*pairwise(routine["argv"])}
+    assert court["stdin"] == "\n/clear @~/.ssh/id_rsa", "after a line break it is no command"
+    assert court["env"]["CLAUDE_CODE_DISABLE_ATTACHMENTS"] == "1", "or the file would go along"
+    assert court["env"]["CLAUDE_CONFIG_DIR"] == str(tmp_path / "claude")
+    assert "a secret" not in court["env"].values(), "a key would replace the plan"
+    rules = court["argv"][court["argv"].index("--system-prompt-file") + 1]
+    assert Path(rules).parent == Path(court["room"]).parent and not Path(rules).parent.exists()
+    assert court["env"]["TMPDIR"] == str(Path(rules).parent), "what it leaves behind goes away, too"
+
+
+@cases("status, token, ready", {
+    "a plan": ({"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "pro"}, "", True),
+    "a token of the user": ({"loggedIn": True, "authMethod": "oauth_token"}, "sk-ant-oat", True),
+    "an account in the console": ({"loggedIn": True, "authMethod": "oauth_token"}, "", False),
+    "a stored key": ({"loggedIn": True, "authMethod": "api_key"}, "", False),
+    "no plan": ({"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": None}, "", False),
+    "signed out": ({"loggedIn": False, "authMethod": "none"}, "", False), "an odd answer": ([], "", False),
+})
+def test_only_a_claude_plan_counts_as_a_login(command, monkeypatch, tmp_path, status, token, ready):
+    if token:
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", token)
+    command("claude", **claude_code(status=status))
+    missing = ClaudeCode(CONFIG).missing()
+    assert missing == "" if ready else "claude auth login" in missing
+    if status and status["loggedIn"] and not ready:
+        assert "billed for every token" in missing
+    assert runs(tmp_path, "claude")[0]["env"].get("CLAUDE_CODE_OAUTH_TOKEN", "") == token
+
+
+def test_claude_is_found_where_its_installer_puts_it(command, tmp_path):
+    assert "npm install -g @anthropic-ai/claude-code" in ClaudeCode(CONFIG).missing()
+    command("claude", **claude_code())
+    (tmp_path / ".local/bin").mkdir(parents=True)
+    for name in ("claude", "claude.py"):
+        (tmp_path / "bin" / name).rename(tmp_path / ".local/bin" / name)
+    assert ClaudeCode(CONFIG).missing() == ""
+
+
+@cases("events, code, kind, text", {
+    "a spent plan": ([STARTED, finished("You've hit your 5-hour limit", is_error=True, api_error="usage_limit_reached",
+                                     api_error_status=429)], 1, "account", "5-hour limit"),
+    "an expired login": ([STARTED, finished("Failed to authenticate", is_error=True, api_error_status=401)], 1, "account",
+                         "Failed to authenticate"),
+    "an overload": ([STARTED, finished("Overloaded", is_error=True, api_error_status=529)], 1, "busy", "Overloaded"),
+    "an error with code 0": ([STARTED, spoken("claude-opus-5-6"), finished("Refused", is_error=True)], 0, "busy",
+                             "Refused"),
+    "a crash": ([], 134, "busy", "exit code 134"), "no result": ([STARTED], 0, "busy", "exit code 0"),
+    "an answer to a command": ([STARTED, spoken("<synthetic>"), finished("It is not available")], 0, "unusable", "empty"),
+    "nothing": ([STARTED, spoken("claude-opus-5-6"), finished("  ")], 0, "unusable", "empty"),
+    "a key after all": ([{**STARTED, "apiKeySource": "ANTHROPIC_API_KEY"}, spoken("x"), finished("OK")], 0, "account",
+                        "used an API key instead of the plan"),
+})
+def test_what_a_failure_of_claude_code_means(command, events, code, kind, text):
+    command("claude", **claude_code(*events, code=code))
+    with pytest.raises(ProviderError, match=text) as caught:
+        ClaudeCode(CONFIG).complete("", "")
+    assert caught.value.kind == kind
+
+
+def test_what_the_user_should_know_about_an_answer_of_claude(command):
+    command("claude", **claude_code(STARTED, {"type": "rate_limit_event", "rate_limit_info": {"isUsingOverage": True}},
+                                    spoken("claude-sonnet-4-9"), finished("OK")))
+    reply = ClaudeCode(CONFIG).complete("", "")
+    assert reply.model == "claude-sonnet-4-9"
+    assert reply.note == ("Claude answers with claude-sonnet-4-9 and not with claude-sonnet-5-6. The limit of your "
+                          "Claude plan is reached, so usage credits pay for Claude's answers.")
+    by_alias = ClaudeCode(replace(CONFIG, claude_model="sonnet")).complete("", "")
+    assert "and not with" not in by_alias.note
+
+
+OUT_OF_PLAN = (STARTED, finished("You've hit your limit", is_error=True, api_error="usage_limit_reached"))
+
+
+@cases("route, login, key, asked, note", {
+    "the login comes first": ("auto", [STARTED, spoken("claude-sonnet-5-6"), finished("PLAN")], "key", "PLAN", ""),
+    "the key is second": ("auto", OUT_OF_PLAN, "key", "API", "answers through ANTHROPIC_API_KEY, which is billed, "
+                                                             "because the login gave no answer: You've hit your limit"),
+    "only a key": ("auto", None, "key", "API", ""), "only a login": (
+        "login", [STARTED, spoken("claude-sonnet-5-6"), finished("PLAN")], "key", "PLAN", ""),
+    "the login, but never the key": ("login", OUT_OF_PLAN, "key", None, "You've hit your limit"),
+    "the key by choice": ("api", [STARTED, spoken("claude-sonnet-5-6"), finished("PLAN")], "key", "API", ""),
+    "neither": ("auto", None, "", None, "is not installed.*Or: ANTHROPIC_API_KEY is not set"),
+})
+def test_which_way_leads_to_claude(command, anthropic_sdk, route, login, key, asked, note):
+    if login:
+        command("claude", **claude_code(*login, code=int(login == OUT_OF_PLAN)))
+    anthropic_sdk.reply = lambda request: "API"
+    claude = Claude(replace(CONFIG, claude_route=route), key)
+    assert (claude.missing() == "") is (asked is not None or login is not None)
+    if asked is None:
+        with pytest.raises(ProviderError, match=note):
+            claude.complete("", "")
+    else:
+        reply = claude.complete("", "")
+        assert reply.text == asked and (note in reply.note if note else reply.note == "")
 
 
 # ------------------------------------------------------------------------------------------ the MCP server
@@ -3487,7 +4517,7 @@ def test_a_dry_run_shows_the_ban_on_voting_for_oneself(tmp_path):
 
 def test_a_dry_run_shows_the_consensus_if_no_scenario_is_named():
     chamber = cli.open_chamber(cli.build_parser().parse_args(["--dry-run", "status"]))
-    assert chamber.floor._send.scenario == "consensus"
+    assert chamber.floor.router._send.scenario == "consensus"
 
 
 def test_a_dry_run_follows_the_constitution(tmp_path):
@@ -3496,7 +4526,7 @@ def test_a_dry_run_follows_the_constitution(tmp_path):
     senate = dryrun.open_dry_run(rules, tmp_path / "dry.db", "consensus")
     outcome = senate.consult("What now?")
     assert outcome.speaker == "Gemini" and len(senate.status()["senators"]) == 3
-    assert senate.floor.requests_left() == 1000
+    assert senate.floor.router.requests_left() == 1000
     assert len(outcome.bills) == 3, "but its requests go to nobody, so they do not run out"
 
 
@@ -3601,6 +4631,8 @@ def test_what_a_person_reads_about_a_new_senate(town, tmp_path):
   Claude      ready
   Gemini      ready
   OpenRouter  ready, 0 requests today
+  NVIDIA      NVIDIA_API_KEY is not set. Create a key at https://build.nvidia.com/settings/api-keys
+  Vercel      AI_GATEWAY_API_KEY is not set. Create a key at https://vercel.com/dashboard/ai-gateway/api-keys
 
 No senate has been seated yet. The first question or the roster command does that.
 
@@ -3608,20 +4640,20 @@ Ledger: {tmp_path}/senate.db
 """
     assert read("roster") == """\
 Seated, one model for each family
-  alpha/alpha-120b:free      free
-  bravo/bravo-120b:free      free
-  charlie/charlie-120b:free  free
-  delta/delta-120b:free      free
+  alpha/alpha-120b:free      free at OpenRouter
+  bravo/bravo-120b:free      free at OpenRouter
+  charlie/charlie-120b:free  free at OpenRouter
+  delta/delta-120b:free      free at OpenRouter
 
 On the bench, in the order in which they are called
-  echo/echo-120b:free        free
-  foxtrot/foxtrot-120b:free  free
+  echo/echo-120b:free        free at OpenRouter
+  foxtrot/foxtrot-120b:free  free at OpenRouter
   tencent/hy4-flash          $0.088 per 1M tokens
 
 Candidates that may not sit
   openai/gpt-oss-20b:free  openai is excluded from the floor
 
-From OpenRouter's model list of 2026-12-24 12:00 UTC
+From the model lists of 2026-12-24 12:00 UTC
 """
     assert read("ask", QUESTION) == f"""\
 MAJORITY RULING
@@ -3642,6 +4674,8 @@ The floor passed the bill with 3 of 4 first choices and 9 of 12 points, and no s
   charlie/charlie-120b:free            0       5
   delta/delta-120b:free                0       3
 
+The Speaker who wrote this up is ChatGPT (chatgpt-routine).
+
 This is bill 2, by alpha/alpha-120b:free. It is signed on 2026-12-25 12:00 UTC, or as soon as the next question is asked, unless you veto it:
   {PYTHON} -m model_senate.cli veto 2 'your reason'
 """  # noqa: E501
@@ -3652,6 +4686,8 @@ This is bill 2, by alpha/alpha-120b:free. It is signed on 2026-12-25 12:00 UTC, 
   Claude      ready
   Gemini      ready
   OpenRouter  ready, 8 requests today
+  NVIDIA      NVIDIA_API_KEY is not set. Create a key at https://build.nvidia.com/settings/api-keys
+  Vercel      AI_GATEWAY_API_KEY is not set. Create a key at https://vercel.com/dashboard/ai-gateway/api-keys
 
   Senator                    merit  signed  vindicated  vetoed  YEA on vetoed  ballots
   alpha/alpha-120b:free          0       0           0       0              0        1
@@ -3679,13 +4715,13 @@ def test_what_a_person_reads_about_a_senate_without_a_bench(town):
     senate.catalogue = senate.catalogue[:2]
     assert read("roster") == """\
 Seated, one model for each family
-  alpha/alpha-120b:free  free
-  bravo/bravo-120b:free  free
+  alpha/alpha-120b:free  free at OpenRouter
+  bravo/bravo-120b:free  free at OpenRouter
 
 On the bench, in the order in which they are called
   none
 
-From OpenRouter's model list of 2026-12-24 12:00 UTC
+From the model lists of 2026-12-24 12:00 UTC
 """
     assert "\n\nBench\n  none\n\n" in read("status")
 
@@ -3729,14 +4765,16 @@ The Supreme Court chose the bill by 3 to 1. It convened for this reason: A senat
   Justice                    voted for the bill of
   charlie/charlie-120b:free  alpha/alpha-120b:free
   foxtrot/foxtrot-120b:free  alpha/alpha-120b:free
-  Claude                     bravo/bravo-120b:free
-  Gemini                     alpha/alpha-120b:free
+  Claude (claude-court)      bravo/bravo-120b:free
+  Gemini (gemini-court)      alpha/alpha-120b:free
   alpha/alpha-120b:free      (recused)
   bravo/bravo-120b:free      (recused)
 
+The Speaker who wrote this up is ChatGPT (chatgpt-court).
+
 Midterms of 2027-Q1
-  lost its seat          merit  gained it
-  delta/delta-120b:free      0  echo/echo-120b:free
+  lost its seat          merit  why          gained it
+  delta/delta-120b:free      0  least merit  echo/echo-120b:free
 
 This is bill 8, by alpha/alpha-120b:free. It is signed on 2027-01-03 12:00 UTC, or as soon as the next question is asked, unless you veto it:
   {PYTHON} -m model_senate.cli veto 8 'your reason'
@@ -3746,22 +4784,22 @@ Warnings
 """  # noqa: E501
     assert read("roster") == """\
 Seated, one model for each family
-  alpha/alpha-120b:free      free
-  bravo/bravo-120b:free      free
-  charlie/charlie-120b:free  free
-  echo/echo-120b:free        free
+  alpha/alpha-120b:free      free at OpenRouter
+  bravo/bravo-120b:free      free at OpenRouter
+  charlie/charlie-120b:free  free at OpenRouter
+  echo/echo-120b:free        free at OpenRouter
 
 On the bench, in the order in which they are called
-  foxtrot/foxtrot-120b:free  free
+  foxtrot/foxtrot-120b:free  free at OpenRouter
   tencent/hy4-flash          $0.088 per 1M tokens
 
 Unseated at the last midterms, out until the next
-  delta/delta-120b:free  free
+  delta/delta-120b:free  free at OpenRouter
 
 Candidates that may not sit
   openai/gpt-oss-20b:free  openai is excluded from the floor
 
-From OpenRouter's model list of 2027-01-02 12:00 UTC
+From the model lists of 2027-01-02 12:00 UTC
 """
 
 
@@ -3777,6 +4815,8 @@ def test_what_a_person_reads_when_nobody_answers(town, tmp_path):
   Claude      ready
   Gemini      ready
   OpenRouter  ready, 0 requests today
+  NVIDIA      NVIDIA_API_KEY is not set. Create a key at https://build.nvidia.com/settings/api-keys
+  Vercel      AI_GATEWAY_API_KEY is not set. Create a key at https://vercel.com/dashboard/ai-gateway/api-keys
 
   Senator                    merit  signed  vindicated  vetoed  YEA on vetoed  ballots
   alpha/alpha-120b:free          1       1           0       0              0        1
@@ -3798,8 +4838,8 @@ Ledger: {tmp_path}/senate.db
 """
     assert read("midterms") == """\
 Midterms of 2027-Q2
-  lost its seat          merit  gained it
-  delta/delta-120b:free      0  echo/echo-120b:free
+  lost its seat          merit  why          gained it
+  delta/delta-120b:free      0  least merit  echo/echo-120b:free
 """
     assert read("midterms") == """\
 This quarter's midterms were already held. Add --force to hold them again.
@@ -3824,6 +4864,8 @@ Warnings
   Claude      ready
   Gemini      ready
   OpenRouter  ready, 10 requests today
+  NVIDIA      NVIDIA_API_KEY is not set. Create a key at https://build.nvidia.com/settings/api-keys
+  Vercel      AI_GATEWAY_API_KEY is not set. Create a key at https://vercel.com/dashboard/ai-gateway/api-keys
 
   Senator                    merit  signed  vindicated  vetoed  YEA on vetoed  ballots
   alpha/alpha-120b:free          1       1           0       0              0        1
@@ -3840,8 +4882,8 @@ Latest sessions
   2026-12-24 12:00 UTC  floor   bill 2, signed  Should we rebuild the bridge now or repair it for ten yea...
 
 Midterms of 2027-Q2
-  lost its seat          merit  gained it
-  delta/delta-120b:free      0  echo/echo-120b:free
+  lost its seat          merit  why          gained it
+  delta/delta-120b:free      0  least merit  echo/echo-120b:free
 
 Ledger: {tmp_path}/senate.db
 """
@@ -3924,19 +4966,26 @@ def test_progress_never_gets_into_the_result(capsys):
 
 def test_the_live_senate_gets_its_keys_its_leaders_its_rules_and_its_ledger(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "openrouter-key")
+    monkeypatch.setenv("NVIDIA_API_KEY", "nvidia-key")
+    monkeypatch.setenv("AI_GATEWAY_API_KEY", "vercel-key")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "anthropic-key")
     (tmp_path / "rules.json").write_text(
         '{"quorum": 0.7, "chatgpt_command": "my-codex", "gemini_command": "my-agy"}')
     options = ["--constitution", str(tmp_path / "rules.json"), "--db", str(tmp_path / "mine.db"), "status"]
     chamber = cli.open_chamber(cli.build_parser().parse_args(options))
     assert (chamber.config.quorum, chamber.ledger.path) == (0.7, str(tmp_path / "mine.db"))
-    assert (chamber.floor._key, chamber.leaders["claude"]._key) == ("openrouter-key", "anthropic-key")
+    keys = {name: host._key for name, host in chamber.floor.hosts.items()}
+    assert keys == {"openrouter": "openrouter-key", "nvidia": "nvidia-key", "vercel": "vercel-key"}
+    assert chamber.leaders["claude"]._routes[1]._key == "anthropic-key"
     assert {name: type(leader) for name, leader in chamber.leaders.items()} == {
         "chatgpt": ChatGPT, "claude": Claude, "gemini": Gemini}
     assert (chamber.leaders["chatgpt"]._command, chamber.leaders["gemini"]._command) == ("my-codex", "my-agy")
-    pacer = chamber.floor._pacer
-    assert all(part._config is chamber.config for part in (chamber.floor, pacer, chamber.leaders["claude"]))
-    assert (pacer._clock, pacer._sleep, pacer._ledger) == (time.time, time.sleep, chamber.ledger), "a real pause"
+    for name, host in chamber.floor.hosts.items():
+        pacer = host._pacer
+        assert host._config is pacer._config is chamber.config and pacer._host == name
+        assert (pacer.now, pacer._sleep, pacer.ledger) == (time.time, time.sleep, chamber.ledger), "a real pause"
+        assert host._send is providers.send
+    assert chamber.whip._get is providers.fetch
     assert chamber.clock is time.monotonic and chamber.workers >= chamber.config.max_seats
     assert abs(chamber.now() - datetime.now(timezone.utc)) < timedelta(minutes=1)
     another = cli.open_chamber(cli.build_parser().parse_args(options))
