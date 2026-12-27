@@ -3,6 +3,7 @@ the clock are scripted. Everything between them is the real package."""
 
 from __future__ import annotations
 
+import argparse
 import ast
 import contextlib
 import http.client
@@ -25,6 +26,8 @@ import sys
 import threading
 import time
 import types
+import urllib.error
+import urllib.parse
 import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -49,8 +52,8 @@ from model_senate.config import (  # noqa: E402
 from model_senate.hosts import Floor, Nvidia, Vercel  # noqa: E402
 from model_senate.ledger import Ballot, Bill, Ledger, LedgerError, Score, Seat, SessionRecord  # noqa: E402
 from model_senate.providers import (  # noqa: E402
-    ChatGPT, Claude, ClaudeAPI, ClaudeCode, Gemini, OpenRouter, ProviderError, Reply)
-from model_senate.scout import Ranking, Scout, read  # noqa: E402
+    ChatGPT, Claude, ClaudeAPI, ClaudeCode, Gemini, Leader, OpenRouter, ProviderError, Reply)
+from model_senate.scout import Ranking, Scout, Standing, read  # noqa: E402
 from model_senate.whip import Bench, ModelCard, Pacer, Roster, Whip, WhipError, elect, rank, screen  # noqa: E402
 
 KEY = "sk-or-secret"
@@ -117,7 +120,7 @@ class Call:
     court: bool
 
 
-class ScriptedLeader:
+class ScriptedLeader(Leader):
     def __init__(self, name: str, senate: Senate):
         self.name = name
         self.senate = senate
@@ -338,6 +341,9 @@ def test_default_rules():
     assert (CONFIG.max_seats, CONFIG.openrouter_daily_requests, CONFIG.ballot_reprompts) == (12, 1000, 1)
     assert (CONFIG.senator_timeout_seconds, CONFIG.leader_timeout_seconds) == (240, 300)
     assert CONFIG.micro_budget_models == ("tencent/hy4-flash", "amazon/ergo-1.0")
+    assert (CONFIG.hosts, CONFIG.nvidia_spacing_seconds) == (("openrouter", "nvidia", "vercel"), 2.0)
+    assert CONFIG.vercel_max_cost_per_1m_tokens == 0.75 and CONFIG.midterm_successions
+    assert CONFIG.ranking_weights == {"arena": 1.0, "openrouter": 0.5, "metr": 1.0}
 
 
 @cases("rules, complaint", {
@@ -426,6 +432,15 @@ def test_a_lab_is_known_by_every_form_of_its_name(make):
     senate.chamber.roster()
     assert senate.seated() == ["bravo", "z-ai"]
     assert senate.config.org_aliases == {**CONFIG.org_aliases, "zhipu": "z-ai"} and CONFIG.org_aliases["meta-llama"]
+
+
+@pytest.mark.parametrize("prefix, lab", [
+    ("minimaxai", "minimax"), ("stepfun-ai", "stepfun"), ("deepseek-ai", "deepseek"), ("perplexity-ai", "perplexity"),
+    ("alibaba", "qwen"), ("mistral", "mistralai"), ("zai", "z-ai"), ("particle", "particle-ai"), ("spacexai", "x-ai"),
+    ("bytedance-seed", "bytedance")])
+def test_a_lab_is_known_by_its_name_at_every_host(prefix, lab):
+    for model_id in (f"{prefix}/x-1@nvidia", f"{lab}/x-1:free"):
+        assert screen(entry(model_id), CONFIG, date(2026, 12, 24)).org == lab
 
 
 def test_where_the_constitution_and_the_ledger_live(tmp_path, monkeypatch):
@@ -813,7 +828,7 @@ def test_a_stale_model_list_is_better_than_none(make):
 
 def test_a_sitting_senator_loses_its_seat_only_with_its_model(make):
     senate = make(seats=3)
-    senate.chamber.roster()
+    senate.ask()
     senate.catalogue += [entry("alpha/alpha-900b-ultra:free"), entry("zulu/zulu-900b-ultra:free")]
     senate.chamber.roster(refresh=True)
     assert [seat.model_id for seat in senate.ledger.seats() if seat.status == "active"].count(model("alpha")) == 1
@@ -1014,14 +1029,14 @@ def test_an_error_without_a_key_stays_readable(make):
         floor.models()
 
 
-@cases("reply", {
-    "a connection that drops": ConnectionResetError(104, "Connection reset by peer"),
-    "half a reply": http.client.IncompleteRead(b"x"),
-    "a web page": (502, b"<html>Bad gateway</html>"),
-    "nothing": (200, b""),
-    "brackets without end": (200, b"[" * 100_000),
+@cases("reply, kind", {
+    "a connection that drops": (ConnectionResetError(104, "Connection reset by peer"), "down"),
+    "half a reply": (http.client.IncompleteRead(b"x"), "down"),
+    "a web page": ((502, b"<html>Bad gateway</html>"), "down"),
+    "nothing": ((200, b""), "busy"),
+    "brackets without end": ((200, b"[" * 100_000), "busy"),
 })
-def test_a_broken_reply_is_a_busy_model(make, reply):
+def test_a_broken_reply_comes_from_a_busy_model_or_a_host_that_is_down(make, reply, kind):
     def send(*args):
         if isinstance(reply, Exception):
             raise reply
@@ -1031,7 +1046,7 @@ def test_a_broken_reply_is_a_busy_model(make, reply):
     floor._send = send
     with pytest.raises(ProviderError) as caught:
         floor.complete(ALPHA, "", "")
-    assert caught.value.kind == "busy" and "unexpected" not in str(caught.value)
+    assert caught.value.kind == kind and "unexpected" not in str(caught.value)
 
 
 def test_a_surprise_costs_one_voice_and_is_not_quoted(make):
@@ -1138,6 +1153,26 @@ def test_a_rejected_key_fails_before_anything_is_spent(make):
     assert senate.calls == []
 
 
+def test_an_account_that_is_charged_for_a_free_model_is_left_alone_for_an_hour(make):
+    """The settings of an account can add a web search to every request, and OpenRouter then charges for free models."""
+    senate = make()
+    usual = senate.router._send
+    paid = json.dumps(answer(usage={"cost": 0.007})).encode()
+    charged = []
+    senate.router._send = lambda method, url, *rest: (
+        (200, paid) if method == "POST" and charged.append(url) is None else usual(method, url, *rest))
+    outcome = senate.ask()
+    assert outcome.decided_by == "nobody" and len(charged) == 1
+    assert "OpenRouter charged $0.007 for alpha/alpha-120b:free" in outcome.warnings[0]
+    with pytest.raises(SenateError, match="OpenRouter charged .* makes no more calls to OpenRouter for an hour"):
+        senate.ask()
+    assert len(charged) == 1, "or the next question costs as much"
+    assert "charged $0.007" in senate.chamber.status(ask=True)["hosts"]["OpenRouter"]
+    senate.router._send = usual
+    senate.clock.sleep(3601)
+    assert senate.ask().decided_by == "floor", "the user may have changed the settings"
+
+
 @pytest.fixture
 def web():
     """A web server on this machine. It gives ``web.answers`` in turn, and notes in ``web.seen`` what it is sent."""
@@ -1147,7 +1182,10 @@ def web():
         def do_GET(self):
             seen.append((self.path, self.headers["Authorization"],
                          self.rfile.read(int(self.headers["Content-Length"] or 0))))
-            status, headers, reply = answers.pop(0)
+            answer = answers.pop(0)
+            if answer is None:  # hang up
+                return
+            status, headers, reply = answer
             self.send_response(status)
             for name, value in {**headers, "Content-Length": str(len(reply))}.items():
                 self.send_header(name, value)
@@ -1173,6 +1211,9 @@ def test_the_real_transport(web):
     assert providers.send("GET", f"{web.url}/models", key, None, 5)[:2] == (200, b"moved")
     assert web.seen == [("/chat", "Bearer key", b"{}"), ("/models", "Bearer key", b""), ("/elsewhere", None, b"")], (
         "a redirect can lead to any host, so the key does not follow it")
+    web.answers.append((500, {}, b"<html>oops"))
+    with pytest.raises(OSError, match="HTTP 500"):  # an error page is no ranking
+        providers.fetch(web.url)
 
 
 @pytest.mark.parametrize("key", ["sk-or-\nsecret", "sk or secret", "sk-or-secret\u2026"], ids=ascii)
@@ -1283,7 +1324,8 @@ def test_which_models_nvidia_offers_for_nothing():
                 max_tokens={"anyOf": [{"type": "null"}, {"maximum": 65536}]},
                 reasoning_effort={"enum": ["low", "high"]})},
         f"{Nvidia.CATALOGUE}/endpoints/{Nvidia.SHELF}/glm-5-3-flash/spec": (500, b"")})
-    kimi, glm = (screen(offer, CONFIG, date(2026, 12, 24)) for offer in nvidia.models(twins.get))
+    kimi, glm, unknown = (screen(offer, CONFIG, date(2026, 12, 24)) for offer in nvidia.models(twins.get))
+    assert unknown.startswith("neither OpenRouter nor Arena lists it")
     assert (kimi.model_id, kimi.wire_id, kimi.org, kimi.name) == (
         "moonshotai/kimi-k3.1-pro@nvidia", "moonshotai/kimi-k3.1-pro", "moonshotai", "MoonshotAI: Kimi K3.1 Pro")
     assert (kimi.host, kimi.cost, kimi.created, kimi.context_length, kimi.max_output) == ("nvidia", 0, 7, 262144, 65536)
@@ -1291,6 +1333,21 @@ def test_which_models_nvidia_offers_for_nothing():
     assert (glm.model_id, glm.context_length, glm.max_output) == ("z-ai/glm-5.3-flash@nvidia", 5000, None)
     assert (kimi.overloaded, glm.overloaded) == (True, False)
     assert not any("Authorization" in request.headers for request in network.seen), "public pages need no key"
+    query, = urllib.parse.parse_qs(urllib.parse.urlsplit(network.seen[1].url).query)["q"]
+    assert json.loads(query) == {"query": "orgName:qc69jvmznzxy", "page": 0, "pageSize": 1000}, "all of it at once"
+
+
+@cases("odd", {"a web page": (b"<html>",), "no JSON inside": ({"attributes": "oops", "openAPISpec": "{"},),
+               "another form": ({"openAPISpec": {"paths": {"/v1/chat/completions": {}}}},),
+               "no answer": (ProviderError("timeout", "no answer within 60 s"),)})
+def test_one_odd_page_does_not_cost_nvidias_whole_list(odd):
+    specs = f"{Nvidia.CATALOGUE}/endpoints/{Nvidia.SHELF}"
+    nvidia, *_ = client(Nvidia, {
+        f"{Nvidia.API}/models": {"data": [{"id": "a/one"}, {"id": "a/two"}]},
+        SHELF: {"results": [{"groupValue": "ENDPOINT", "resources": [
+            resource(name, "a", "nim_type_preview") for name in ("one", "two")]}]},
+        f"{specs}/one/spec": odd, f"{specs}/two/spec": {}})
+    assert [offer["id"] for offer in nvidia.models(lambda model_id: {})] == ["a/one@nvidia", "a/two@nvidia"]
 
 
 def stream(*chunks, end: str = "data: [DONE]\n\n") -> bytes:
@@ -1316,6 +1373,32 @@ def test_what_nvidia_is_sent():
         "messages": [{"role": "system", "content": "SYSTEM"}, {"role": "user", "content": "USER"}]}
     assert (second.body["response_format"], second.body["max_tokens"]) == ({"type": "json_object"}, 32_000)
     assert "reasoning_effort" not in second.body, "these endpoints refuse what they do not know"
+    nvidia.complete(replace(KIMI, parameters=frozenset({"reasoning_effort", "reasoning_effort=low"})), "SYSTEM", "USER")
+    assert "reasoning_effort" not in network.seen[-1].body, "nor an effort that the endpoint does not list"
+
+
+def test_calls_to_nvidia_start_two_seconds_apart():
+    nvidia, _, clock = client(Nvidia, {Nvidia.API: said_by_host()}, openrouter_daily_requests=1)
+    starts = []
+    for _ in range(45):
+        nvidia.complete(KIMI, "", "")
+        starts.append(clock.time())
+    assert {later - earlier for earlier, later in pairwise(starts)} == {2.0}, "NVIDIA takes 40 calls a minute"
+    assert nvidia._pacer.requests_today() == 0, "only calls to OpenRouter count for its day"
+
+
+def test_each_host_has_its_own_queue_and_its_own_pause():
+    ledger, clock = Ledger(":memory:"), Clock(Q4)
+    router, nvidia = (Pacer(ledger, CONFIG, host, clock=clock.time, sleep=clock.sleep)
+                      for host in ("openrouter", "nvidia"))
+    router.wait()
+    nvidia.wait()
+    assert clock.now() == Q4
+    nvidia.hold(clock.time() + 40)
+    router.wait()
+    assert clock.now() - Q4 == timedelta(seconds=3.5), "NVIDIA's pause does not hold OpenRouter"
+    nvidia.wait()
+    assert clock.now() - Q4 == timedelta(seconds=40)
 
 
 @cases("reply, kind, text", {
@@ -1379,7 +1462,7 @@ def test_the_second_refusal_ends_the_calls_to_nvidia(status):
     "an unknown parameter": (400, {"error": {"message": "Unsupported parameter"}}, "refused", "Unsupported parameter"),
     "a model that is down": (400, {"detail": "DEGRADED function cannot be invoked"}, "busy", "DEGRADED"),
     "an overload": (503, {"error": "Worker limit reached"}, "busy", "Worker limit reached"),
-    "nothing at all": (504, b"", "busy", "HTTP 504"),
+    "nothing at all": (504, b"", "down", "HTTP 504"),
     "a key in the text": (500, {"detail": "the-key is odd"}, "busy", r"^\[key\] is odd$"),
 })
 def test_what_an_nvidia_failure_means(status, body, kind, text):
@@ -1433,19 +1516,34 @@ def test_which_models_vercels_credit_covers():
               offer("acme/retiring", deprecated_at=1), offer("perplexity/sonar"), offer("meta/muse-9")]
     page = shop(**{model["id"]: model["id"] != "zai/glm-6" for model in listed})
     host, network, _ = client(Vercel, {Vercel.SHOP: page, f"{Vercel.API}/models": {"data": listed}})
-    cards = [screen(entry, CONFIG, date(2026, 12, 24)) for entry in host.models(
-        lambda model_id: None if model_id == "acme/unknown" else {"name": "Tencent: Hy4.1 flash"})]
-    assert [card.model_id for card in cards] == ["tencent/hy4.1-flash@vercel", "meta/muse-9@vercel"]
-    hy = cards[0]
+    twins = {"tencent/hy4.1-flash": {"id": "tencent/hy4.1-flash:free", "name": "Tencent: Hy4.1 flash"},
+             "meta/muse-9": {}}
+    hy, unknown, muse = (screen(entry, CONFIG, date(2026, 12, 24)) for entry in host.models(twins.get))
+    assert (hy.model_id, muse.model_id) == ("tencent/hy4.1-flash@vercel", "meta/muse-9@vercel")
+    assert unknown.startswith("neither OpenRouter nor Arena lists it")
     assert (hy.name, hy.org, hy.host, hy.cost, hy.created, hy.context_length, hy.max_output) == (
         "Tencent: Hy4.1 flash", "tencent", "vercel", whip.CREDIT, 9, 4096, 512)
     assert (hy.prompt_price, hy.completion_price) == pytest.approx((0.2, 0.6)), "the dearest tier"
     assert {"max_tokens", "reasoning_effort=high"} <= hy.parameters
     assert network.seen[0].headers["RSC"] == "1" and not any("Authorization" in seen.headers for seen in network.seen)
 
-    host, *_ = client(Vercel, {Vercel.SHOP: b'{"another":"format"}'})
-    with pytest.raises(ValueError, match="another format"):
-        host.models(lambda model_id: {})
+    for page in (b'{"another":"format"}', shop()[:900], shop().replace(b"false", b"true")):  # few models, or one kind
+        host, *_ = client(Vercel, {Vercel.SHOP: page, f"{Vercel.API}/models": {"data": listed}})
+        with pytest.raises(ValueError, match="another format"):
+            host.models(lambda model_id: {})
+
+
+@cases("model_id, twin, name", {
+    "the same model": ("tencent/hy5", {"id": "tencent/hy5:free", "name": "Tencent: Hy5 (free)"}, "Tencent: Hy5 (free)"),
+    "a lab with another prefix": ("zai/glm-6", {"id": "z-ai/glm-6", "name": "Z.ai: GLM 6"}, "Z.ai: GLM 6"),
+    "another version": ("deepseek/v5-1017", {"id": "deepseek/v5-1214", "name": "DeepSeek: V5 1214"},
+                        "DeepSeek: OWN NAME"),
+    "a twin without a lab": ("a/x-1", {"id": "a/x-1-0101", "name": "X 1"}, "X 1"),
+    "a model that only Arena knows": ("a/x", {}, "OWN NAME"),
+})
+def test_what_a_model_of_vercel_is_called(model_id, twin, name):
+    host, *_ = client(Vercel, {})
+    assert host._entry({"id": model_id, "name": "OWN NAME"}, twin)["name"] == name
 
 
 @cases("price, verdict", {"cheap": ("0.0000007", ModelCard), "dear": ("0.0000009", "would use up Vercel's credit"),
@@ -1473,6 +1571,11 @@ def test_only_the_cheapest_private_providers_get_a_call():
     host.complete(HY, "", "")
     assert network.seen[-1].body["providerOptions"] == {"gateway": {"only": ["a", "b"], "sort": "cost"}}
 
+    host, network, _ = vercel(said_by_host(), provider("private", completion="0.000090"),
+                              provider("trains", completion="0.000001", has_no_training=False))
+    host.complete(HY, "", "")
+    assert network.seen[-1].body["providerOptions"]["gateway"]["only"] == ["private"], "one that trains is no help"
+
     host, network, _ = vercel(said_by_host(), provider("down", status=-1))
     with pytest.raises(ProviderError, match="names no provider") as caught:
         host.complete(HY, "", "")
@@ -1483,6 +1586,14 @@ def test_only_the_cheapest_private_providers_get_a_call():
     "one": ([provider("one")], 0.0101), "two that can both charge": ([provider("one"), provider("two")], 0.0202),
     "a fee for the call": ([provider("one", pricing={"request": "0.5"})], 0.5101),
     "peak hours": ([provider("one", pricing={"peak_pricing": {"multiplier": 2}})], 0.0202),
+    "cheaper hours do not count": ([provider("one", pricing={"peak_pricing": {"multiplier": 0.5}})], 0.0101),
+    "a price that is none is no offer": ([
+        provider("one"), provider("two", pricing={"request": "-1"}), provider("three", pricing={"request": "varies"}),
+        provider("four", pricing={"peak_pricing": {"multiplier": "NaN"}}), {"provider_name": "five"}], 0.0101),
+    "long prompts": ([provider("one", pricing={"prompt_tiers": [{"cost": "0.000001"}, {"cost": "0.0001"}]})], 0.024),
+    "writing a long prompt to the cache": ([provider("one", pricing={
+        "input_cache_write_tiers": [{"cost": "0.0001"}]})], 0.024),
+    "long answers": ([provider("one", pricing={"completion_tiers": [{"cost": "0.000020"}]})], 0.0201),
     "long prompts and writing to the cache": ([provider("one", pricing={
         "prompt_tiers": [{"cost": "0.000002"}], "input_cache_write": "0.000004"})], 0.01056),
     "long answers and reasoning": ([provider("one", pricing={
@@ -1501,6 +1612,13 @@ def test_the_most_that_a_call_can_cost_is_booked_before_it_is_made(providers, mo
     assert host._spent() == 0.0001, "and then what it did cost"
 
 
+def test_a_long_prompt_is_booked_by_its_bytes():
+    booked = []
+    host, *_ = vercel(lambda request: booked.append(host._spent()) or said_by_host(), provider("one"))
+    host.complete(HY, "s" * 5_000, "\u20ac" * 5_000)
+    assert booked == [pytest.approx(0.01 + 20_140e-6, abs=1e-6)], "a token has at least one byte, and a euro sign three"
+
+
 @cases("reply, spent", {
     "the whole charge": (said_by_host(choices=[{"finish_reason": "stop", "message": {
         "content": "OK", "provider_metadata": {"gateway": {"cost": "0.002", "gatewayCost": "0.003"}}}}]), 0.003),
@@ -1509,10 +1627,13 @@ def test_the_most_that_a_call_can_cost_is_booked_before_it_is_made(providers, mo
     "only in the usage": (said_by_host(usage={"cost": 0.001}), 0.001),
     "nowhere": (said_by_host(), 0.01),
     "in an odd form": (said_by_host(usage={"cost": "much"}), 0.01),
+    "below zero": (said_by_host(usage={"cost": -0.002}), 0.01),
+    "not a number": (said_by_host(usage={"cost": "NaN"}), 0.01),
     "an empty answer costs too": (said_by_host("", usage={"cost": 0.001}), 0.001),
     "a rejected call": ((429, {"error": {"message": "Rate limit exceeded"}}), 0),
     "a call that failed on the way": ((502, {"error": {"message": "Bad gateway"}}), 0.01),
-    "a dead connection": (OSError("reset"), 0.01),
+    "a connection that breaks before the reply": (OSError("reset"), 0.01),
+    "a call that never got out": (urllib.error.URLError(ConnectionRefusedError(111, "Connection refused")), 0),
     "silence": (TimeoutError(), 0.01),
 })
 def test_what_a_call_leaves_in_the_books(reply, spent):
@@ -1520,6 +1641,15 @@ def test_what_a_call_leaves_in_the_books(reply, spent):
     with contextlib.suppress(ProviderError):
         host.complete(HY, "", "")
     assert host._spent() == pytest.approx(spent, abs=1e-6)
+
+
+def test_the_transport_tells_a_call_that_never_got_out(web):
+    with pytest.raises(urllib.error.URLError):
+        providers.send("POST", "http://127.0.0.1:1/x", {}, b"x", 5)
+    web.answers.append(None)  # the server reads the request and hangs up
+    with pytest.raises((http.client.HTTPException, OSError)) as caught:
+        providers.send("POST", web.url, {}, b"x", 5)
+    assert not isinstance(caught.value, urllib.error.URLError), "so nobody knows what became of it"
 
 
 def test_the_cap_is_hard(tmp_path):
@@ -1541,10 +1671,69 @@ def test_the_cap_is_hard(tmp_path):
 
     with ThreadPoolExecutor(20) as pool:
         kinds = Counter(pool.map(call, range(100)))
-    assert len(made) == 5 and kinds == {"busy": 5, "account": 95}
+    assert len(made) == 5 and kinds == {"down": 5, "capped": 95}
     assert clients[0]._spent() == pytest.approx(0.05) and "$0.05 of $0.05 used" in clients[0].usage()
     with pytest.raises(ProviderError, match=r"the hard cap of \$0\.05 for 31 days is reached: \$0\.05 are spent"):
         clients[1].open(2)
+
+
+def test_the_cap_cannot_be_raised():
+    assert CONFIG.vercel_cap_dollars == 5.0 == from_dict({"vercel_cap_dollars": 5}).vercel_cap_dollars
+    assert from_dict({"vercel_cap_dollars": 0}).vercel_cap_dollars == 0
+    for wrong in (5.01, 50, -1):
+        with pytest.raises(ConfigError, match="^vercel_cap_dollars: must be between 0 and 5"):
+            from_dict({"vercel_cap_dollars": wrong})
+    assert not CONFIG.allow_bought_credit
+
+
+def test_the_cap_holds_from_session_to_session():
+    host, network, _ = vercel(said_by_host(usage={"cost": 0.01}), vercel_cap_dollars=0.03)  # and the balance is $5
+    for _ in range(3):
+        with contextlib.suppress(ProviderError):
+            host.open(10)
+        for _ in range(5):
+            with contextlib.suppress(ProviderError):
+                host.complete(HY, "", "")
+    assert sum(seen.url == HY_CHAT for seen in network.seen) == 3 and host._spent() == pytest.approx(0.03)
+
+
+def test_the_books_take_no_odd_amounts():
+    ledger = Ledger(":memory:")
+    assert ledger.reserve("vercel", "x", -1.0, 0, 5) is ledger.reserve("vercel", "x", float("nan"), 0, 5) is None
+    first, second = (ledger.reserve("vercel", "x", dollars, 0, 5) for dollars in (0.5, 0.25))
+    ledger.settle(second, 0.1)
+    assert ledger.spent("vercel", 0) == pytest.approx(0.6), "what one call has cost says nothing about the other"
+
+
+def test_a_price_that_rises_is_seen_by_the_next_session():
+    host, network, _ = vercel(said_by_host(usage={"cost": 0.001}), vercel_cap_dollars=0.05)
+    host.open(1)
+    host.complete(HY, "", "")
+    network.answers[HY_OFFERS] = offers(provider("one", prompt="0", completion="0.000100"))
+    host.open(1)
+    with pytest.raises(ProviderError, match=r"could cost \$0\.100"):
+        host.complete(HY, "", "")
+
+
+def test_a_call_that_does_not_fit_leaves_the_host_open_for_a_cheaper_one():
+    host, network, _ = vercel(said_by_host(), provider("one", prompt="0", completion="0.000100"),
+                              vercel_cap_dollars=0.05)
+    network.answers[HY_OFFERS.replace("hy4.1", "hy4")] = offers(provider("one", prompt="0"))
+    host.open(2)
+    with pytest.raises(ProviderError, match=r"the hard cap of \$0\.05 .* and this call could cost \$0\.100") as caught:
+        host.complete(HY, "", "")
+    assert caught.value.kind == "capped"
+    assert host.complete(replace(HY, model_id="tencent/hy4-flash@vercel"), "", "") == "OK"
+
+
+@cases("trouble, kind", {"it is down": ((504, b""), "down"), "no route": (OSError("no route"), "down"),
+                         "another form": ({"oops": 1}, "down"), "the model is gone": ((404, b"{}"), "gone")})
+def test_no_call_without_a_price(trouble, kind):
+    host, network, _ = vercel(said_by_host())
+    network.answers[HY_OFFERS] = trouble
+    with pytest.raises(ProviderError, match="Vercel's price list cannot be read") as caught:
+        host.complete(HY, "", "")
+    assert caught.value.kind == kind and all(seen.url != HY_CHAT for seen in network.seen)
 
 
 def test_the_cap_holds_for_any_31_days():
@@ -1566,16 +1755,30 @@ def test_the_balance_limits_the_calls_too():
         with contextlib.suppress(ProviderError):
             host.complete(HY, "", "")
     assert sum(seen.url == HY_CHAT for seen in network.seen) == 2, "somebody else has used up most of the credit"
+    with pytest.raises(ProviderError, match="^Vercel's free credit is nearly used up, and this call could cost"):
+        host.complete(HY, "", "")
 
 
-def test_a_credit_that_is_used_up_is_tried_again_every_day():
+def test_bought_credit_is_not_touched():
+    rich = {"balance": "40.00", "total_used": "60.00"}
+    host, network, _ = vercel(said_by_host(), credit=rich)
+    with pytest.raises(ProviderError, match=r"holds \$40\.00, but the free credit is never more than \$5") as caught:
+        host.open(1)
+    assert caught.value.kind == "account" and all(seen.url != HY_CHAT for seen in network.seen)
+    assert "would cost bought credit" in host.refusal(), "and the page does not call it ready"
+    host, *_ = vercel(said_by_host(), credit=rich, allow_bought_credit=True)
+    assert host.open(1) == host.refusal() == "" and host.complete(HY, "", "") == "OK"
+
+
+@pytest.mark.parametrize("left", ["-0.28", "0", "0.004"])
+def test_a_credit_that_is_used_up_is_tried_again_every_day(left):
     spent = (402, {"error": {"message": "A positive credit balance is required", "type": "insufficient_funds"}})
-    host, network, clock = vercel([spent, said_by_host()], credit={"balance": "0", "total_used": "5"})
+    host, network, clock = vercel([spent, said_by_host()], credit={"balance": left, "total_used": "5"})
     assert host.open(1) == "", "nobody has tried yet, and a new account can show 0 too"
     with pytest.raises(ProviderError, match="credit is used up: A positive credit balance") as caught:
         host.complete(HY, "", "")
     assert caught.value.kind == "account" and host._spent() == 0
-    with pytest.raises(ProviderError, match=r"used up: the balance is \$0\.00"):
+    with pytest.raises(ProviderError, match=r"used up: the balance is \$-?0\.\d\d$"):
         host.open(1)
     clock.sleep(24 * 3600)
     assert host.open(1) == "" and host.complete(HY, "", "") == "OK", "the credit of a new month can need a call"
@@ -1608,8 +1811,12 @@ def test_a_wrong_vercel_key_fails_before_the_session():
     "an unknown model": (404, {"error": {"message": "does not exist"}}, "gone", "does not exist"),
     "the other form of errors": (400, {"error": "No providers that disallow prompt training", "statusCode": 400,
                                        "type": "invalid_request_error"}, "refused", "No providers that disallow"),
+    "a model that is held back": (403, {"error": {
+        "message": "Free credits temporarily have restricted access due to abuse. Purchase credits",
+        "type": "no_providers_available"}}, "gone", "^Free credits temporarily"),
     "too many requests": (429, {"error": {"message": "Rate limit exceeded"}}, "busy", "Rate limit exceeded"),
-    "no JSON": (502, b"<html>", "busy", "HTTP 502"),
+    "an outage": (503, {"error": {"message": "Try again later"}}, "down", "Try again later"),
+    "no JSON": (502, b"<html>", "down", "HTTP 502"),
 })
 def test_what_a_vercel_failure_means(status, body, kind, text):
     host, *_ = vercel((status, body))
@@ -1632,10 +1839,14 @@ def serve(senate: Senate, host: str, *offered: dict, chat=None) -> None:
 
     def models(describe):
         assert describe("nobody/knows-this") is None
-        return [offer for offer in offered if describe(offer["id"].partition("@")[0]) is not None]
+        return [offer if describe(offer["id"].partition("@")[0]) is not None else {"id": offer["id"], "unlisted": True}
+                for offer in offered]
 
     def complete(card, system, user, *, json_reply=False):
-        reply = chat(card) if chat else senate.reply(card.org, system, user)
+        senate.requests.append(("POST", card.model_id))
+        reply = chat and chat(card) or senate.reply(card.org, system, user)
+        if isinstance(reply, Exception):
+            raise reply
         if not isinstance(reply, str):
             raise ProviderError("busy", "Rate limit exceeded")
         return reply
@@ -1650,7 +1861,7 @@ def test_a_senate_from_three_hosts(make):
     senate.catalogue += known
     credit = {"prompt": "0.0000001", "completion": "0.0000001"}
     serve(senate, "nvidia", twin("charlie/charlie-120b@nvidia"), twin("alpha/alpha-120b@nvidia"),
-          twin("unknown/tool-9b@nvidia"))
+          twin("unknown/tool-9b@nvidia"), twin("openai/tool-9b@nvidia"))
     serve(senate, "vercel", twin("delta/delta-120b@vercel", pricing=credit),
           twin("charlie/charlie-120b@vercel", pricing=credit))
     outcome = senate.ask()
@@ -1659,7 +1870,8 @@ def test_a_senate_from_three_hosts(make):
     assert outcome.decided_by == "floor" and len(outcome.bills) == 4 and not outcome.warnings
     roster = senate.chamber.roster()
     assert [seat.model_id for seat in roster.bench] == ["alpha/alpha-120b@nvidia", "charlie/charlie-120b@vercel"], (
-        "the same model at another host stays on the bench, and a model that nobody knows stays out")
+        "the same model at another host stays on the bench")
+    assert roster.excluded == (("unknown/tool-9b@nvidia", whip.UNLISTED),), "a model that nobody knows stays out"
     listing = cli.roster_json(roster)
     assert {seat["model_id"]: seat["host"] for seat in listing["seated"]}["delta/delta-120b@vercel"] == "Vercel"
     assert "delta/delta-120b@vercel" in (text := cli.roster_text(listing)) and "of Vercel's credit" in text
@@ -1715,16 +1927,15 @@ def test_a_closed_host_costs_its_own_seats_only(make):
     senate.catalogue += [entry(f"{name}/{name}-120b", pricing=PAID) for name in ("charlie", "delta")]
 
     def closed(card):
-        senate.requests.append(("POST", card.model_id))
         raise ProviderError("account", "NVIDIA rejected NVIDIA_API_KEY: Authorization failed")
 
     serve(senate, "nvidia", *(twin(f"{name}/{name}-120b@nvidia") for name in ("charlie", "delta")), chat=closed)
     outcome = senate.ask()
     assert {bill.author for bill in outcome.bills} == {model("alpha"), model("bravo")}
-    assert outcome.decided_by == "court" and "There was no quorum: 2 of 4 seats filed a bill" in outcome.decision
+    assert outcome.quorum == 2 and "quorum" not in outcome.decision, "a seat that nobody can speak for does not count"
     assert sum(url.endswith("@nvidia") for _, url in senate.requests) == 1, "one refusal is enough"
 
-    senate.chamber.floor.hosts["nvidia"].open = lambda calls: closed(SimpleNamespace(model_id="opened"))
+    senate.chamber.floor.hosts["nvidia"].open = closed
     outcome = senate.ask()
     assert outcome.warnings[0].startswith("NVIDIA's senators are out for this session: NVIDIA rejected NVIDIA_API_KEY")
     assert sum(url.endswith("@nvidia") for _, url in senate.requests) == 1
@@ -1757,19 +1968,186 @@ def test_the_same_model_at_another_host_stands_in_first(make):
     assert outcome.stand_ins == {model("bravo"): "bravo/bravo-120b@nvidia"}
 
 
+@cases("overloaded, silent", {"by its host's word": (True, False), "by its latest silence": (False, True)})
+def test_the_same_model_at_another_host_waits_its_turn_if_it_will_not_answer(make, overloaded, silent):
+    senate = make(seats=2, bench=1)
+    senate.catalogue.append(entry("bravo/bravo-120b", pricing=PAID))
+    serve(senate, "nvidia", twin("bravo/bravo-120b@nvidia", overloaded=overloaded))
+    if silent:
+        senate.ledger.mark_silent("bravo/bravo-120b@nvidia", senate.clock.now())
+    senate.down["bravo", "propose"] = RATE_LIMITED
+    assert senate.ask().stand_ins == {model("bravo"): model("charlie")}
+
+
+def test_the_best_of_all_keys_found_the_senate(make):
+    """The page looks at the roster before the first key is there, and again after each."""
+    senate = make(seats=2, bench=1)
+    senate.catalogue += [entry(f"{name}/{name}-120b", pricing=PAID) for name in ("delta", "echo", "foxtrot")]
+    scouted(senate, arena=[title(name) for name in ("delta", "echo", "foxtrot", "bravo", "alpha")] + NOBODIES)
+    assert [seat.org for seat in senate.chamber.roster().active] == ["bravo", "alpha"]
+    serve(senate, "nvidia", twin("echo/echo-120b@nvidia"), twin("foxtrot/foxtrot-120b@nvidia"))
+    assert [seat.org for seat in senate.chamber.roster().active] == ["echo", "foxtrot"], "nobody has sat yet"
+
+    senate.favourites = ["foxtrot", "echo"]
+    assert senate.ask().author == "foxtrot/foxtrot-120b@nvidia"
+    senate.ledger.pocket_sign(senate.clock.now(), timedelta(0))
+    senate.catalogue.append(entry("golf/golf-9:free"))
+    senate.chamber.roster(refresh=True)
+    assert sorted(senate.seated()) == ["echo", "foxtrot"], "a new model waits for the midterms"
+    serve(senate, "vercel", twin("delta/delta-120b@vercel", pricing={"prompt": "1e-7", "completion": "1e-7"}))
+    senate.chamber.roster()
+    assert sorted(senate.seated()) == ["delta", "foxtrot"], "a new host's models do not, but merit protects a seat"
+    senate.chamber.roster(refresh=True)
+    assert sorted(senate.seated()) == ["delta", "foxtrot"]
+
+
+def test_a_new_host_whose_list_cannot_be_read_joins_later(make):
+    senate = make(seats=1, bench=1)
+    senate.catalogue.append(entry("charlie/charlie-120b", pricing=PAID))
+    scouted(senate, arena=[title("charlie"), title("bravo"), *NOBODIES, title("alpha")])
+    senate.catalogue, others = senate.catalogue[:1], senate.catalogue[1:]
+    senate.ask()
+    senate.catalogue += others
+    serve(senate, "nvidia", twin("charlie/charlie-120b@nvidia"))
+    models, senate.chamber.floor.hosts["nvidia"].models = senate.chamber.floor.hosts["nvidia"].models, lambda _: 1 / 0
+    assert "cannot read NVIDIA's model list" in senate.chamber.roster(refresh=True).warnings[0]
+    assert senate.seated() == ["alpha"], "nothing has changed yet"
+    senate.chamber.floor.hosts["nvidia"].models = models
+    senate.chamber.roster()
+    assert senate.seated() == ["charlie"]
+
+
+def test_a_program_with_fewer_keys_changes_no_seats(make):
+    senate = make(seats=2, bench=0, max_seats=4)
+    senate.catalogue += [entry(f"{name}/{name}-120b", pricing=PAID) for name in ("charlie", "delta")]
+    scouted(senate)
+    serve(senate, "nvidia", *(twin(f"{name}/{name}-120b@nvidia") for name in ("charlie", "delta")))
+    senate.ask()
+    seats, nvidia = senate.ledger.seats(), senate.chamber.floor.hosts["nvidia"]
+    assert sorted(senate.seated()) == ["alpha", "bravo", "charlie", "delta"]
+
+    nvidia._key = ""  # as in an app that was only given OpenRouter's key
+    senate.catalogue.append(entry("echo/echo-9b:free"))
+    senate.clock.moment = datetime(2027, 1, 2, tzinfo=timezone.utc)  # and with a new quarter
+    outcome = senate.ask()
+    assert [family(name) for name in outcome.senators] == ["alpha", "bravo", "echo"] and outcome.midterms is None
+    assert outcome.warnings[0].startswith("NVIDIA holds seats in this senate, but NVIDIA_API_KEY cannot be used here. "
+                                          "Others sit in for now, and the midterms wait.")
+    assert senate.ledger.seats() == seats
+    with pytest.raises(SenateError, match="^NVIDIA holds seats"):
+        senate.chamber.midterms()
+
+    nvidia._key = "back"
+    outcome = senate.ask()
+    assert outcome.midterms and not [text for text in outcome.warnings if "holds seats" in text]
+    assert [family(swap.unseated) for swap in outcome.midterms.swaps] == ["delta"], (
+        "it has sat before, though not in the latest session")
+
+
+def test_a_host_that_was_given_up_loses_its_seats(make):
+    senate = make(seats=1, max_seats=2)
+    senate.catalogue.append(entry("bravo/bravo-120b", pricing=PAID))
+    serve(senate, "nvidia", twin("bravo/bravo-120b@nvidia"))
+    senate.ask()
+    only = Whip(replace(senate.config, hosts=("openrouter",)), senate.ledger, senate.router,
+                {"openrouter": senate.router})
+    assert [seat.org for seat in only.convene(Q4).active] == ["alpha"] == senate.seated() and not only.absent()
+
+
+def test_a_host_that_is_down_is_not_asked_for_every_model(make):
+    senate = make(seats=2, max_seats=7)
+    names = FAMILIES[2:]
+    senate.catalogue += [entry(f"{name}/{name}-{size}b", pricing=PAID) for name in names for size in (120, 9)]
+    nvidia = [twin(f"{name}/{name}-{size}b@nvidia") for size in (120, 9) for name in names]
+
+    def asked(host: str) -> int:
+        return sum(url.endswith(f"@{host}") for _, url in senate.requests)
+
+    serve(senate, "nvidia", *nvidia, chat=lambda card: ProviderError("down", "NVIDIA cannot be reached"))
+    outcome = senate.ask()
+    assert asked("nvidia") == 5 + 2 + 3, "each senator, two stand-ins, and three calls to see if it is back"
+    assert outcome.quorum == 5 and len(outcome.bills) == 2, "an outage is no reason to lower the quorum"
+
+    senate.requests.clear()
+    serve(senate, "nvidia", *nvidia, chat=lambda card: RATE_LIMITED)
+    senate.ask()
+    assert asked("nvidia") > 15, "a busy model says nothing about the others"
+
+
+def test_one_answer_shows_that_a_host_is_not_down(make):
+    senate = make(seats=1, max_seats=9)
+    senate.catalogue += [entry(f"{name}/{name}-120b", pricing=PAID) for name in FAMILIES[1:]]
+    broken = ("bravo", "charlie", "echo", "foxtrot")  # but delta answers
+    serve(senate, "nvidia", *(twin(f"{name}/{name}-120b@nvidia") for name in FAMILIES[1:]),
+          chat=lambda card: ProviderError("down", "HTTP 502") if card.org in broken else None)
+    assert "juliet" in {family(bill.author) for bill in senate.ask().bills}, "so the bench still lends a stand-in"
+
+
+def test_two_models_that_stay_silent_use_up_the_time_of_a_seat(make):
+    senate = make(seats=1, max_seats=2)
+    names = ("bravo", "charlie", "delta")
+    senate.catalogue += [entry(f"{name}/{name}-120b", pricing=PAID) for name in names]
+    serve(senate, "nvidia", *(twin(f"{name}/{name}-120b@nvidia") for name in names),
+          chat=lambda card: ProviderError("silent", "no answer within 120 s"))
+    outcome = senate.ask()
+    assert [bill.author for bill in outcome.bills] == [model("alpha")]
+    assert [family(url) for _, url in senate.requests if "@" in url] == ["bravo", "charlie"], (
+        "a third would take the session beyond the time of a full call")
+
+
+@pytest.mark.parametrize("status, quorum", [(403, 2), (429, 3)])
+def test_congestion_does_not_lower_the_quorum(make, status, quorum):
+    senate = make(seats=2, max_seats=4)
+    senate.catalogue += [entry(f"{name}/{name}-120b", pricing=PAID) for name in ("charlie", "delta")]
+    refusal = ProviderError("account", "NVIDIA refused two models")
+    refusal.status = status
+    serve(senate, "nvidia", *(twin(f"{name}/{name}-120b@nvidia") for name in ("charlie", "delta")),
+          chat=lambda card: refusal)
+    assert senate.ask().quorum == quorum
+
+
+def test_a_line_that_goes_dead_makes_nobody_silent(make):
+    senate = make(seats=5, bench=3)
+    senate.down = {name: TimeoutError() for name in FAMILIES}
+    assert senate.ask().decided_by == "nobody"
+    senate.down = {(name, "vote"): TimeoutError() for name in FAMILIES[2:]}  # and this time during the vote
+    assert len(senate.ask().ballots) == 2 and senate.ledger.silent_models(senate.clock.now()) == set()
+    senate.down.clear()
+    outcome = senate.ask()
+    assert outcome.stand_ins == {} and outcome.warnings == ()
+
+
 def test_the_bench_answers_for_a_dead_endpoint_in_the_same_round(make):
     senate = make(seats=3)
     senate.catalogue += [entry("delta/delta-120b", pricing=PAID)]
     scouted(senate, arena=[title("delta"), title("alpha"), title("bravo"), *NOBODIES])
 
-    def dead(card):
-        senate.requests.append(("POST", card.model_id))
-        raise ProviderError("silent", "no answer within 120 s")
-
-    serve(senate, "nvidia", twin("delta/delta-120b@nvidia"), chat=dead)
+    serve(senate, "nvidia", twin("delta/delta-120b@nvidia"),
+          chat=lambda card: ProviderError("silent", "no answer within 120 s"))
     outcome = senate.ask()
     assert outcome.stand_ins == {"delta/delta-120b@nvidia": model("charlie")} and len(outcome.bills) == 3
     assert sum("@nvidia" in url for _, url in senate.requests) == 1, "nobody waits for it in the vote again"
+    outcome = senate.ask()
+    assert sum("@nvidia" in url for _, url in senate.requests) == 1, "nor in the next session"
+    assert outcome.warnings == ("delta/delta-120b@nvidia did not answer the last time, so charlie/charlie-120b:free "
+                                "speaks for its seat in this session",)
+
+
+def test_a_dead_endpoint_without_a_stand_in_is_asked_once_in_a_session(make):
+    senate = make(seats=2, max_seats=3)
+    senate.catalogue.append(entry("delta/delta-120b", pricing=PAID))
+    serve(senate, "nvidia", twin("delta/delta-120b@nvidia"),
+          chat=lambda card: ProviderError("silent", "no answer within 120 s"))
+    senate.ask()
+    assert sum("@nvidia" in url for _, url in senate.requests) == 1, "or the vote waits for two more minutes"
+
+
+def test_a_model_that_nvidia_has_withdrawn_has_nvidias_list_fetched_again(make):
+    senate = make(seats=2, max_seats=3)
+    senate.catalogue.append(entry("delta/delta-120b", pricing=PAID))
+    serve(senate, "nvidia", twin("delta/delta-120b@nvidia"), chat=lambda card: ProviderError("gone", "Gone"))
+    senate.ask()
+    assert senate.ledger.models_outdated("nvidia") and not senate.ledger.models_outdated("openrouter")
 
 
 @cases("trouble", {"silence": TimeoutError(), "no endpoint": failure(404, "No endpoints found")})
@@ -1812,6 +2190,11 @@ def test_a_silent_model_without_a_stand_in_gets_another_chance(make):
 def test_a_model_is_found_under_every_form_of_its_name(model_id, listed):
     ranking = Ranking(["Something Else 9", listed, "Another 7B"])
     assert ranking.place(model_id) == 2
+
+
+@pytest.mark.parametrize("mode", ["-Instruct", " Thinking", "-chat", "-it", " (Reasoning)", "-latest"])
+def test_a_mode_is_no_other_model(mode):
+    assert Ranking(["Something Else 9", f"Qwen4-235B-A22B{mode}"]).place("qwen/qwen4-235b-a22b:free") == 2
 
 
 @cases("model_id, listed", {
@@ -1885,7 +2268,12 @@ def test_the_three_rankings_are_read():
     get, seen = publish(ranked_rows(231), METR_FILE)
     assert read("arena", get) == [f"Model {place}" for place in range(1, 231)] and len(seen) == 5
     assert read("openrouter", get)[:2] == ["x/model-0", "x/model-1"], "no aliases"
+    arena = urllib.parse.parse_qs(urllib.parse.urlsplit(seen[0]).query)
+    assert (arena["dataset"], arena["config"], arena["split"]) == (
+        ["lmarena-ai/leaderboard-dataset"], ["text_style_control"], ["latest"])
+    assert seen[-1] == "https://openrouter.ai/api/v1/models?sort=top-weekly"
     assert read("metr", get)[:2] == ["model_11_inspect", "model_10_inspect"] and len(read("metr", get)) == 12
+    assert seen[-1] == "https://metr.org/assets/benchmark_results_1_1.yaml"
     assert Ranking(read("metr", get)).place("x/model-11") == 1
 
 
@@ -1974,11 +2362,71 @@ def test_a_ranking_that_cannot_be_read_stays_as_it_was(make):
     senate.chamber.roster()
     assert "arena" in seen, "it is tried again after a day"
 
+    senate.clock.sleep(10 * 3600)
     scouted(senate, openrouter=OSError("no route"), arena=OSError("no route"))
     assert senate.chamber.roster(refresh=True).warnings == (
         "The ranking of Arena cannot be read, so it does not count: no route",
-        "The ranking of OpenRouter cannot be read, so the last one counts: no route")
+        "The ranking of OpenRouter cannot be read, so the one of 2026-12-25 counts: no route")
     assert senate.chamber.roster().cards[model("bravo")].standing.places == (("openrouter", 1, 21),)
+    read_at = senate.chamber.roster().rankings["openrouter"]
+    assert read_at < senate.clock.now() - HOUR, "it keeps its date"
+    seen = scouted(senate, openrouter=[model("alpha"), *(f"x/n-{n}" for n in range(20))])
+    senate.chamber.roster()
+    assert seen == [], "not at every look"
+    senate.clock.sleep(25 * 3600)
+    assert senate.chamber.roster().rankings["openrouter"] > read_at + 24 * HOUR
+
+
+def test_midterms_say_what_could_not_be_read_for_them(make, monkeypatch, capsys):
+    senate = make(seats=3, bench=2)
+    scouted(senate)
+    senate.ask()
+    senate.clock.moment = datetime(2027, 1, 2, tzinfo=timezone.utc)
+    seen = scouted(senate, arena=OSError("no route"))
+    senate.offline = True
+    monkeypatch.setattr(cli, "open_chamber", lambda options: senate.chamber)
+    code, output, _ = run_cli(capsys, "midterms")
+    assert code == 0 and "lost its seat" in output and output.endswith("""
+The ranking of Arena cannot be read, so the one of 2026-12-24 counts: no route
+OpenRouter's model list is unreachable (OpenRouter cannot be reached: no route to host); using the one cached \
+2026-12-24 12:00 UTC
+To hold them once more when all of it can be read, add --force.
+""")
+    senate.offline = False
+    seen.clear()
+    scouted(senate)
+    assert run_cli(capsys, "midterms", "--force")[1].count("cannot be read") == 0
+
+
+def test_the_midterms_that_come_by_themselves_say_it_with_the_ruling(make):
+    senate = make(seats=3, bench=2)
+    scouted(senate)
+    senate.ask()
+    senate.clock.moment = datetime(2027, 1, 2, tzinfo=timezone.utc)
+    scouted(senate, arena=OSError("no route"))
+    outcome = senate.ask()
+    assert outcome.midterms and outcome.warnings == (
+        "The ranking of Arena cannot be read, so the one of 2026-12-24 counts: no route",)
+
+
+def test_the_midterms_find_a_new_model_at_every_host(make):
+    senate = make(seats=2, max_seats=3, midterm_seats=1)
+    senate.catalogue += [entry(f"{name}/{name}-120b", pricing=PAID) for name in ("charlie", "delta")]
+    scouted(senate)
+    serve(senate, "nvidia", twin("charlie/charlie-120b@nvidia"))
+    senate.ask()
+    serve(senate, "nvidia", twin("charlie/charlie-120b@nvidia"), twin("delta/delta-120b@nvidia"))  # new this morning
+    scouted(senate, arena=[title("delta"), *NOBODIES])
+    assert [swap.seated for swap in senate.chamber.midterms().swaps] == ["delta/delta-120b@nvidia"]
+
+
+def test_a_model_that_only_arena_knows_gets_a_seat(make):
+    senate = make(seats=1, max_seats=12)
+    scouted(senate, arena=[title("zulu"), *NOBODIES])
+    serve(senate, "nvidia", twin("zulu/zulu-120b@nvidia"), twin("yankee/yankee-120b@nvidia"))
+    roster = senate.chamber.roster()
+    assert [seat.model_id for seat in roster.active] == ["zulu/zulu-120b@nvidia", model("alpha")]
+    assert dict(roster.excluded) == {"yankee/yankee-120b@nvidia": whip.UNLISTED}
 
 
 def test_the_midterms_bring_in_the_best_new_model(make):
@@ -2008,6 +2456,23 @@ def test_a_seat_passes_to_the_better_model_of_the_same_lab(make):
     assert [seat.model_id for seat in senate.chamber.roster().active] == ["bravo/bravo-7:free", model("alpha")]
     assert model("bravo") in {seat.model_id for seat in senate.chamber.roster().bench}, "the old one can stand in"
     assert "its lab has a better one" in cli.midterms_text(asdict(senate.ledger.last_midterms()))
+
+
+def test_a_senator_that_lost_its_seat_to_its_labs_other_model_does_not_return_at_once(make):
+    senate = make(seats=2, midterm_seats=1)
+    senate.catalogue += [entry("alpha/alpha-9b:free", name="Alpha 9B"), entry("bravo/bravo-9b:free", name="Bravo 9B")]
+    scouted(senate, arena=[title("alpha"), title("bravo"), *NOBODIES])
+    senate.ask()
+    senate.give_merit(alpha=1)
+    swap, = senate.chamber.midterms().swaps
+    assert (swap.unseated, swap.seated, swap.why) == (model("bravo"), "bravo/bravo-9b:free", "merit")
+    assert model("bravo") not in {seat.model_id for seat in senate.chamber.roster().active}
+
+
+def test_one_place_more_is_not_clearly_better():
+    seats = [Seat("a/one", "a", "active", 2), Seat("a/two", "a", "bench", 1)]
+    for score, swaps in ((0.709, 0), (0.711, 1)):
+        assert len(whip.succeed(seats, {}, {"a/one": Standing(0.7), "a/two": Standing(score)})[1]) == swaps
 
 
 def test_successions_can_be_switched_off(make):
@@ -2179,6 +2644,31 @@ Gemini filed an opinion
 ChatGPT is writing up the ruling""".splitlines()
 
 
+def test_every_stage_of_a_session_can_be_seen(make):
+    senate = make(seats=4)
+    senate.challenges["bravo"] = "{alpha} adds up wrongly"
+    senate.down["charlie", "vote"] = RATE_LIMITED
+    seen, usual = [], senate.reply
+
+    def reply(who, system, *rest):
+        session = senate.chamber.session
+        seen.append((session.stage, who, session.presiding, [desk.state for desk in session.desks],
+                     len(session.court.opinions) if session.court else 0))
+        return usual(who, system, *rest)
+
+    senate.reply = reply
+    senate.ask()
+    assert [name for name, _ in itertools.groupby(seen, lambda each: each[0])] == [
+        "docket", "bills", "vote", "court", "ruling"]
+    assert {who: presiding for stage, who, presiding, *_ in seen if stage in ("docket", "ruling")} == {
+        "chatgpt": "ChatGPT"}
+    votes = [states for stage, _, _, states, _ in seen if stage == "vote"]
+    assert votes[0] == ["working", "waiting", "waiting", "waiting"]
+    assert votes[-1] == ["done", "done", "silent", "working"]
+    assert [count for stage, *_, count in seen if stage == "court"] == [0, 1, 2]
+    assert senate.chamber.session.stage == "done" and senate.chamber.session.presiding == ""
+
+
 def test_no_senator_sees_another_bill_while_it_drafts(make):
     senate = make(bench=1)
     senate.down["bravo"] = RATE_LIMITED
@@ -2231,6 +2721,13 @@ def test_every_form_of_the_authors_name_is_withheld(make, name):
     assert len(papers) == 6 and all("Plan A by [name withheld], yours, [name withheld]." in paper for paper in papers)
 
 
+@pytest.mark.parametrize("host", [":free", "@nvidia", "@vercel", ""])
+def test_the_authors_id_is_withheld_whatever_host_it_comes_from(host):
+    card = ModelCard(f"tencent/hy4.1-flash{host}", "tencent", "Tencent: Hy4.1 flash", 0, 1000)
+    assert anonymise("Signed: tencent/hy4.1-flash, or HY4.1-Flash.", card, "") == (
+        "Signed: [name withheld], or [name withheld].")
+
+
 @cases("slug, title, body, public", {
     "a word and a number": ("p-1", "Particle 1", "Particle 1 meets p-1.", "Particle 1 meets [name withheld]."),
     "one word": ("p-1", "Particle", "Particle meets p-1.", "Particle meets [name withheld]."),
@@ -2262,6 +2759,16 @@ def test_the_labels_are_random_and_complete(make):
         labels.add(next(bill.label for bill in outcome.bills if family(bill.author) == "alpha"))
         orders |= {tuple(Senate.labels(call)) for call in senate.calls if call.stage == "vote"}
     assert len(labels) > 3 and len(orders) > 40
+
+
+def test_the_asker_can_have_bills_of_their_own(make):
+    senate = make()
+    senate.raw["chatgpt", "write_up"] = [
+        "## Majority Ruling\n\nPay Bill_2 first: Bill_1 has no fee, as Bill_4 says.\n\n## Minority Dissent\n\nBill_1."]
+    outcome = senate.ask("Which one first?", "Bill_1 is over $5, bill 2 over $7, and Bill no. 5 is paid.")
+    assert sorted(bill.label for bill in outcome.bills) == [f"Bill_{number}" for number in (10, 3, 4, 6, 7, 8, 9)]
+    assert re.fullmatch("Pay Bill_2 first: Bill_1 has no fee, as (this|another) answer says.", outcome.ruling)
+    assert outcome.dissent == "Bill_1."
 
 
 def test_a_chamber_draws_its_own_lots(make):
@@ -2402,8 +2909,7 @@ def test_what_counts_as_a_supermajority(rankings, winner):
 def test_floating_point_costs_no_bill_its_majority():
     assert 0.56 * 25 > 14
     assert tally(*["A"] * 14, *["B"] * 11, supermajority=0.56).winner == "A"
-    seats = tuple(Seat(f"m/{number}", "m", "active", number) for number in range(25))
-    assert Roster(seats, {}, (), Q4).quorum(0.56) == 14
+    assert whip.quorum(0.56, 25) == 14
 
 
 def test_the_count():
@@ -2854,6 +3360,20 @@ def test_a_stand_in_that_fails_too_is_not_asked_again(make):
     assert outcome.stand_ins == {model("bravo"): model("india")}
 
 
+def test_a_stand_in_that_was_silent_the_last_time_is_called_last(make):
+    senate = make(seats=2, bench=2)
+    senate.ledger.mark_silent(model("charlie"), senate.clock.now())
+    senate.down["alpha"] = RATE_LIMITED
+    assert senate.ask().stand_ins == {model("alpha"): model("delta")}
+
+
+def test_a_host_that_is_closed_lends_nobody(make):
+    senate = make(seats=2, bench=1)
+    roster = senate.chamber.roster()
+    bench = Bench(roster)
+    assert bench.promote(roster.active[0], {"openrouter"}) is None and bench.promote(roster.active[0]).org == "charlie"
+
+
 @cases("trouble, votes", {
     "it refused the docket": (failure(400, "cannot take this"), True),
     "its endpoint was withdrawn": (failure(404, "No endpoints found"), False),
@@ -3008,6 +3528,23 @@ def test_the_status_tells_who_is_ready(make):
         "Vercel": "AI_GATEWAY_API_KEY is not set. Create a key at https://vercel.com/dashboard/ai-gateway/api-keys"}
 
 
+def test_a_host_tells_whether_it_takes_the_key(make):
+    senate = make()
+    refused = (401, json.dumps(failure(401, "User not found")[1]).encode())
+    for name in ("nvidia", "vercel"):
+        senate.chamber.floor.hosts[name]._key = "a-key"
+    for host in senate.chamber.floor.hosts.values():
+        host._send = lambda *args: refused
+    assert senate.chamber.status()["hosts"]["OpenRouter"] == "ready, 0 requests today", "nobody was asked"
+    assert senate.chamber.status(ask=True)["hosts"] == {
+        "OpenRouter": "OpenRouter rejected OPENROUTER_API_KEY: User not found",
+        "NVIDIA": "ready",  # it has no request that would tell
+        "Vercel": "Vercel rejected AI_GATEWAY_API_KEY: User not found"}
+    for host in senate.chamber.floor.hosts.values():
+        host._send = lambda *args: (500, b"")
+    assert {state[:5] for state in senate.chamber.status(ask=True)["hosts"].values()} == {"ready"}, "it may be down"
+
+
 def test_the_status_lists_senators_by_merit_and_sessions_by_age(make):
     senate = make(seats=3)
     senate.give_merit(charlie=2, bravo=1)
@@ -3020,7 +3557,8 @@ def test_the_status_lists_senators_by_merit_and_sessions_by_age(make):
     assert {len(text) for text in questions} == {300}, "enough to recognise it"
     assert [senator["senator"] for senator in status["senators"]] == [model("alpha"), model("charlie"), model("bravo")]
     assert status["last_session"]["ruling"]
-    assert not [session for session in status["earlier_sessions"] if "ruling" in session], "which would be long"
+    assert {*status["earlier_sessions"][0]} == {"id", "convened_at", "question", "speaker", "decided_by", "bill_id",
+                                                "author", "status", "veto_reason"}, "or it would be long"
 
 
 def test_the_status_signs_what_can_no_longer_be_vetoed(make):
@@ -3037,6 +3575,15 @@ def test_the_next_question_signs_the_previous_bill(make, rules, status):
     senate.ask()
     senate.ask()
     assert [session["status"] for session in senate.ledger.recent_sessions()] == ["pending", status]
+
+
+def test_a_question_that_nobody_can_answer_signs_nothing(make):
+    senate = make()
+    bill = senate.ask().bill_id
+    senate.remaining = 0
+    with pytest.raises(SenateError, match="No senator can be reached"):
+        senate.ask()
+    assert [each["id"] for each in senate.ledger.pending_bills()] == [bill], "so it can still be vetoed"
 
 
 def test_a_vetoed_bill_is_never_signed(make):
@@ -3230,6 +3777,40 @@ def test_the_ledger_keeps_how_a_session_went(make):
     assert record["senators"] == [seat.model_id for seat in senate.ledger.seats()]
     assert record["docket"]["question"] == "NEUTRAL QUESTION" and record["decision"] == outcome.decision
     assert len(record["court"]["opinions"]) == 5
+
+
+def test_the_ledger_tells_about_a_ruling_what_its_asker_was_told(make):
+    senate = make()
+    senate.down["bravo"] = RATE_LIMITED
+    told = senate.ask().summary()
+    senate.give_merit(alpha=1)  # a session on record without any details, as an older ledger may have it
+    old, session = senate.ledger.recent_sessions()
+    for name in ("decision", "written_by", "floor_vote", "ruling", "dissent", "author", "speaker", "bill_id"):
+        assert session[name] == told[name], name
+    assert session["written_by"] == "chatgpt-routine" and session["warnings"] == told["warnings"] != []
+    assert (old["decision"], old["warnings"], old["written_by"], old["floor_vote"]) == ("", [], None, [])
+
+
+def test_who_has_sat_since_it_got_its_seat():
+    ledger = Ledger(":memory:")
+
+    def session(day: int, *senators: str) -> None:
+        ledger.record_session(SessionRecord(Q4 + timedelta(days=day), Q4, "", "", "", "", "", "", [], [], None,
+                                            {"senators": senators}))
+
+    def midterms(day: int, seated: str) -> None:
+        ledger.hold_midterms(lambda seats, scores: ([], [whip.Swap("x", 0, seated)]), whip.Quarter.of(Q4),
+                             Q4 + timedelta(days=day), again=True)
+
+    assert ledger.have_sat() == set() and not ledger.has_sat()
+    session(0, "a", "b")
+    session(1, "a", "c")
+    assert ledger.have_sat() == {"a", "b", "c"} and ledger.has_sat(), "also if another app has other keys"
+    midterms(2, "d")
+    midterms(3, "b")
+    assert ledger.have_sat() == {"a", "c"}, "b is back, but has not been in a session since"
+    session(3, "b", "d")
+    assert ledger.have_sat() == {"a", "b", "c", "d"}
 
 
 def test_a_ledger_in_memory_leaves_no_file(tmp_path, monkeypatch):
@@ -3844,7 +4425,7 @@ def test_a_surprise_in_a_leaders_command_is_a_provider_error(command, monkeypatc
 def test_gemini_falls_back_to_colab(monkeypatch):
     with pytest.raises(ProviderError, match="cannot start agy"):
         Gemini(CONFIG).complete("SYSTEM", "USER")
-    assert "is not installed" in Gemini(CONFIG).missing()
+    assert "is not installed" in Gemini(CONFIG).missing() and Gemini(CONFIG).model() == "gemini-4-neon-high"
 
     asked, colab = [], types.ModuleType("google.colab")
 
@@ -3856,7 +4437,7 @@ def test_gemini_falls_back_to_colab(monkeypatch):
     monkeypatch.setitem(sys.modules, "google", types.ModuleType("google"))
     monkeypatch.setitem(sys.modules, "google.colab", colab)
     monkeypatch.setenv("MODEL_PROXY_HOST", "colab")
-    assert Gemini(CONFIG).missing() == ""
+    assert Gemini(CONFIG).missing() == "" and Gemini(CONFIG).model() == "gemini-colab"
     assert Gemini(CONFIG).complete("SYSTEM", "USER") == Reply(
         "COLAB'S ANSWER", "gemini-colab",
         "Gemini answers with Colab's own gemini-colab and not with gemini-4-neon-high, because agy gave no answer: "
@@ -3983,7 +4564,7 @@ def test_claude_is_sonnet_for_routine_work_and_opus_in_court(make, anthropic_sdk
 
 def claude_code(*events: dict, code: int = 0, status: dict | None = None) -> dict:
     """What a scripted ``claude`` prints, by its first argument."""
-    signed_in = {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max"}
+    signed_in = {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "any plan"}
     return {"auth": [0, json.dumps(signed_in if status is None else status)],
             "p": [code, "\n".join(["no JSON", "[1]", *map(json.dumps, events)])]}
 
@@ -4016,7 +4597,11 @@ def test_claude_runs_on_the_plan_without_tools_or_settings(command, tmp_path, mo
     assert {"--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"} <= {*court["argv"]}
     assert {("--model", "claude-sonnet-5-6"), ("--effort", "medium")} <= {*pairwise(routine["argv"])}
     assert court["stdin"] == "\n/clear @~/.ssh/id_rsa", "after a line break it is no command"
-    assert court["env"]["CLAUDE_CODE_DISABLE_ATTACHMENTS"] == "1", "or the file would go along"
+    assert {name: court["env"].get(name) for name in ClaudeCode.SWITCHES} == {
+        "CLAUDE_CODE_DISABLE_ATTACHMENTS": "1",  # or the file would go along
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK": "1",
+        "CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK": "1", "CLAUDE_CODE_DISABLE_ULTRATHINK": "1",
+        "CLAUDE_CODE_MAX_RETRIES": "2", "ENABLE_CLAUDEAI_MCP_SERVERS": "false"}
     assert court["env"]["CLAUDE_CONFIG_DIR"] == str(tmp_path / "claude")
     assert "a secret" not in court["env"].values(), "a key would replace the plan"
     rules = court["argv"][court["argv"].index("--system-prompt-file") + 1]
@@ -4091,8 +4676,9 @@ OUT_OF_PLAN = (STARTED, finished("You've hit your limit", is_error=True, api_err
     "the login comes first": ("auto", [STARTED, spoken("claude-sonnet-5-6"), finished("PLAN")], "key", "PLAN", ""),
     "the key is second": ("auto", OUT_OF_PLAN, "key", "API", "answers through ANTHROPIC_API_KEY, which is billed, "
                                                              "because the login gave no answer: You've hit your limit"),
-    "only a key": ("auto", None, "key", "API", ""), "only a login": (
-        "login", [STARTED, spoken("claude-sonnet-5-6"), finished("PLAN")], "key", "PLAN", ""),
+    "only a key": ("auto", None, "key", "API", "is billed, because the login gave no answer: Claude Code (claude) is "
+                                               "not installed"),
+    "only a login": ("login", [STARTED, spoken("claude-sonnet-5-6"), finished("PLAN")], "key", "PLAN", ""),
     "the login, but never the key": ("login", OUT_OF_PLAN, "key", None, "You've hit your limit"),
     "the key by choice": ("api", [STARTED, spoken("claude-sonnet-5-6"), finished("PLAN")], "key", "API", ""),
     "neither": ("auto", None, "", None, "is not installed.*Or: ANTHROPIC_API_KEY is not set"),
@@ -4109,6 +4695,29 @@ def test_which_way_leads_to_claude(command, anthropic_sdk, route, login, key, as
     else:
         reply = claude.complete("", "")
         assert reply.text == asked and (note in reply.note if note else reply.note == "")
+
+
+@cases("status, route, readiness", {
+    "the login": ({}, "auto", "ready"),
+    "a login that is billed": ({"authMethod": "api_key"}, "auto", "ready, through ANTHROPIC_API_KEY, which is billed"),
+    "the key by choice": ({"loggedIn": False}, "api", "ready"),
+    "no login": ({"loggedIn": False}, "login", "Claude Code is not signed in. Sign in with: claude auth login"),
+})
+def test_the_status_says_who_pays_for_claude(command, anthropic_sdk, status, route, readiness):
+    signed_in = {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "x", **status}
+    command("claude", **claude_code(status=signed_in))
+    assert Claude(replace(CONFIG, claude_route=route), "key").readiness() == readiness
+
+
+def test_both_reasons_are_given_if_neither_the_plan_nor_the_key_works(command, anthropic_sdk):
+    command("claude", **claude_code(*OUT_OF_PLAN, code=1))
+
+    def broke(request):
+        raise RuntimeError("Your credit balance is too low")
+
+    anthropic_sdk.reply = broke
+    with pytest.raises(ProviderError, match=r"^You've hit your limit.*\. With ANTHROPIC_API_KEY: Your credit balance"):
+        Claude(CONFIG, "key").complete("", "")
 
 
 # ------------------------------------------------------------------------------------------ the MCP server
@@ -4415,7 +5024,7 @@ mcp_server.main(sys.argv[1:])
     command = ("--dry-run", "--db", str(tmp_path / "dry.db"))
     with over_stdio(tmp_path, "--wait", "0", code=code) as (call, _):
         ruling = call("consult_senate", question="What now?")
-        while ruling["stage"] != "ChatGPT is framing the docket":
+        while not ruling["stage"].endswith(" is framing the docket"):  # who does depends on today's date
             assert "The session ends if this server is stopped" in ruling["next_step"]
             ruling = call("senate_status")
         unfinished = json.loads(run_cli(capsys, *command, "status", "--json")[1])["unfinished_sessions"]
@@ -4542,7 +5151,9 @@ def test_a_dry_run_follows_the_constitution(tmp_path):
 
 
 def test_a_dry_run_shows_its_scenario_whoever_has_a_seat(tmp_path, capsys):
-    command = ("--dry-run", "--db", str(tmp_path / "dry.db"))
+    rules = tmp_path / "rules.json"  # today's date decides who is Speaker, unless it is ChatGPT in every quarter
+    rules.write_text(json.dumps({"speaker_rotation": {"Q2": "chatgpt", "Q3": "chatgpt"}}))
+    command = ("--dry-run", "--db", str(tmp_path / "dry.db"), "--constitution", str(rules))
     for _ in range(3):  # the leader and the challenger lose their seats first
         code, output, _ = run_cli(capsys, *command, "ask", "What now?", "--scenario", "challenge", "--json")
         ruling = json.loads(output)
@@ -5076,6 +5687,27 @@ class Page:
     def desk(self) -> list[int]:
         return [ruling["bill_id"] for ruling in self.state()["rulings"] if ruling["veto_until"]]
 
+    @contextlib.contextmanager
+    def in_session(self, senate: Senate, question: str = "QUESTION"):
+        """While this is open, the senators do not answer."""
+        gate, usual, sessions = threading.Event(), senate.reply, self.concluded + 1
+
+        def reply(who, system, *rest):
+            if system.startswith(prompts.PROPOSE):
+                assert gate.wait(20)
+            return usual(who, system, *rest)
+
+        senate.reply = reply
+        self.call("ask", f"{question} {time.monotonic()}", question)
+        until(lambda: self.state()["session"] and self.view["session"]["stage"] == "bills")
+        try:
+            yield
+        finally:
+            gate.set()
+            until(lambda: self.concluded == sessions)
+            senate.reply = usual
+            self.state()
+
 
 def test_the_page_shows_who_is_who(make):
     senate = make(seats=3, bench=1)
@@ -5153,11 +5785,85 @@ def test_the_page_follows_a_session(make):
     assert not re.search(r"Bill_\d", json.dumps(shown.view)), "the labels are only for the models"
 
 
+def test_a_seat_shows_whose_answer_it_holds(make):
+    """Another model can cast the vote of a seat, if the author of its answer does not reply a second time."""
+    senate = make(seats=3, bench=2)
+    senate.favourites = ["bravo", "echo"]
+    senate.down = {("bravo", "vote"): RATE_LIMITED, ("charlie", "propose"): RATE_LIMITED}
+    view = Page(senate).ask()
+    seats = [(seat["name"], seat["voice"] and seat["voice"]["name"], seat["voter"], seat["won"])
+             for seat in view["session"]["seats"]]
+    assert seats == [("Alpha 120B", None, "", False), ("Bravo 120B", None, "Echo 120B", True),
+                     ("Charlie 120B", "Delta 120B", "", False)]
+    assert view["latest"]["author"]["name"] == "Bravo 120B"
+    assert [(vote["name"], vote["won"]) for vote in view["latest"]["votes"]] == [
+        ("Bravo 120B", True), ("Alpha 120B", False), ("Delta 120B", False)]
+
+
+def test_what_else_the_page_shows_of_a_session(make):
+    senate = make(seats=4, bench=1, midterm_seats=1)
+    scouted(senate, arena=[title("bravo"), *NOBODIES])
+    senate.ask()
+    senate.clock.moment = datetime(2027, 1, 2, tzinfo=timezone.utc)
+    senate.missing["chatgpt"] = "no login"
+    senate.raw["charlie", "vote"] = ["no", "no"]
+    senate.notes["alpha"], senate.challenges["alpha"] = "{bravo} is slow", "{bravo} adds up wrongly"
+    shown = Page(senate)
+    assert shown.view["midterms_due"] and not shown.view["midterms_held"]
+    assert [seat["free"] for seat in shown.view["senate"]["seats"]] == [True] * 4
+    assert [each["credit"] for each in shown.view["senate"]["rankings"]] == [*cli.CREDITS.values()]
+    view = shown.ask()
+    seats = {seat["name"]: seat for seat in view["session"]["seats"]}
+    assert "no valid JSON" in seats["Charlie 120B"]["problem"] and view["session"]["absent"] == {"ChatGPT": "no login"}
+    assert [seat["note"] for seat in seats.values() if seat["note"]] == ["Bravo 120B is slow"]
+    latest = view["latest"]
+    assert re.fullmatch(r"Midterms of 2027-Q1\nEcho 120B \(Echo\) takes the seat of (Charlie|Delta) 120B \(\w+\), "
+                        "which had the least merit.", latest["midterms"])
+    assert latest["decision"] not in latest["warnings"] and latest["warnings"][0] == (
+        "ChatGPT is not set up yet. No login"), "that says more than that it is absent"
+    assert view["midterms_held"] and not view["midterms_due"]
+
+
+def test_the_clock_of_a_session(make):
+    senate = make(seats=3)
+    shown = Page(senate)
+    with shown.in_session(senate):
+        began = shown.office.call("state")["seconds"]
+        senate.clock.sleep(65)
+        assert shown.office.call("state")["seconds"] == began + 65
+        assert shown.state()["stage"] == "3 senators are writing their bills"
+    assert shown.office.call("state")["seconds"] == 0
+
+
+def test_the_older_session_leaves_the_page_when_the_next_one_begins(make):
+    senate = make(seats=3)
+    shown = Page(senate)
+    shown.ask()
+    gate, convene = threading.Event(), senate.chamber.whip.convene
+    senate.chamber.whip.convene = lambda *args, **options: gate.wait(20) and convene(*args, **options)
+    shown.call("ask", "next", "And now?")
+    assert shown.state()["session"] is None and shown.view["in_session"]
+    gate.set()
+    until(lambda: shown.concluded == 2)
+
+
+def test_a_session_that_fails_says_so(make):
+    senate = make(seats=3)
+    shown = Page(senate)
+    senate.remaining = 0
+    view = shown.ask()
+    assert "today's OpenRouter requests are used up" in view["problem"] and not view["in_session"]
+    assert shown.look()["problem"] == "", "the next thing that the user does takes it away"
+
+
 def test_one_click_is_one_question(make):
     senate = make(seats=3)
     shown = Page(senate)
-    for _ in range(3):
-        shown.ask("QUESTION", ticket="the same click")
+    shown.ask("QUESTION", ticket="the same click")
+    sitting = shown.office.sitting
+    for _ in range(2):
+        shown.call("ask", "the same click", "QUESTION")
+        assert shown.office.sitting is sitting and not shown.view["in_session"]
     assert len(senate.ledger.recent_sessions()) == 1
     shown.ask("QUESTION", ticket="another click")
     assert len(senate.ledger.recent_sessions()) == 2
@@ -5190,6 +5896,16 @@ def test_the_desk_shows_the_rulings_of_other_programs_too(make):
     assert shown.desk == bills[:0:-1] and len(shown.view["rulings"]) == len(bills) - 1
     assert not shown.view["question_signs"]
 
+    another.missing["gemini"], another.down["bravo"] = "no login", RATE_LIMITED
+    another.challenges["charlie"] = "{alpha}: it is wrong"
+    another.ask("WHY?")
+    ruling = shown.state()["rulings"][0]
+    assert (ruling["question"], ruling["written_by"]) == ("WHY?", "chatgpt-court")
+    assert ruling["decision"].startswith("The Supreme Court chose the bill") and "floor_vote" not in ruling
+    assert ruling["warnings"] == ["Bravo 120B at OpenRouter did not answer: Rate limit exceeded",
+                                  "Gemini is absent: no login"]
+    assert [(vote["name"], vote["won"]) for vote in ruling["votes"]] == [("Alpha 120B", True), ("Charlie 120B", False)]
+
 
 def test_a_veto_from_the_page(make):
     senate = make(seats=4)
@@ -5205,6 +5921,61 @@ def test_a_veto_from_the_page(make):
     assert "already vetoed" in shown.veto(bill, "Again")["problem"]
 
 
+def test_a_veto_does_not_wait_for_a_look_at_the_model_lists(make):
+    """Or the next question could sign the ruling before the veto has its turn."""
+    senate = make(seats=3)
+    shown = Page(senate)
+    bill = shown.ask("ONE")["latest"]["bill_id"]
+    gate, roster = threading.Event(), senate.chamber.roster
+    senate.chamber.roster = lambda **options: gate.wait(20) and roster(**options)
+    shown.call("look")
+    view = shown.call("veto", bill, "It is wrong")
+    assert view["busy"] and view["message"].startswith("Your veto is recorded.")
+    assert view["rulings"][0]["status"] == "vetoed"
+    shown.call("ask", "two", "TWO")
+    gate.set()
+    until(lambda: shown.concluded == 2 and not shown.state()["busy"])
+    assert [ruling["status"] for ruling in shown.view["rulings"]] == ["pending", "vetoed"]
+    assert shown.view["problem"] == "" and senate.merit()["alpha"] == -2
+
+
+def test_a_click_that_opens_the_senate_again_breaks_nothing(make):
+    senate = make(seats=3)
+    shown = Page(senate)
+    shown.ask()
+    pending = senate.ledger.pending_bills
+
+    def meanwhile():  # a thread replaces the chamber while the page is being put together
+        shown.office.chamber = None
+        return pending()
+
+    senate.ledger.pending_bills = meanwhile
+    view = shown.call("state")
+    assert view["problem"] == "" and view["rulings"] and view["veto_hours"] == 24
+    senate.ledger.pending_bills = pending
+    shown.look()
+    for _ in range(20):
+        assert shown.call("look")["rulings"], "there is no moment without a senate"
+    until(lambda: not shown.state()["busy"])
+    another = make(seats=3, start=senate.clock.now())  # what the program opens then: a new chamber with the same ledger
+    shown.office._open[False] = lambda: another.chamber
+    assert shown.look()["session"]["seats"][0]["points"] == 6, "the latest session stays"
+    assert shown.office.chamber is another.chamber
+
+
+def test_the_page_follows_the_constitution(make):
+    senate, rules = make(seats=3), ["the first rules"]
+    stricter = make(seats=2, start=senate.clock.now())
+    shown = Page(senate, rules=lambda: rules[0] if rules else 1 / 0)
+    shown.ask()
+    rules[0] = "other rules"
+    shown.office._open[False] = lambda: stricter.chamber
+    assert len(shown.ask("NEXT")["session"]["seats"]) == 2, "from the next question on"
+    rules.clear()
+    assert "ZeroDivisionError" in shown.call("ask", "three", "AND NOW?")["problem"], "or what is wrong with them"
+    assert Page(make(seats=3, pocket_sign_hours=72)).view["veto_hours"] == 72
+
+
 def test_what_the_page_says_when_something_is_wrong(make, caplog):
     senate = make(seats=3)
     shown = Page(senate)
@@ -5213,7 +5984,7 @@ def test_what_the_page_says_when_something_is_wrong(make, caplog):
         assert "unknown" in shown.call(*call)["problem"]
     more = "The window in which this program runs says more."
     assert shown.call("ask")["problem"] == f"Unexpected TypeError. {more}" and "ask()" in caplog.text
-    senate.chamber.midterms = lambda: 1 / 0
+    senate.chamber.midterms = lambda **options: 1 / 0
     assert shown.midterms()["problem"] == f"Unexpected ZeroDivisionError. {more}"
     senate.chamber.floor.missing = lambda: "NO KEY"
     assert shown.call("ask", "two", "What now?")["problem"] == "NO KEY"
@@ -5233,10 +6004,34 @@ def test_a_leader_that_cannot_name_its_model_does_not_break_the_page(make):
 
 
 def test_midterms_from_the_page(make):
-    senate = make(seats=3, bench=2)
-    view = Page(senate).midterms()
-    assert "Midterms of 2026-Q4" in view["message"] and "least merit" in view["message"]
+    senate = make(seats=3, bench=3)
+    scouted(senate)
+    shown = Page(senate)
+    shown.ask()
+    assert not shown.view["overtaken"] and shown.view["midterms_held"] == ""
+    view = shown.midterms(False)
+    assert view["message"] == (
+        "Midterms of 2026-Q4\n"
+        "Delta 120B (Delta) takes the seat of Charlie 120B (Charlie), which had the least merit.\n"
+        "Echo 120B (Echo) takes the seat of Bravo 120B (Bravo), which had the least merit.")
     assert [seat["name"] for seat in view["senate"]["seats"]] == ["Alpha 120B", "Delta 120B", "Echo 120B"]
+    assert view["overtaken"] and view["session"], "so the page shows today's senators, and the latest ruling as before"
+    assert view["midterms_held"] == whip.stamp(senate.clock.now())
+    assert shown.midterms(False)["message"] == "This quarter's midterms were already held."
+
+    shown.ask("NEXT")
+    assert not shown.view["overtaken"]
+    scouted(senate, arena=OSError("no route"))
+    message = shown.midterms(True)["message"]
+    assert "takes the seat of" in message and message.endswith(
+        "\nThe ranking of Arena cannot be read, so the one of 2026-12-24 counts: no route")
+
+
+def test_midterms_during_a_session_leave_it_on_the_page(make):
+    senate = make(seats=3, bench=2)
+    shown = Page(senate)
+    with shown.in_session(senate):
+        assert shown.midterms(False)["session"] and not shown.view["overtaken"]
 
 
 def test_a_key_from_the_page(make, monkeypatch):
@@ -5252,6 +6047,31 @@ def test_a_key_from_the_page(make, monkeypatch):
     assert "no key called 'PATH'" in shown.call("use_key", "PATH", "x")["problem"]
     assert "nvapi-new" not in json.dumps(shown.view)
 
+    with shown.in_session(senate):
+        view = shown.use_key("NVIDIA_API_KEY", "nvapi-newer")
+        assert opened == ["nvapi-new"] and view["session"], "the session keeps its senate"
+        assert view["message"] == "The senate uses the new key from the next question on."
+        assert next(row["state"] for row in view["setup"] if row["name"] == "NVIDIA") == (
+            "The senate uses this key from the next question on"), "and not that it is not set"
+    until(lambda: not shown.state()["busy"])
+    assert opened == ["nvapi-new", "nvapi-newer"] and shown.view["session"]["seats"][0]["points"]
+
+
+def test_a_key_that_does_not_work_is_not_ready(make, monkeypatch):
+    senate = make(seats=3)
+    shown = Page(senate)
+    usual = senate.router._send
+    senate.router._send = lambda method, url, *rest: (
+        (401, b'{"error": {"message": "User not found"}}') if url.endswith("/key") else usual(method, url, *rest))
+    monkeypatch.setenv("OPENROUTER_API_KEY", "a typo")
+    monkeypatch.setenv("NVIDIA_API_KEY", "nvapi secret")
+    senate.chamber.floor.hosts["nvidia"]._key = "nvapi secret"
+    rows = {row["name"]: row for row in shown.look()["setup"]}
+    assert (rows["OpenRouter"]["ready"], rows["OpenRouter"]["state"]) == (
+        False, "OpenRouter rejected OPENROUTER_API_KEY: User not found")
+    assert not rows["NVIDIA"]["ready"] and "holds a space" in rows["NVIDIA"]["state"]
+    assert "secret" not in json.dumps(shown.view)
+
 
 def test_the_demo_is_a_senate_of_its_own(make, tmp_path):
     senate, demo = make(seats=3), Senate(tmp_path / "demo.db", seats=4)
@@ -5262,15 +6082,60 @@ def test_the_demo_is_a_senate_of_its_own(make, tmp_path):
     view = shown.demo(False)
     assert len(view["senate"]["seats"]) == 3 and not view["demo"]
     assert view["rulings"] == [] and view["latest"] is view["session"] is None, "nothing of the demo is left"
+    with shown.in_session(senate):
+        assert "still in session" in shown.call("demo", True)["problem"] and not shown.view["demo"]
+
+    def broken():
+        raise SenateError("NO DEMO")
+
+    shown.office._open[True] = broken
+    assert shown.demo(True)["problem"] == "NO DEMO" and shown.view["rulings"] == [], "and not the real senate"
+
+
+def test_what_changes_the_ledger_is_followed_by_a_copy(make, tmp_path):
+    senate, demo, saved = make(seats=3), Senate(tmp_path / "demo.db", seats=4), []
+    shown = Page(senate, demo, after=lambda: saved.append((shown.office.chamber, senate.ledger.recent_sessions(1))))
+    shown.demo(True)
+    shown.ask()
+    shown.demo(False)
+    shown.ask()
+    assert saved[-1][1], "what is recorded has to go to Google Drive"
+    assert {chamber for chamber, _ in saved} == {senate.chamber}, "but nothing of the demo"
+
+
+def test_a_demo_can_be_left_for_the_real_senate(tmp_path, monkeypatch):
+    """Both when the page was opened for a ledger of the user's choice, and when it was opened as a demo."""
+    seen = []
+
+    def opened(options, pace):
+        seen.append((options.dry_run, options.scenario, options.db, pace > 0))
+        return Senate(tmp_path / f"{len(seen)}.db", seats=3).chamber
+
+    monkeypatch.setattr(page, "open_chamber", opened)
+    for mine in ({"db": "mine.db"}, {"db": "scripted.db", "dry_run": True, "scenario": "challenge"}):
+        office = page.open_office(argparse.Namespace(**{**cli.DEFAULTS, **mine}))
+        for demo in (True, False):
+            office.demo(demo)
+            until(lambda office=office: not office.busy)
+    assert seen == [(True, None, None, True), (False, None, "mine.db", False),
+                    (True, "challenge", "scripted.db", True), (False, None, None, False)]
+
+
+def test_a_demo_takes_some_seconds(monkeypatch, tmp_path):
+    naps = []
+    monkeypatch.setattr(dryrun.time, "sleep", naps.append)
+    office = page.open_office(argparse.Namespace(**{**cli.DEFAULTS, "db": str(tmp_path / "x.db")}))
+    office._open[True]().consult("What now?")
+    assert 2 < sum(naps) < 60
 
 
 def test_a_login_does_not_keep_the_page_waiting(make):
     class Desk(page.Setup):
         CONNECTS = frozenset({"ChatGPT"})
-        gate, said, problem = threading.Event(), "", ""
+        gate, said, problem, begun = threading.Event(), "", "", 0
 
         def connect(self, name):
-            self.said = "enter the code"
+            self.said, self.begun = "enter the code", self.begun + 1
             assert self.gate.wait(20)
             if self.problem:
                 raise SenateError(self.problem)
@@ -5289,9 +6154,14 @@ def test_a_login_does_not_keep_the_page_waiting(make):
     for _ in range(2):  # a second click changes nothing
         shown.call("connect", "ChatGPT")
     until(lambda: row() == (True, "enter the code"))
+    assert shown.office.setup.begun == 1
+    senate.missing["chatgpt"] = "no login"
+    assert not shown.look()["leaders"][0]["ready"]
     assert shown.ask()["latest"]["ruling"], "the senate can rule in the meantime"
+    senate.missing.clear()
     shown.office.setup.gate.set()
     until(lambda: row() == (False, "") and not shown.view["busy"])
+    assert shown.view["leaders"][0]["ready"], "the page looks again by itself"
     shown.office.setup.problem = "exit code 1"
     shown.call("connect", "ChatGPT")
     until(lambda: not row()[0])
@@ -5315,7 +6185,8 @@ def served(make):
             reply = connection.getresponse()
             return reply.status, reply.read().decode()
 
-    yield SimpleNamespace(server=server, address=address, request=request, password=address.rpartition("/")[2])
+    yield SimpleNamespace(server=server, address=address, request=request, password=address.rpartition("/")[2],
+                          senate=senate)
     server.shutdown()
     server.server_close()
 
@@ -5338,6 +6209,29 @@ def test_only_the_page_can_talk_to_the_local_server(served):
     for body in ("", "{", "[]", "7", '{"a": 1}'):
         status, text = served.request("/call", body, X_Senate=served.password)
         assert status == 200 and "unknown" in json.loads(text)["view"]["problem"]
+
+
+def test_the_ledger_can_be_taken_along(served, tmp_path):
+    served.senate.ask("TAKE ME ALONG")
+    assert served.request("/senate.db")[0] == 404
+    with urllib.request.urlopen(f"{served.address}/senate.db", timeout=20) as reply:
+        (tmp_path / "taken.db").write_bytes(reply.read())
+    with contextlib.closing(Ledger(tmp_path / "taken.db")) as taken:
+        assert [session["question"] for session in taken.recent_sessions()] == ["TAKE ME ALONG"]
+    served.senate.ledger.copy_to = lambda target: (_ for _ in ()).throw(LedgerError("the disk is full"))
+    assert served.request(f"/{served.password}/senate.db") == (503, "the disk is full")
+
+
+def test_the_page_opens_in_the_browser(tmp_path, monkeypatch, capsys):
+    opened = []
+    monkeypatch.setattr(page.webbrowser, "open", opened.append)
+    monkeypatch.setattr(page.ThreadingHTTPServer, "serve_forever", lambda self: None)
+    options = ["--dry-run", "--db", str(tmp_path / "d.db")]
+    assert page.main([*options, "--no-browser"]) == 0 and not opened
+    capsys.readouterr()
+    assert page.main(options) == 0
+    until(lambda: opened)
+    assert opened == [re.search(r"http://\S+", capsys.readouterr().out)[0]]
 
 
 def test_the_page_as_a_program(tmp_path):
@@ -5377,12 +6271,336 @@ def test_the_page_loads_nothing_and_trusts_no_text():
         "<!-- page ends -->"), "Colab shows this part"
 
 
-@pytest.mark.skipif(not NODE, reason="needs Node.js")
-def test_the_script_of_the_page_is_valid(tmp_path):
-    html = page.HTML.read_text("utf-8")
-    (tmp_path / "page.js").write_text(html[html.index("<script>") + 8:html.index("</script>")], "utf-8")
-    checked = subprocess.run([NODE, "--check", str(tmp_path / "page.js")], capture_output=True, text=True, timeout=60)
-    assert checked.returncode == 0, checked.stderr
+# A stand-in for a browser: just enough of one to run the page's script in Node. Python's answers come from a file, one
+# for each call, and the last one again and again. The steps of a test see the names that are defined here.
+BROWSER = r"""
+const fs = require('fs'), [,, file, answers, stepsFile, where] = process.argv;
+const source = fs.readFileSync(file, 'utf8'), replies = JSON.parse(fs.readFileSync(answers, 'utf8')), [first] = replies;
+const sent = [], timers = [], byId = {}, out = {};
+let broken = false;
+console.error = error => { if (!broken) { process.stderr.write(String(error.stack)); process.exit(1); } };
+
+class Node {
+  constructor(tag) {
+    Object.assign(this, {tag, nodes: [], dataset: {}, listeners: {}, style: {setProperty() {}}, className: '',
+      hidden: false, value: '', clientWidth: 900});
+    this.classList = {toggle: (name, on) => {
+      const all = new Set(this.className.split(' '));
+      if (on) all.add(name); else all.delete(name);
+      this.className = [...all].join(' ').trim();
+    }};
+  }
+  get childNodes() { return this.nodes; }
+  get children() { return this.nodes.filter(each => each instanceof Node); }
+  get textContent() { return this.nodes.map(each => each instanceof Node ? each.textContent : each).join(''); }
+  set textContent(value) { this.nodes = value === '' ? [] : [String(value)]; }
+  get isConnected() { return this === root || !!this.parent && this.parent.isConnected; }
+  setAttribute(name, value) {
+    if (name.startsWith('data-')) this.dataset[name.slice(5)] = value;
+    else this[name === 'class' ? 'className' : name] = value === '' && name !== 'value' ? true : value;
+  }
+  addEventListener(name, work) { this.listeners[name] = work; }
+  append(...many) { many.forEach(each => this.insertBefore(each, null)); }
+  insertBefore(node, before) {
+    if (node instanceof Node) { node.remove(); node.parent = this; }
+    const place = before ? this.nodes.indexOf(before) : this.nodes.length;
+    this.nodes.splice(place, 0, node instanceof Node ? node : String(node));
+  }
+  remove() {
+    if (this.parent) this.parent.nodes = this.parent.nodes.filter(each => each !== this);
+    this.parent = null;
+  }
+  replaceWith(node) {
+    const {parent} = this;
+    parent.nodes[parent.nodes.indexOf(this)] = node;
+    [node.parent, this.parent] = [parent, null];
+  }
+  replaceChildren(...many) { this.nodes = []; this.append(...many); }
+  contains(node) { return node === this || !!node && !!node.parent && this.contains(node.parent); }
+  find(test) { return this.children.flatMap(each => [...test(each) ? [each] : [], ...each.find(test)]); }
+  fits(part) {
+    return part.startsWith('.') ? this.className.split(' ').includes(part.slice(1))
+      : part.startsWith('[data-') ? part.slice(6, -1) in this.dataset : this.tag === part;
+  }
+  querySelectorAll(selector) {
+    return selector.split(' ').filter(part => part !== '.ms').reduce((found, part) =>
+      found.flatMap(each => each.find(node => node.fits(part))), [this]);
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  getBoundingClientRect() { return {top: 0, bottom: 0, height: 0}; }
+  focus() { document.activeElement = this; }
+  scrollIntoView() {}
+}
+
+const root = new Node('root');
+for (const [, tag, id] of source.matchAll(/<(\w+)[^>]*? id="ms-([\w-]+)"/g)) root.append(byId[id] = new Node(tag));
+Object.assign(global, {
+  window: global, innerHeight: 800, scrollBy() {}, setInterval() {}, clearTimeout() {},
+  ResizeObserver: class { observe() {} },
+  setTimeout: (work, delay) => timers.push([work, delay]),
+  document: {getElementById: id => byId[id.slice(3)], createElement: tag => new Node(tag), body: root, title: '',
+    activeElement: root, querySelectorAll: selector => root.querySelectorAll(selector)},
+});
+const answer = args => {
+  sent.push(args);
+  if (broken) throw new Error('no connection');
+  return replies.length > 1 ? replies.shift() : replies[0];
+};
+global.fetch = async (path, {headers, body}) => {
+  sent.to = [path, headers['X-Senate']];
+  const reply = answer(JSON.parse(body));
+  return {ok: true, json: async () => reply};
+};
+if (where === 'colab') global.google = {colab: {output: {setIframeHeight() {}}, kernel: {accessAllowed: true,
+  invokeFunction: async (name, args) => {
+    sent.to = [name];
+    return {data: {'application/json': answer(args)}};
+  }}}};
+
+const settle = async () => { for (let turn = 0; turn < 50; turn++) await null; };
+const poll = async () => { timers.filter(([, delay]) => delay >= 900).slice(-1)[0][0](); await settle(); };
+const named = (node, tag, text) => node.find(each => each.tag === tag && each.textContent.includes(text))[0];
+const click = async (node, detail = 1) => {
+  if (!node.disabled) await node.listeners.click({target: node, detail, preventDefault() {}});
+  await settle();
+};
+const submit = async form => { form.listeners.submit({target: form, preventDefault() {}}); await settle(); };
+const type = (input, text) => {
+  input.value = text;
+  input.focus();
+  if (input.listeners.input) input.listeners.input();
+};
+const html = node => node instanceof Node ? `<${node.tag}>${node.nodes.map(html).join('')}</${node.tag}>` : node;
+
+(async () => {
+  eval(source.slice(source.indexOf('<script>') + 8, source.indexOf('</script>')));
+  await settle();
+  await eval(`(async () => {${fs.readFileSync(stepsFile, 'utf8')}})()`);
+  console.log(JSON.stringify(out));
+})().catch(error => { broken = false; console.error(error); });
+"""
+
+
+@pytest.fixture
+def browser(tmp_path):
+    """Runs the page's own script with these answers of Python, and then a test's steps. Returns what they put out."""
+    if not NODE:
+        pytest.skip("needs Node.js")
+
+    def run(steps: str, *replies: dict, where: str = "") -> dict:
+        for name, text in (("browser.js", BROWSER), ("answers.json", json.dumps(replies)), ("steps.js", steps)):
+            (tmp_path / name).write_text(text, "utf-8")
+        files = (tmp_path / "browser.js", page.HTML, tmp_path / "answers.json", tmp_path / "steps.js")
+        done = subprocess.run([NODE, *map(str, files), where], capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, done.stderr
+        return json.loads(done.stdout)
+
+    return run
+
+
+@pytest.mark.parametrize("where", ["", "colab"])
+def test_the_desk_and_its_buttons(make, browser, where):
+    senate = make(seats=3, pocket_sign_on_next_query=False)
+    senate.give_merit(alpha=1)  # so that a bill's id is not the id of its session
+    senate.ledger._rows("INSERT INTO sessions SELECT 9, convened_at, quarter, 'NO RULING', context, speaker, 'nobody', "
+                        "'', '', record FROM sessions")
+    shown = Page(senate)
+    one, two, three = (shown.ask(name)["latest"]["bill_id"] for name in ("ONE", "TWO", "THREE"))
+    shown.veto(one, "No")
+    out = browser("""
+        const bills = byId.bills.children, veto = bills[1].find(each => each.tag === 'form')[0];
+        Object.assign(out, {bills: bills.map(each => each.textContent), count: byId.count.textContent,
+          title: document.title, waiting: byId.desk.className, seats: byId.seats.children.length,
+          hidden: byId.desk.hidden || byId.count.hidden || !veto.hidden});
+        await click(named(bills[1], 'button', 'Veto'));
+        await submit(veto);
+        out.nothing = sent.length;
+        type(veto.find(each => each.tag === 'input')[0], 'It is wrong');
+        await submit(veto);
+        out.sent = sent; out.to = sent.to;
+    """, shown.office.call("state"), where=where)
+    assert (out["count"], out["waiting"], out["hidden"], out["seats"]) == ("2", "waiting", False, 3)
+    assert out["title"] == ("" if where else "(2) Model Senate"), "Colab's own title stays"
+    assert [re.match(r"(\w+)The answer of Alpha 120B, Alpha(.*?) left to veto", text)[1] for text in out["bills"]] == [
+        "THREE", "TWO"]
+    assert out["nothing"] == 1, "a veto needs a reason"
+    assert [call[:3] for call in out["sent"]][:2] == [["state", ""], ["veto", two, "It is wrong"]] and two != three
+    assert out["to"] == ([colab.CALLBACK] if where else ["/call", "%PASSWORD%"])
+
+
+def test_a_question_is_asked_once_and_leaves_the_field_with_its_ruling(make, browser):
+    senate = make(seats=3)
+    shown = Page(senate)
+    before = shown.office.call("state")
+    with shown.in_session(senate, "WHY?"):
+        during = shown.office.call("state")
+    out = browser("""
+        await submit(byId.form);
+        type(byId.question, 'WHY?'); type(byId.context, 'FACTS');
+        byId.form.listeners.submit({preventDefault() {}}); byId.form.listeners.submit({preventDefault() {}});
+        await settle();
+        out.sent = sent;
+        out.during = [byId.question.value, byId.ask.disabled, byId.ask.textContent, byId.way.textContent];
+        await poll();
+        out.after = [byId.question.value, byId.context.value, byId.ask.disabled, named(byId.reader, 'h2', 'WHY?').tag];
+        type(byId.question, 'THE NEXT ONE');
+        await poll();
+        out.typed = byId.question.value;
+    """, before, during, during, shown.office.call("state"))
+    assert [call[2:] for call in out["sent"] if call[0] == "ask"] == [["WHY?", "FACTS"]]
+    assert out["during"][:3] == ["WHY?", True, "In session"] and out["during"][3].startswith("DocketAnswers")
+    assert out["after"] == ["", "", False, "h2"] and out["typed"] == "THE NEXT ONE"
+
+
+def test_a_half_typed_veto_survives_whatever_changes_on_the_page(make, browser):
+    senate = make(seats=3, pocket_sign_on_next_query=False)
+    shown = Page(senate)
+    shown.ask("ONE")
+    before = shown.office.call("state")
+    changed = json.loads(json.dumps(before))
+    changed["version"] = "2"
+    changed["view"]["rulings"][0]["author"]["merit"] = 7
+    changed["view"]["rulings"][0]["question"] = changed["view"]["latest"]["question"] = "ONE, in other words"
+    out = browser("""
+        await click(named(byId.bills, 'button', 'Veto'));
+        type(byId.bills.querySelector('[data-draft]'), 'Because it');
+        await poll();
+        const form = byId.bills.find(each => each.tag === 'form')[0], input = form.querySelector('[data-draft]');
+        Object.assign(out, {text: byId.bills.textContent, typed: input.value, open: !form.hidden,
+          focused: document.activeElement === input});
+    """, before, changed)
+    assert "in other words" in out["text"] and (out["typed"], out["open"], out["focused"]) == ("Because it", True, True)
+
+
+@cases("source, html", {
+    "lists in lists": ("1. One\n   - a\n   - b\n2. Two\n   1. x", "<ol><li><p>One</p><ul><li><p>a</p></li><li><p>b</p>"
+                       "</li></ul></li><li><p>Two</p><ol><li><p>x</p></li></ol></li></ol>"),
+    "code below a step": ("- Do:\n\n  ```bash\n  one\n    two\n  ```\n- Then", "<ul><li><p>Do:</p><pre>one\n  two</pre>"
+                          "</li><li><p>Then</p></li></ul>"),
+    "more text below a step": ("- One\n\n  More.\n\nEnd.", "<ul><li><p>One</p><p>More.</p></li></ul><p>End.</p>"),
+    "a fence on one line": ("```x``` and `z`\n* y", "<p><code>x</code> and <code>z</code></p><ul><li><p>y</p></li>"
+                            "</ul>"),
+    "a heading, a table and emphasis": ("## H\n| a | b |\n|---|---|\n| **c** | *d* |", "<h4>H</h4><div><table><tr>"
+                                        "<th>a</th><th>b</th></tr><tr><td><b>c</b></td><td><i>d</i></td></tr></table>"
+                                        "</div>"),
+    "code that never ends": ("```\n<script>", "<pre><script></pre>"),
+    "as deep as it gets": ("- " * 5000 + "x", None),
+})
+def test_what_the_page_makes_of_a_text(make, browser, source, html):
+    shown = Page(make(seats=3))
+    shown.ask()
+    reply = shown.office.call("state")
+    reply["view"]["latest"]["ruling"] = source
+    out = browser("out.html = html(byId.reader.querySelector('.text'));", reply)["html"]
+    if html:
+        assert out == f"<div>{html}</div>"
+    else:
+        assert out.count("<ul>") == 9, "a list that is deeper than that would take the browser down"
+
+
+def test_the_page_tells_the_models_apart(make, browser):
+    senate = make(seats=3, bench=1)
+    senate.missing["chatgpt"] = "no login"
+    senate.down = {("bravo", "propose"): RATE_LIMITED, "claude": ProviderError("busy", "overloaded")}
+    senate.challenges["charlie"] = "{alpha}: it is wrong"
+    shown = Page(senate)
+    before = shown.office.call("state")
+    shown.ask()
+    out = browser("""
+        const seats = place => byId[place].children.map(each => each.textContent);
+        Object.assign(out, {when: byId.when.textContent, chair: seats('dais'), court: seats('justices')});
+        await poll();
+        Object.assign(out, {later: seats('dais'), judged: seats('justices'), seats: seats('seats')});
+        await click(byId.seats.children[1]);
+        out.person = byId.person.textContent;
+    """, before, shown.office.call("state"))
+    assert out["when"] == "2026-Q4. The Speaker is Claude, because ChatGPT is not set up."
+    assert out["chair"] == ["AnClaudeAnthropicSpeaker"]
+    assert out["court"] == ["OAChatGPTOpenAInot set up", "GoGeminiGoogleready"]
+    assert out["later"] == ["GoGeminiGoogleSpeaker"] and "ClaudeAnthropic" not in "".join(out["judged"])
+    assert re.fullmatch(r"DeDelta 120BDeltastand-in, \d points", out["seats"][1]), "not the senator that was silent"
+    assert out["person"].startswith("DeDelta 120BDelta · delta/delta-120b:free")
+    assert "It stands in for Bravo 120B from Bravo, which did not answer." in out["person"]
+    assert "Plan D." in out["person"], "and its own answer"
+
+
+def test_the_fields_for_the_keys(make, browser):
+    senate = make(seats=3)
+    reply = Page(senate).office.call("state")
+    hosts = {row["name"]: row for row in reply["view"]["setup"]}
+    hosts["Vercel"]["state"] = "Vercel rejected AI_GATEWAY_API_KEY: Authentication failed"
+    out = browser("""
+        out.cards = byId.hosts.children.map(each => each.textContent);
+        const [ready, open] = byId.hosts.children.map(each => each.find(node => node.tag === 'form')[0]);
+        out.folded = ready.parent.tag;
+        for (const form of [ready, open]) {
+          type(form.find(each => each.tag === 'input')[0], 'a-key');
+          await submit(form);
+        }
+        out.sent = sent.filter(([name]) => name === 'use_key'); out.setup = byId.setup.hidden;
+        await click(byId['setup-button']);
+        out.opened = !byId.setup.hidden;
+    """, reply)
+    assert "✓ Ready" in out["cards"][0] and "0 requests today" in out["cards"][0]
+    assert "The key is called OPENROUTER_API_KEY. Use another" in out["cards"][0] and out["folded"] == "details"
+    assert "Get a key and paste it here:" in out["cards"][1] and "Authentication failed" in out["cards"][2]
+    assert out["sent"] == [["use_key", "OPENROUTER_API_KEY", "a-key"], ["use_key", "NVIDIA_API_KEY", "a-key"]]
+    assert out["setup"] and out["opened"], "it stays out of the way as long as one key works"
+
+
+def test_midterms_take_two_clicks(make, browser):
+    senate = make(seats=3, bench=2)
+    shown = Page(senate)
+    before = shown.office.call("state")
+    shown.midterms(False)
+    out = browser("""
+        const button = () => byId.elections.find(each => each.tag === 'button')[0];
+        out.text = [button().textContent];
+        await click(button()); await click(button(), 2);
+        out.sure = sent.length; out.text.push(button().textContent);
+        await click(button());
+        out.text.push(button().textContent, byId.notices.textContent);
+        await click(button()); await click(button());
+        out.sent = sent.filter(([name]) => name === 'midterms');
+    """, before, shown.office.call("state"))
+    assert out["text"][:3] == ["Hold the midterms now", "Yes, hold them now", "Hold them once more"]
+    assert out["sure"] == 1, "a double click is no confirmation"
+    assert "takes the seat of" in out["text"][3] and out["sent"] == [["midterms", False], ["midterms", True]]
+
+
+def test_a_message_goes_away_when_it_is_no_longer_true(make, browser):
+    out = browser("""
+        broken = true;
+        for (let turn = 0; turn < 6; turn++) await poll();
+        out.lost = byId.notices.textContent;
+        broken = false;
+        await poll();
+        Object.assign(out, {back: byId.notices.textContent, version: sent.slice(-1)[0][1]});
+    """, Page(make(seats=3)).office.call("state"))
+    assert out["lost"] == "The program has stopped (no connection). Start it again with: python3 -m model_senate.page"
+    assert (out["back"], out["version"]) == ("", ""), "the whole view is fetched again"
+
+
+def test_an_answer_that_is_out_of_date_is_not_shown(make, browser):
+    shown = Page(make(seats=3))
+    bill = shown.ask()["latest"]["bill_id"]
+    before = shown.office.call("state")
+    shown.veto(bill, "No")
+    out = browser("""
+        const late = [], usual = fetch;
+        global.fetch = (path, options) => options.body.startsWith('["state"') ? new Promise(done => late.push(done))
+          : usual(path, options);
+        out.bills = [byId.bills.children.length];
+        poll();
+        await click(named(byId.bills, 'button', 'Veto'));
+        type(byId.bills.querySelector('[data-draft]'), 'No');
+        await submit(byId.bills.find(each => each.tag === 'form')[0]);
+        out.bills.push(byId.bills.children.length);
+        late[0]({ok: true, json: async () => first});
+        await settle();
+        out.bills.push(byId.bills.children.length);
+    """, before, shown.office.call("state"))
+    assert out["bills"] == [1, 0, 0], "a vetoed ruling does not come back for a moment"
 
 
 # ------------------------------------------------------------------------------------------ Google Colab
@@ -5404,8 +6622,9 @@ class TimeoutException(Exception):
 def google(monkeypatch, tmp_path):
     """Colab's own modules. ``google.secrets`` maps a name to a secret or an error, ``google.shown`` holds the output of
     the cell, and ``google.callbacks`` what the page can call."""
-    google = SimpleNamespace(secrets={}, asked=[], shown=[], callbacks={}, mounted=[], logs=[],
-                             drive=tmp_path / "drive")
+    google = SimpleNamespace(secrets={}, asked=[], shown=[], callbacks={}, mounted=[], logs=[], refusal=None,
+                             drive=tmp_path / "drive", kept=tmp_path / "drive/MyDrive/model_senate/senate.db",
+                             work=tmp_path / ".local/share/model_senate/senate.db")
 
     def get(name: str) -> str:
         google.asked.append(name)
@@ -5416,7 +6635,27 @@ def google(monkeypatch, tmp_path):
 
     def mount(place: str) -> None:
         google.mounted.append(place)
-        (google.drive / "MyDrive").mkdir(parents=True)
+        if google.refusal:
+            raise google.refusal
+        (google.drive / "MyDrive").mkdir(parents=True, exist_ok=True)
+
+    def start(**options) -> page.Office:
+        """Run the cell, and wait until the page is ready."""
+        colab.start(**options)
+        until(lambda: not colab.office.busy)
+        return colab.office
+
+    def move(machine: str) -> None:
+        """Go on on another machine. The one that is left keeps its files and its senate."""
+        machines[google.machine] = colab.office, colab._connected
+        google.work.parent.rename(tmp_path / google.machine) if google.work.parent.exists() else None
+        google.machine = machine
+        if (tmp_path / machine).exists():
+            (tmp_path / machine).rename(google.work.parent)
+        colab.office, colab._connected = machines.get(machine, (None, False))
+
+    machines: dict[str, tuple] = {}
+    google.machine, google.start, google.move = "first", start, move
 
     module, shown = types.ModuleType("google.colab"), types.ModuleType("IPython.display")
     module.userdata = SimpleNamespace(get=get, SecretNotFoundError=SecretNotFoundError,
@@ -5431,6 +6670,7 @@ def google(monkeypatch, tmp_path):
     monkeypatch.setattr(colab, "KEPT", google.drive / "MyDrive/model_senate")
     monkeypatch.setattr(colab, "office", None)
     monkeypatch.setattr(colab, "_connected", False)
+    monkeypatch.setattr(colab.ColabSetup, "given", {})
     monkeypatch.setattr(colab.logging, "basicConfig", lambda filename: google.logs.append(filename))
     environment = dict(os.environ)
     yield google
@@ -5464,40 +6704,55 @@ def test_the_notebook_opens_the_senate(monkeypatch, tmp_path):
     assert fetched[0][1] == "main" and sys.path[0] == str(tmp_path / ".model_senate" / fetched[1][1])
 
 
-def test_keys_come_from_colabs_secrets(google, monkeypatch):
-    monkeypatch.setenv("NVIDIA_API_KEY", "from the environment")
-    google.secrets = {"OPENROUTER_API_KEY": " sk-or-secret\n", "NVIDIA_API_KEY": "another", "AI_GATEWAY_API_KEY": " ",
-                      "ANTHROPIC_API_KEY": NotebookAccessError()}
+def test_keys_come_from_colabs_secrets(google):
+    google.secrets = {"OPENROUTER_API_KEY": " sk-or-typo\n", "NVIDIA_API_KEY": NotebookAccessError(),
+                      "AI_GATEWAY_API_KEY": " ", "ANTHROPIC_API_KEY": "sk-ant-of-another-notebook"}
     setup = colab.ColabSetup()
     setup.refresh()
-    assert (os.environ["OPENROUTER_API_KEY"], os.environ["NVIDIA_API_KEY"]) == ("sk-or-secret", "from the environment")
-    assert "AI_GATEWAY_API_KEY" not in os.environ and "ANTHROPIC_API_KEY" not in os.environ
-    assert "NVIDIA_API_KEY" not in google.asked
+    assert os.environ["OPENROUTER_API_KEY"] == "sk-or-typo"
+    assert not {"NVIDIA_API_KEY", "AI_GATEWAY_API_KEY", "ANTHROPIC_API_KEY"} & {*os.environ}
+    assert "ANTHROPIC_API_KEY" not in google.asked, "it would be billed"
+
+    google.secrets["OPENROUTER_API_KEY"] = "sk-or-corrected"
+    setup.refresh()
+    assert os.environ["OPENROUTER_API_KEY"] == "sk-or-corrected"
+    os.environ["OPENROUTER_API_KEY"] = "entered on the page"
+    colab.ColabSetup().refresh()
+    assert os.environ["OPENROUTER_API_KEY"] == "entered on the page", "the secret has not changed since"
+
     google.asked.clear()
-    google.secrets["AI_GATEWAY_API_KEY"] = TimeoutException()
-    with pytest.raises(SenateError, match="whether this notebook may read AI_GATEWAY_API_KEY. Choose Grant access"):
+    google.secrets["NVIDIA_API_KEY"] = TimeoutException()
+    with pytest.raises(SenateError, match="whether this notebook may read NVIDIA_API_KEY. Choose Grant access"):
         setup.refresh()
-    assert google.asked == ["AI_GATEWAY_API_KEY"], "Colab is still asking, so nothing else is asked for"
+    assert google.asked == ["OPENROUTER_API_KEY", "NVIDIA_API_KEY"], "Colab is still asking, so nobody asks for more"
 
 
-def test_what_the_secrets_are_for_is_installed(google, tmp_path, monkeypatch):
+def test_claude_code_is_installed_while_the_page_can_be_used(google, tmp_path):
     python_script(tmp_path, "npm", f"""
-import pathlib, sys
+import pathlib, sys, time
 print(*sys.argv[1:], file=open({str(tmp_path / "npm.txt")!r}, "a"))
+print("adding packages", flush=True)
+while not pathlib.Path({str(tmp_path / "go on")!r}).exists():
+    time.sleep(0.02)
 pathlib.Path({str(tmp_path / "bin/claude")!r}).write_text("#!/bin/sh")
 pathlib.Path({str(tmp_path / "bin/claude")!r}).chmod(0o755)
 """)
-    monkeypatch.setattr(colab, "sys", SimpleNamespace(executable=script(
-        tmp_path, "python-of-colab", f'#!/bin/sh\necho "$@" >> {tmp_path}/pip.txt\n')))
-    monkeypatch.setitem(sys.modules, "anthropic", None)
-    setup = colab.ColabSetup()
-    assert "claude setup-token" in setup.advice("Claude", "not installed")
-    google.secrets = {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-test", "ANTHROPIC_API_KEY": "sk-ant-test"}
-    for _ in range(2):
-        setup.refresh()
+    assert "claude setup-token" in colab.ColabSetup().advice("Claude", "not installed")
+    google.secrets = {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-test"}
+    colab.start()
+
+    def claude() -> dict:
+        rows = colab.office.call("state")["view"]["setup"]
+        return next((row for row in rows if row["name"] == "Claude"), {"output": "", "connecting": True})
+
+    until(lambda: claude()["output"] == "adding packages" and not colab.office.busy)
+    assert claude()["connecting"] and claude()["state"].startswith("Claude Code is being installed")
+    (tmp_path / "go on").touch()
+    until(lambda: not claude()["connecting"] and not colab.office.busy)
+    assert "Claude Code is not signed in" in claude()["state"], "the stand-in has no login"
+    colab.office.look()
+    until(lambda: not colab.office.busy)
     assert (tmp_path / "npm.txt").read_text() == "install -g @anthropic-ai/claude-code\n", "once"
-    assert (tmp_path / "pip.txt").read_text().splitlines()[0] == "-m pip install -q anthropic"
-    assert setup.advice("Claude", "the login has expired") == "the login has expired"
 
 
 def test_connecting_chatgpt_in_colab(google, tmp_path):
@@ -5552,27 +6807,142 @@ def test_the_page_in_colab(google, tmp_path):
     assert colab.office is office, "another run of the cell loses nothing"
 
 
-def test_the_ledger_goes_to_google_drive_and_comes_back(google, make, tmp_path, monkeypatch):
-    work, kept = tmp_path / ".local/share/model_senate/senate.db", google.drive / "MyDrive/model_senate/senate.db"
-    colab.start(keep_in_drive=True)
-    until(lambda: not colab.office.busy and kept.exists())
-    assert google.mounted == [str(google.drive)]
-    senate = Senate(work)
-    first = senate.ask("ONE").bill_id
+def record(file: Path, *questions: str) -> None:
+    """Let a senate answer these questions, with its ledger in this file."""
+    senate = Senate(file, seats=3)
+    for question in questions:
+        senate.ask(question)
     senate.ledger.close()
-    colab.keep()
-    with contextlib.closing(Ledger(kept)) as copy:
-        assert [session["question"] for session in copy.recent_sessions()] == ["ONE"]
-    assert not [file.name for file in kept.parent.iterdir() if "new" in file.name or "copy" in file.name]
 
-    monkeypatch.setattr(colab, "office", None)  # the next day, on a new machine
-    monkeypatch.setattr(colab, "_connected", False)
-    for file in work.parent.iterdir():
-        file.unlink()
-    colab.start()  # the drive is connected already, so it is used without the box
+
+def questions(file: Path) -> list[str]:
+    """What was asked according to this ledger, the latest first. The file itself is not touched."""
+    copy = shutil.copyfile(file, file.with_name("copy to read"))
+    with contextlib.closing(Ledger(copy)) as ledger:
+        found = [session["question"] for session in ledger.recent_sessions()]
+    copy.unlink()
+    return found
+
+
+def asides(google) -> list[Path]:
+    return [file for file in google.kept.parent.iterdir() if file.name not in ("senate.db", "constitution.json")]
+
+
+def test_the_ledger_goes_to_google_drive_and_comes_back(google):
+    office = google.start(keep_in_drive=True)
+    assert google.mounted == [str(google.drive)] and google.kept.exists() and office.caution == ""
+    record(google.work, "ONE")
+    colab.keep()
+    assert questions(google.kept) == ["ONE"] and asides(google) == []
+
+    google.move("the next day")
+    office = google.start()  # the drive is connected already, so it is used without the box
+    assert [ruling["question"] for ruling in office.call("state")["view"]["rulings"]] == ["ONE"]
+    assert google.mounted == [str(google.drive)] and office.message == "" and asides(google) == []
+
+
+def test_a_ledger_that_the_user_puts_into_the_drive_is_opened(google, tmp_path):
+    google.start(keep_in_drive=True)  # which makes the folder, with an empty ledger
+    record(tmp_path / "from-my-computer.db", "OLD ONE", "OLD TWO")
+    os.replace(tmp_path / "from-my-computer.db", google.kept)
+    office = google.start(keep_in_drive=True)
+    assert [ruling["question"] for ruling in office.call("state")["view"]["rulings"]] == ["OLD TWO", "OLD ONE"]
+    office.look()
+    until(lambda: not office.busy)
+    assert questions(google.kept) == ["OLD TWO", "OLD ONE"] and asides(google) == []
+
+
+def test_two_machines_do_not_overwrite_each_other(google):
+    google.start(keep_in_drive=True)
+    record(google.work, "AT WORK")
+    colab.keep()
+    google.move("at home")
+    google.start(keep_in_drive=True)
+    record(google.work, "AT HOME")
+    colab.keep()
+    assert questions(google.kept) == ["AT HOME", "AT WORK"]
+    google.move("first")  # whose page is still open
+    record(google.work, "AT WORK AGAIN")
+    colab.office.look()
     until(lambda: not colab.office.busy)
-    assert [ruling["bill_id"] for ruling in colab.office.call("state")["view"]["rulings"]] == [first]
-    assert google.mounted == [str(google.drive)] and colab.office.message == ""
+    aside, = asides(google)
+    assert questions(google.kept) == ["AT WORK AGAIN", "AT WORK"] and questions(aside) == ["AT HOME", "AT WORK"]
+    assert f"Nothing is lost: it is now called {aside.name} there" in colab.office.problem
+    colab.office.look()
+    until(lambda: not colab.office.busy)
+    assert colab.office.problem == "" and len(asides(google)) == 1, "once is enough"
+
+
+def test_a_ruling_that_did_not_reach_the_drive_any_more_is_still_here(google, monkeypatch):
+    google.start(keep_in_drive=True)
+    record(google.work, "ONE")  # and then Python stops before the copy is made
+    monkeypatch.setattr(colab, "office", None)
+    monkeypatch.setattr(colab, "_connected", False)
+    office = google.start(keep_in_drive=True)
+    assert [ruling["question"] for ruling in office.call("state")["view"]["rulings"]] == ["ONE"]
+    assert questions(google.kept) == ["ONE"] and office.message == "" and asides(google) == []
+
+
+@cases("damage", {"half a file": lambda file: file.write_bytes(file.read_bytes()[:5000]),
+                  "another kind of file": lambda file: file.write_text("a letter")})
+def test_a_damaged_ledger_in_the_drive_stops_nobody(google, damage):
+    google.start()
+    record(google.work, "HERE")
+    google.kept.parent.mkdir(parents=True)
+    record(google.kept, "THERE")
+    whole = google.kept.read_bytes()
+    damage(google.kept)
+    broken = google.kept.read_bytes()
+    office = google.start(keep_in_drive=True)
+    assert "model_senate/senate.db in your Google Drive cannot be used" in office.message and office.caution
+    assert [ruling["question"] for ruling in office.call("state")["view"]["rulings"]] == ["HERE"]
+    assert google.kept.read_bytes() == broken and asides(google) == [], "it is left alone"
+    google.kept.write_bytes(whole)
+    office = google.start(keep_in_drive=True)
+    assert [ruling["question"] for ruling in office.call("state")["view"]["rulings"]] == ["THERE"]
+    aside, = asides(google)
+    assert questions(aside) == ["HERE"] and office.caution == ""
+
+
+def test_without_the_drive_there_is_a_page_all_the_same(google):
+    google.refusal = RuntimeError("credential propagation was unsuccessful")
+    office = google.start(keep_in_drive=True)
+    assert office.message == ("Google Drive is not connected: credential propagation was unsuccessful. Run the cell "
+                              "again to try once more.")
+    assert office.caution.startswith("Colab forgets this senate when the session ends.") and len(google.shown) == 1
+    google.refusal = None
+    assert google.start(keep_in_drive=True).caution == "" and google.kept.exists()
+
+
+def test_without_consent_nothing_goes_to_the_drive(google):
+    google.start()
+    assert not google.drive.exists()
+
+
+def test_the_constitution_in_the_drive_counts_whenever_it_comes(google):
+    office = google.start(keep_in_drive=True)
+    assert office.chamber.config.max_seats == 12
+    rules = google.kept.with_name("constitution.json")
+    rules.write_text('{"max_seats": 3}')
+    office.look()
+    until(lambda: not office.busy)
+    assert office.chamber.config.max_seats == 3
+    rules.write_text('{"max_seats": "three"}')
+    google.move("the next day")
+    assert "max_seats: expected a whole number" in google.start(keep_in_drive=True).problem and len(google.shown) == 2
+
+
+def test_copies_to_the_drive_are_made_one_after_the_other(google):
+    google.start(keep_in_drive=True)
+    record(google.work, "ONE")
+    with contextlib.closing(Ledger(google.work)) as ledger, ThreadPoolExecutor(8) as pool:
+        assert [*pool.map(lambda _: colab.save(ledger), range(16))] == [None] * 16
+    assert questions(google.kept) == ["ONE"]
+
+
+def test_what_page_and_program_have_to_agree_on():
+    assert f"invokeFunction('{colab.CALLBACK}'" in page.HTML.read_text("utf-8")
+    assert str(colab.KEPT) == "/content/drive/MyDrive/model_senate"
 
 
 def test_what_was_recorded_before_the_drive_was_connected_is_not_lost(google, tmp_path):
@@ -5584,11 +6954,13 @@ def test_what_was_recorded_before_the_drive_was_connected_is_not_lost(google, tm
     folder.mkdir(parents=True)
     with contextlib.closing(Senate(folder / "senate.db").ledger):
         pass
-    colab.office.sitting = SimpleNamespace(done=threading.Event())
-    with pytest.raises(SenateError, match="is in session"):
-        colab.start(keep_in_drive=True)
+    assert colab.office.caution.startswith("Colab forgets this senate when the session ends.")
+    colab.office.sitting = SimpleNamespace(done=threading.Event(), stage="", outcome=None)
+    colab.start(keep_in_drive=True)
+    assert "When it has ruled, run the cell again" in colab.office.message and len(google.shown) == 2
     colab.office.sitting = None
     colab.start(keep_in_drive=True)
+    assert colab.office.caution == ""
     aside, = (file for file in folder.iterdir() if file.name != "senate.db")
     with contextlib.closing(Ledger(aside)) as copy:
         assert [session["question"] for session in copy.recent_sessions()] == ["TODAY"]
@@ -5598,7 +6970,9 @@ def test_what_was_recorded_before_the_drive_was_connected_is_not_lost(google, tm
 
 
 def test_a_drive_that_is_gone_is_reported(google, make):
-    senate = make(seats=3)
-    google.drive.write_text("a file where the drive should be")
-    with pytest.raises(SenateError, match="could not be copied to your Google Drive"):
-        colab.save(senate.ledger)
+    google.start(keep_in_drive=True)
+    shutil.rmtree(google.drive)
+    colab.office.look()
+    until(lambda: not colab.office.busy)
+    assert "could not be copied to your Google Drive" in colab.office.problem
+    assert not google.drive.exists(), "or the copies would go to a folder of the machine, and be lost with it"

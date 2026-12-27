@@ -45,7 +45,9 @@ ROUTINE_EFFORT, COURT_EFFORT = "medium", "high"
 class ProviderError(SenateError):
     """A model gave no usable answer. ``kind`` says what could help:
 
-    * ``busy``: congestion or an outage. Another model may answer, or this one later.
+    * ``busy``: congestion or an outage of this model. Another one may answer, or this one later.
+    * ``down``: its host cannot be reached, or is out of order. Its other models will probably not answer either.
+    * ``capped``: the call was not made, because it could take the costs over a cap. A cheaper model may still fit.
     * ``timeout``: no answer in time.
     * ``silent``: not a sign of life for minutes, though there would still be time.
     * ``gone``: the endpoint was withdrawn, or the account's privacy settings exclude it.
@@ -193,6 +195,17 @@ class Host:
             return f"{self.KEY} is not set. Create a key at {self.KEYS_AT}"
         return misfit(self.KEY, self._key)
 
+    def refusal(self) -> str:
+        """Why the host does not take the key, as far as it says so without a model call. Empty if the key may work."""
+        try:
+            self._present_key()
+        except ProviderError as exc:
+            return str(exc) if exc.kind == "account" else ""
+        return ""
+
+    def _present_key(self) -> Any:
+        """Make a request that costs nothing and fails with a wrong key, if the host has one."""
+
     def models(self, describe: Callable[[str], Mapping[str, Any] | None]) -> list[dict[str, Any]]:
         """What the host offers, as entries in the form of OpenRouter's catalogue."""
         raise NotImplementedError
@@ -201,7 +214,8 @@ class Host:
         """A public document of this host. The key is not needed, so it is not sent."""
         status, body, *_ = within(60, lambda: self._send("GET", url, headers or {}, None, 60))
         if status != 200:
-            raise OSError(f"HTTP {status} from {url.partition('?')[0]}")
+            raise ProviderError("gone" if status in (404, 410) else "down",
+                                f"HTTP {status} from {url.partition('?')[0]}")
         return json.loads(body) if as_json else body.decode()
 
     def open(self, calls: int) -> str:
@@ -283,7 +297,7 @@ class Host:
             raise ProviderError("silent" if patience < seconds else "timeout",
                                 f"no answer within {patience:g} s") from None
         except (OSError, http.client.HTTPException) as exc:
-            raise ProviderError("busy", f"{self.title} cannot be reached: {one_line(exc)}") from exc
+            raise ProviderError("down", f"{self.title} cannot be reached: {one_line(exc)}") from exc
         try:
             body = self._parse(raw)
         except (ValueError, RecursionError):
@@ -291,9 +305,11 @@ class Host:
         # The status proves nothing: a host that has accepted a call answers 200, and a failure arrives in the body.
         if isinstance(body, dict) and status < 400 and not body.get("error"):
             return body
-        failure = ProviderError("busy", f"{self.title} answered with HTTP {status} and no JSON object")
-        if status >= 400 or body is not None:
+        if isinstance(body, dict) or 400 <= status < 500:
             failure = self._failure(status, body if isinstance(body, dict) else None, raw)
+        else:
+            failure = ProviderError("down" if status >= 500 else "busy",
+                                    f"{self.title} answered with HTTP {status} and no JSON object")
         failure.status = status if status >= 400 else 0
         raise failure
 
@@ -312,6 +328,7 @@ class Host:
 class OpenRouter(Host):
     name, title, API = "openrouter", "OpenRouter", "https://openrouter.ai/api/v1"
     KEY, KEYS_AT = "OPENROUTER_API_KEY", "https://openrouter.ai/settings/keys"
+    CHARGED = "openrouter charged for a free model at "  # the key of a note in the ledger: the time, and what to say
 
     def models(self, describe: Any = None) -> list[dict[str, Any]]:
         """The public catalogue. It needs no key, so it gets none."""
@@ -329,10 +346,16 @@ class OpenRouter(Host):
             pass
         return None
 
+    def _present_key(self) -> int | None:
+        charged_at, _, why = self._pacer.ledger.note(self.CHARGED).partition(" ")
+        if why and self._pacer.now() - float(charged_at) < 3600:  # or every question would be charged once more
+            raise ProviderError("account", why)
+        return self.requests_left()
+
     def open(self, calls: int) -> str:
         super().open(calls)
         limit = self._config.openrouter_daily_requests
-        left, granted = limit - self._pacer.requests_today(), self.requests_left()
+        left, granted = limit - self._pacer.requests_today(), self._present_key()
         if granted is not None:
             left = min(left, granted)
         if left <= 0:
@@ -376,9 +399,12 @@ class OpenRouter(Host):
             raise self._failure(200, choice, b"")
         cost = (body.get("usage") or {}).get("cost")
         if payload["model"].endswith(":free") and isinstance(cost, (int, float)) and cost > 0:
-            raise ProviderError("account", f"OpenRouter charged ${cost:g} for {payload['model']}, which is listed as "
-                                           "free. No more calls are made in this session. See "
-                                           "https://openrouter.ai/activity and https://openrouter.ai/settings/plugins")
+            why = (f"OpenRouter charged ${cost:g} for {payload['model']}, which is listed as free. The senate makes no "
+                   "more calls to OpenRouter for an hour. See https://openrouter.ai/activity and "
+                   "https://openrouter.ai/settings/plugins")
+            with contextlib.suppress(SenateError):  # without the note, this session ends all the same
+                self._pacer.ledger.take_note(self.CHARGED, f"{self._pacer.now()!r} {why}")
+            raise ProviderError("account", why)
         return super()._read(body, payload)
 
     def _failure(self, status: int, body: Mapping[str, Any] | None, raw: bytes) -> ProviderError:
@@ -518,10 +544,21 @@ def run(argv: Sequence[str], *, seconds: float, stdin: str = "", cwd: str = "/",
     return process.returncode, output, errors
 
 
+class Leader:
+    """What the leaders have in common."""
+
+    def missing(self) -> str:
+        raise NotImplementedError
+
+    def readiness(self) -> str:
+        """For people: "ready", perhaps with what they should know, or else what is missing."""
+        return self.missing() or "ready"
+
+
 # -------------------------------------------------------------------- ChatGPT
 
 
-class ChatGPT:
+class ChatGPT(Leader):
     """ChatGPT on the user's ChatGPT plan, through the Codex CLI.
 
     Codex is a coding agent. Its read-only sandbox stops it from writing, but not from reading files or browsing, and
@@ -643,8 +680,8 @@ class ChatGPT:
 # -------------------------------------------------------------------- Gemini
 
 
-class Gemini:
-    """Gemini on the user's Google AI Pro plan: the Antigravity CLI, or ``google.colab.ai`` in a Colab notebook.
+class Gemini(Leader):
+    """Gemini on the user's Google AI plan: the Antigravity CLI, or ``google.colab.ai`` in a Colab notebook.
 
     ``agy -p`` is an agent as well, and by default it may edit files and run commands. It gets an agent file without
     tools, and rules that deny every action even if the user's own settings allow it.
@@ -923,7 +960,7 @@ class ClaudeAPI:
         return Reply(text, message.model)
 
 
-class Claude:
+class Claude(Leader):
     """Claude by the constitution's route: on the user's plan, through the API, or on the plan as long as it answers."""
 
     def __init__(self, config: ConstitutionConfig, api_key: str):
@@ -935,16 +972,24 @@ class Claude:
         reasons = [route.missing() for route in self._routes]
         return "" if "" in reasons else ". Or: ".join(reasons)
 
+    def readiness(self) -> str:
+        reasons = [route.missing() for route in self._routes]
+        if "" not in reasons:
+            return ". Or: ".join(reasons)
+        return "ready, through ANTHROPIC_API_KEY, which is billed" if reasons[0] else "ready"
+
     def complete(self, system: str, user: str, *, court: bool = False) -> Reply:
-        failure = None
+        why, failure = "", None  # why the login gave no answer, and what to raise if the key gives none either
         for route in self._routes:
-            if route.missing():
+            if missing := route.missing():
+                why = why or missing
                 continue
             try:
                 reply = route.complete(system, user, court=court)
             except ProviderError as exc:
-                failure = exc
+                failure = ProviderError(exc.kind, f"{why}. With ANTHROPIC_API_KEY: {exc}") if why else exc
+                why = why or str(exc)
                 continue
             return replace(reply, note="Claude answers through ANTHROPIC_API_KEY, which is billed, because the login "
-                                       f"gave no answer: {failure}") if failure else reply
+                                       f"gave no answer: {why}") if why else reply
         raise failure or ProviderError("account", self.missing())

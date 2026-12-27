@@ -104,6 +104,7 @@ class ConstitutionConfig:
     nvidia_spacing_seconds: float = 2.0
     vercel_spacing_seconds: float = 1.0
     vercel_cap_dollars: float = VERCEL_CREDIT  # for any 31 days. It can be lowered, but not raised
+    allow_bought_credit: bool = False  # whether the senate may use a Vercel balance that is more than the free credit
     vercel_max_cost_per_1m_tokens: float = 0.75  # so that the credit lasts; an average, as above
     model_cache_hours: float = 24.0
 

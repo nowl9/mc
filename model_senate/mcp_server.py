@@ -1,4 +1,4 @@
-"""The senate as an MCP server over stdio: ``python -m model_senate.mcp_server``.
+"""The senate as an MCP server over stdio: ``python3 -m model_senate.mcp_server``.
 
 A session takes minutes, and many MCP clients drop a tool call after one to five, whether or not it reports progress.
 So every session runs in a thread of its own. A call that would wait too long returns early, and ``senate_status``
@@ -186,7 +186,7 @@ def reserve_stdout() -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(prog="python -m model_senate.mcp_server",
+    parser = argparse.ArgumentParser(prog="python3 -m model_senate.mcp_server",
                                      description="Serve the senate to an MCP client over stdin and stdout.",
                                      parents=[shared_options(**DEFAULTS)])
     parser.add_argument("--wait", type=float, default=WAIT_SECONDS, metavar="SECONDS",

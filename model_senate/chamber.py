@@ -15,6 +15,7 @@ can still pass a bill, and the Court decides when it cannot.
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import logging
 import queue
@@ -33,7 +34,7 @@ from .config import LEADER_TITLES, LEADERS, ConstitutionConfig, Quarter, SenateE
 from .ledger import Ballot, Bill, Ledger, LedgerError, Midterms, Score, Seat, SessionRecord, Veto, stamp
 from .providers import ProviderError, Reply, clean, one_line
 from .scout import Get
-from .whip import ROUNDING, Bench, Host, ModelCard, Roster, Whip, host_of, merit_order
+from .whip import ROUNDING, Bench, Host, ModelCard, Roster, Whip, host_of, merit_order, quorum
 
 T = TypeVar("T")
 
@@ -48,6 +49,7 @@ NO_REASON = frozenset({"", "n a", "na", "none", "null", "no", "nothing", "not ap
 MAJORITY, MINORITY = (re.compile(rf"^[^\w\n]*{title}[^\w\n]*$(?:\n[=-]+[ \t]*$)?", re.IGNORECASE | re.MULTILINE)
                       for title in ("majority ruling", "minority dissent"))
 WITHHELD = "[name withheld]"
+STRIKES = 3  # how many models of one host may fail in a row because of the host, before it lends no more stand-ins
 
 log = logging.getLogger("model_senate")
 
@@ -61,13 +63,14 @@ class Floor(Protocol):
     def missing(self) -> str: ...
     def open(self, calls: Mapping[str, int]) -> tuple[dict[str, str], list[str]]: ...
     def complete(self, card: ModelCard, system: str, user: str, *, json_reply: bool = False) -> str: ...
-    def readiness(self) -> dict[str, str]: ...
+    def readiness(self, ask: bool = False) -> dict[str, str]: ...
 
 
 class Leader(Protocol):
     """A frontier model: Speaker for a quarter, justice otherwise."""
 
     def missing(self) -> str: ...
+    def readiness(self) -> str: ...
     def model(self, *, court: bool = False) -> str: ...
     def complete(self, system: str, user: str, *, court: bool = False) -> Reply: ...
 
@@ -231,7 +234,7 @@ def charge(ballot: Ballot) -> str:
 def anonymise(body: str, card: ModelCard, public: str) -> str:
     """Take the author's model id and its name out of its own text. One that the docket or the context mentions stays:
     there it is part of the answer, and gives nothing away."""
-    slug = card.model_id.split(":")[0]
+    slug = card.wire_id.split(":")[0]
     names = [rf"(?i:{re.escape(slug.split('/')[-1])})"]
     title = re.findall(r"[^\W_]+", re.sub(r"\(free\)$", "", card.name.strip()).split(": ")[-1])
     if len(title) > 2 or len(title) == 2 and not title[1].isdigit():  # "Particle" and "Particle 1" are ordinary text
@@ -277,7 +280,7 @@ class Outcome:
     framed_by: Duty | None  # None if no leader could be reached, as with the next one
     written_by: Duty | None
     senators: tuple[str, ...]
-    quorum: int  # how many seats must answer
+    quorum: int  # how many seats had to answer
     bills: tuple[Bill, ...]
     ballots: tuple[Ballot, ...]
     stand_ins: Mapping[str, str]  # senator -> the bench model that spoke for its seat
@@ -353,6 +356,7 @@ class Desk:
     bill: Bill | None = None
     ballot: Ballot | None = None
     answered: bool = True  # when it was last asked
+    asked: bool = False  # whether there was anybody who could speak for it. If not, it does not count for the quorum
     recallable: bool = True  # whether it could help to ask the senator again in this round
     gone: bool = False  # the senator's endpoint was withdrawn or is dead, so it will not answer in any round
     state: str = "waiting"  # in this stage; then working, done or silent
@@ -380,6 +384,10 @@ class Session:
         self.warnings = list(roster.warnings)
         self.absent: dict[str, str] = {}  # leaders who failed once in this session, and why
         self.closed = set(closed)
+        self.jammed: set[str] = set()  # those of them that were closed by a rate limit
+        self.strikes: dict[str, set[str]] = {}  # host -> its models that it has let down since one of them has answered
+        self.heard: set[str] = set()  # the models that have answered in this round
+        self.unheard: set[str] = set()  # those that have not, though nothing spoke against it
         self.speaker = ""
         # What the page shows, besides the desks
         self.stage = "docket"  # then bills, vote, court, ruling and done
@@ -411,6 +419,7 @@ class Session:
     def enter(self, stage: str) -> None:
         """Begin a stage in which every seat has something to do."""
         self.stage = stage
+        self.strikes.clear()
         for desk in self.desks:
             desk.state = "waiting"
 
@@ -487,51 +496,83 @@ class Session:
             self.warn(f"{LEADER_TITLES[name]} is absent: {exc}")
             return None
 
+    def unfit(self) -> set[str]:
+        """The hosts whose models are not worth a call that nobody has to make: they are closed, or seem to be down."""
+        return self.closed | {host for host, models in [*self.strikes.items()] if len(models) >= STRIKES}
+
+    def let_down(self, model_id: str, exc: ProviderError) -> None:
+        """Draw the conclusions about the host from a model's failure."""
+        host = host_of(model_id)
+        if exc.kind == "account":
+            self.closed.add(host)
+            if exc.status == 429:
+                self.jammed.add(host)
+        elif exc.kind in ("down", "capped"):
+            self.strikes.setdefault(host, set()).add(model_id)
+
     def voices(self, desk: Desk) -> Iterator[Seat]:
         """Who may speak for this desk, in order: whoever did so last, then the bench, then its senator once more."""
         if desk.answered:
             yield desk.voice
-        while stand_in := self.bench.promote(desk.senator, self.closed):
+        while stand_in := self.bench.promote(desk.senator, self.unfit()):
             yield stand_in
-        if desk.recallable and host_of(desk.senator.model_id) not in self.closed and self.bench.recall(desk.senator):
+        if desk.recallable and host_of(desk.senator.model_id) not in self.unfit() and self.bench.recall(desk.senator):
             yield desk.senator
 
     def hear(self, desk: Desk, ask: Callable[[Seat], T]) -> T | None:
         """What this desk says, or None if nobody can speak for it.
 
-        A slow model uses up the desk's time: once a call has run its full length, no one else is tried in this round.
+        A slow model uses up the desk's time: after a call that has run its full length, or two that were given up
+        halfway, no one else is tried in this round.
         """
         desk.recallable, desk.state = not desk.gone, "working"
+        halves = 0
         for seat in self.voices(desk):
-            host = host_of(seat.model_id)
-            if host in self.closed:
+            if host_of(seat.model_id) in self.closed:
                 continue
             try:
                 answer = ask(seat)
             except ProviderError as exc:
                 self.warn(f"{seat.model_id} did not answer: {exc}")
-                if exc.kind == "account":
-                    self.closed.add(host)
-                if exc.kind in ("gone", "silent", "timeout"):
-                    with contextlib.suppress(LedgerError):
-                        self.chamber.ledger.mark_silent(seat.model_id, self.chamber.now())
+                self.let_down(seat.model_id, exc)
+                halves += {"silent": 1, "timeout": 2}.get(exc.kind, 0)
+                desk.asked |= exc.kind not in ("account", "capped")
+                if exc.kind in ("silent", "timeout"):
+                    self.unheard.add(seat.model_id)
                 if exc.kind == "gone":
                     with contextlib.suppress(LedgerError):
-                        self.chamber.ledger.expire_models(host)
-                if seat == desk.senator and exc.kind not in ("busy", "timeout"):
+                        self.chamber.ledger.mark_silent(seat.model_id, self.chamber.now())
+                        self.chamber.ledger.expire_models(host_of(seat.model_id))
+                if seat == desk.senator and exc.kind not in ("busy", "down", "capped", "timeout"):
                     desk.recallable, desk.gone = False, exc.kind in ("gone", "silent")
-                if exc.kind == "timeout":
+                if halves >= 2:
                     break
             else:
+                self.strikes.pop(host_of(seat.model_id), None)
+                self.heard.add(seat.model_id)
                 if seat.model_id in self.silent:
                     with contextlib.suppress(LedgerError):
                         self.chamber.ledger.mark_silent(seat.model_id, None)
-                if seat != desk.voice:
+                if seat != desk.voice and desk.senator.model_id in self.silent and seat != desk.senator:
+                    self.warn(f"{desk.senator.model_id} did not answer the last time, so {seat.model_id} speaks for "
+                              "its seat in this session")
+                elif seat != desk.voice:
                     self.progress(f"{seat.model_id} speaks for the seat of {desk.senator.model_id} in this session")
-                desk.voice, desk.answered, desk.state = seat, True, "done"
+                desk.voice, desk.answered, desk.asked, desk.state = seat, True, True, "done"
                 return answer
         desk.answered, desk.state = False, "silent"
+        # A seat whose host cannot be used does not count for the quorum, but one that suffers from congestion does.
+        desk.asked |= host_of(desk.senator.model_id) in self.jammed
         return None
+
+    def note_silence(self) -> None:
+        """Remember which models did not answer in this round, so that the bench speaks for them the next time. If most
+        did not, the line was at fault, as when a laptop falls asleep."""
+        if len(self.unheard) <= len(self.heard):
+            with contextlib.suppress(LedgerError):
+                for model_id in self.unheard:
+                    self.chamber.ledger.mark_silent(model_id, self.chamber.now())
+        self.heard, self.unheard = set(), set()
 
     def leaderboard(self) -> list[Desk]:
         """The desks, ordered by the merit of the models that speak for them."""
@@ -551,10 +592,11 @@ class Session:
         tally = self.tally = count_votes(tuple(public), ballots, self.config.supermajority)
         ballots = aim(ballots, tally.order)
 
-        quorum = self.roster.quorum(self.config.quorum)
+        present = sum(desk.asked for desk in self.desks)
+        needed = quorum(self.config.quorum, present)
         court, decided_by, enacted = None, "nobody", None
         if public:
-            why = self.unsettled(len(public), tally, ballots, quorum)
+            why = self.unsettled(len(public), tally, ballots, present, needed)
             if why:
                 court = self.hold_court(brief, public, tally, ballots, why)
                 decided_by, enacted = self.verdict(court)
@@ -574,7 +616,7 @@ class Session:
         return Outcome(
             question=self.question, quarter=str(Quarter.of(self.now)), docket=docket, framed_by=framed_by,
             written_by=written_by,
-            speaker=LEADER_TITLES.get(self.speaker, "none"), quorum=quorum,
+            speaker=LEADER_TITLES.get(self.speaker, "none"), quorum=needed,
             senators=tuple(desk.senator.model_id for desk in self.desks),
             bills=tuple(sorted((desk.bill for desk in self.desks if desk.bill), key=lambda bill: int(bill.label[5:]))),
             ballots=tuple(ballots), tally=tally, court=court, decided_by=decided_by, decision=decision, enacted=enacted,
@@ -618,8 +660,12 @@ class Session:
             return text
 
         drafts = self.together([partial(draft, desk) for desk in self.desks])
+        self.note_silence()
         filed = [(desk, text) for desk, text in zip(self.desks, drafts, strict=True) if text]
-        numbers = self.chamber.rng.sample(range(1, len(filed) + 1), len(filed))
+        # The asker may have a Bill 1, too.
+        taken = {int(number) for number in SPELLING.findall(brief) if len(number) < 5}
+        free = [*itertools.islice((number for number in itertools.count(1) if number not in taken), len(filed))]
+        numbers = self.chamber.rng.sample(free, len(free))
         for (desk, text), number in zip(filed, numbers, strict=True):
             desk.bill = Bill(f"Bill_{number}", desk.voice.model_id, text)
 
@@ -655,16 +701,19 @@ class Session:
             others = [label for label in public if not desk.bill or label != desk.bill.label]
             self.chamber.rng.shuffle(others)
             jobs.append(partial(cast, desk, others))
-        return [ballot for ballot in self.together(jobs) if ballot]
+        ballots = self.together(jobs)
+        self.note_silence()
+        return [ballot for ballot in ballots if ballot]
 
-    def unsettled(self, filed: int, tally: Tally, ballots: Sequence[Ballot], quorum: int) -> tuple[str, ...]:
+    def unsettled(self, filed: int, tally: Tally, ballots: Sequence[Ballot], present: int,
+                  needed: int) -> tuple[str, ...]:
         """Why the floor cannot settle the matter itself. Empty if it can."""
         why = []
-        if filed < quorum:
-            why.append(f"There was no quorum: {filed} of {len(self.desks)} seats filed a bill, and {quorum} must.")
-        elif tally.ballots < quorum:
-            why.append(f"There was no quorum: {tally.ballots} of {len(self.desks)} seats cast a valid ballot, and "
-                       f"{quorum} must.")
+        if filed < needed:
+            why.append(f"There was no quorum: {filed} of {present} seats filed a bill, and {needed} must.")
+        elif tally.ballots < needed:
+            why.append(f"There was no quorum: {tally.ballots} of {present} seats cast a valid ballot, and {needed} "
+                       "must.")
         if not tally.winner:
             why.append(f"No bill won a supermajority of {self.config.supermajority:.0%}.")
         challenges = sum(ballot.challenged is not None for ballot in ballots)
@@ -714,7 +763,7 @@ class Session:
         def senator() -> Opinion | None:
             while True:
                 with lock:
-                    seat = next((seat for seat in next_in_line if host_of(seat.model_id) not in self.closed), None)
+                    seat = next((seat for seat in next_in_line if host_of(seat.model_id) not in self.unfit()), None)
                     if seat is None:
                         return None
                     self.sitting += (seat.model_id,)
@@ -724,8 +773,8 @@ class Session:
                                           partial(parse_opinion, justice=seat.model_id, reviewed=reviewed))
                 except (ProviderError, Malformed) as exc:
                     self.warn(f"{seat.model_id} left the Court: {exc}")
-                    if isinstance(exc, ProviderError) and exc.kind == "account":
-                        self.closed.add(host_of(seat.model_id))
+                    if isinstance(exc, ProviderError):
+                        self.let_down(seat.model_id, exc)
                     continue
                 return deliver(opinion)
 
@@ -758,9 +807,13 @@ class Session:
         # What only names bills that lost is no objection to the ruling, and the Speaker does not even see those bills.
         notes = [text for text in notes if not (named := LABEL.findall(text)) or enacted in named]
 
+        labels = {desk.bill.label for desk in self.desks if desk.bill}
+
         def plain(text: str) -> str:
             """The reader has not seen the labels."""
             def words(match: re.Match) -> str:
+                if match[0] not in labels:  # it is the asker's own
+                    return match[0]
                 said = "this answer" if match[0] == enacted else "another answer"
                 before = text[:match.start()].rstrip(" \t*_>-(\"'")
                 return said if before and before[-1] not in ".!?\n" else said.capitalize()
@@ -828,7 +881,7 @@ class Chamber:
 
         self.ledger.pocket_sign(now, self.window, new_query=self.config.pocket_sign_on_next_query)
         midterms = None
-        if self.ledger.midterms_due(Quarter.of(now)):
+        if self.ledger.midterms_due(Quarter.of(now)) and not self.whip.absent():
             midterms, scouted = self.whip.hold_midterms(now, progress=progress)
             roster = replace(self.whip.convene(now), warnings=scouted.warnings)
         session = self.session = Session(self, roster, question, context, now, progress, closed)
@@ -875,10 +928,12 @@ class Chamber:
         """Hold this quarter's midterms now. None if they were already held and ``again`` is not set."""
         now = self.now()
         self.ledger.pocket_sign(now, self.window)
-        return self.whip.hold_midterms(now, again=again)[0]
+        held, roster = self.whip.hold_midterms(now, again=again)
+        return replace(held, warnings=roster.warnings) if held else None
 
-    def status(self) -> dict[str, Any]:
-        """How the senate stands, as plain JSON. Reads the ledger and this machine, and calls no model."""
+    def status(self, *, ask: bool = False) -> dict[str, Any]:
+        """How the senate stands, as plain JSON. Reads the ledger and this machine, and calls no model. With ``ask``,
+        the senators' hosts are asked whether they take the keys."""
         now = self.now()
         self.ledger.pocket_sign(now, self.window)
         quarter, scores, seats = Quarter.of(now), self.ledger.scores(), self.ledger.seats()
@@ -889,8 +944,8 @@ class Chamber:
         return {
             "quarter": str(quarter),
             "speaker": LEADER_TITLES[self.config.speaker_for(quarter)],
-            "leaders": {LEADER_TITLES[name]: self.leaders[name].missing() or "ready" for name in LEADERS},
-            "hosts": self.floor.readiness(),
+            "leaders": {LEADER_TITLES[name]: self.leaders[name].readiness() for name in LEADERS},
+            "hosts": self.floor.readiness(ask),
             "senators": [asdict(scores.get(seat.model_id, Score(seat.model_id))) for seat in active],
             "bench": [seat.model_id for seat in seats if seat.status == "bench"],
             "unfinished_sessions": [{**session, "question": one_line(session["question"])}
@@ -900,8 +955,8 @@ class Chamber:
                                "next_question_signs_it": self.config.pocket_sign_on_next_query}
                               for bill in self.ledger.pending_bills()],
             "last_session": latest,
-            "earlier_sessions": [{name: value for name, value in session.items() if name not in ("ruling", "dissent")}
-                                 for session in earlier],
+            "earlier_sessions": [{name: value for name, value in session.items() if name not in (
+                "ruling", "dissent", "decision", "warnings", "written_by", "floor_vote")} for session in earlier],
             "last_midterms": asdict(last) if last else None,
             "midterms_due": self.ledger.midterms_due(quarter),
             "next_quarter": stamp(quarter.next_start()),

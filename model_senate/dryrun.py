@@ -21,7 +21,7 @@ from .chamber import Chamber
 from .config import LEADERS, ConstitutionConfig
 from .hosts import Floor, Nvidia, Vercel
 from .ledger import OPENROUTER, Ledger
-from .providers import OpenRouter, Reply
+from .providers import Leader, OpenRouter, Reply
 from .whip import host_of
 
 SEATS = 7  # fewer than there are families, so that the bench has candidates for the midterms
@@ -210,7 +210,7 @@ def opinion(user: str, *, sound: bool) -> dict[str, str]:
 
 
 @dataclass
-class ScriptedLeader:
+class ScriptedLeader(Leader):
     name: str
 
     def missing(self) -> str:

@@ -19,7 +19,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Collection, Iterable, Mapping, Protocol, Sequence
 
 from .config import HOSTS, ConstitutionConfig, Quarter, SenateError
-from .ledger import OPENROUTER, Ledger, Midterms, Score, Seat, Swap
+from .ledger import OPENROUTER, Ledger, Midterms, Score, Seat, Swap, stamp
 from .scout import TITLES, Get, Scout, Standing, key, read
 
 SPECIALIST_WORDS = frozenset(
@@ -32,15 +32,25 @@ HEAVY_BILLIONS, LIGHT_BILLIONS = 200, 15
 
 # What the package reads from a catalogue entry. The rest (descriptions, benchmarks) is not cached.
 CATALOGUE_FIELDS = ("id", "name", "created", "context_length", "architecture", "pricing", "top_provider",
-                    "supported_parameters", "alias_target", "expiration_date", "endpoints", "overloaded")
+                    "supported_parameters", "alias_target", "expiration_date", "endpoints", "overloaded", "unlisted")
 CHAT_ENDPOINT = "/api/v1/chat/completions"
 ROUNDING = 1e-9  # 0.56 * 25 must count as 14, but is a little more in floating point
 CLEARLY_BETTER = 0.01  # how much higher the scout's score of a lab's other model must be, to take over the lab's seat
 FREE, CREDIT, PAID = range(3)
+UNLISTED = "neither OpenRouter nor Arena lists it, so it may be made for something else than answering questions"
+
+# Notes in the ledger
+SEEN_HOSTS = "hosts that have taken part"
+UNREAD = "unread ranking "  # and its name: when it could not be read
 
 
 class WhipError(SenateError):
     """No senate can be seated."""
+
+
+def series(names: Iterable[str]) -> str:
+    *most, last = names
+    return f"{', '.join(most)} and {last}" if most else last
 
 
 def host_of(model_id: str) -> str:
@@ -121,9 +131,10 @@ class Roster:
     def bench(self) -> list[Seat]:
         return self.by_status("bench")
 
-    def quorum(self, share: float) -> int:
-        """How many seats have to take part before the floor may pass a bill."""
-        return math.ceil(share * len(self.active) - ROUNDING)
+
+def quorum(share: float, seats: int) -> int:
+    """How many of these seats have to take part before the floor may pass a bill."""
+    return math.ceil(share * seats - ROUNDING)
 
 
 class Host(Protocol):
@@ -131,6 +142,7 @@ class Host(Protocol):
 
     name: str
     title: str
+    KEY: str
 
     def missing(self) -> str: ...
     def models(self) -> list[dict[str, Any]]: ...
@@ -166,6 +178,8 @@ def screen(entry: Mapping[str, Any], config: ConstitutionConfig, today: date) ->
     org = org_of(model_id, config.org_aliases)
     if org in config.excluded_prefixes:
         return f"{org} is excluded from the floor"
+    if entry.get("unlisted"):
+        return UNLISTED
     if model_id.startswith("~") or entry.get("alias_target"):
         target = (entry.get("alias_target") or {}).get("slug", "another model")
         return f"an alias of {target}"
@@ -305,6 +319,7 @@ class Bench:
 
     def __init__(self, roster: Roster, silent: Collection[str] = ()):
         self._waiting = sorted(roster.bench, key=lambda seat: seat.model_id in silent)
+        self._doubtful = {*silent, *(card.model_id for card in roster.cards.values() if card.overloaded)}
         self._voices = {seat.model_id: seat.org for seat in roster.active}  # senator -> the family now in its seat
         self._lock = threading.Lock()
 
@@ -313,10 +328,14 @@ class Bench:
 
     def promote(self, senator: Seat, closed: Collection[str] = ()) -> Seat | None:
         """The next stand-in for this senator's seat that leaves one voice per family, or None. The same model at
-        another host comes first. Hosts that are ``closed`` have no stand-ins."""
+        another host comes first, unless it will probably not answer there. Hosts that are ``closed`` have no
+        stand-ins."""
+        def twin(seat: Seat) -> bool:
+            return key(seat.model_id) == key(senator.model_id) and seat.model_id not in self._doubtful
+
         with self._lock:
             others = self._others(senator)
-            for stand_in in sorted(self._waiting, key=lambda seat: key(seat.model_id) != key(senator.model_id)):
+            for stand_in in sorted(self._waiting, key=twin, reverse=True):
                 if stand_in.org not in others and host_of(stand_in.model_id) not in closed:
                     self._waiting.remove(stand_in)
                     self._voices[senator.model_id] = stand_in.org
@@ -386,7 +405,7 @@ class Whip:
     # ---- the rankings
 
     def scout(self, now: datetime) -> list[str]:
-        """Read the rankings that count. One that cannot be read stays as it was. Returns the warnings."""
+        """Read the rankings that count. One that cannot be read stays as it was, date and all. Returns the warnings."""
         def look(source: str) -> list[str] | Exception:
             try:
                 return read(source, self._get)
@@ -401,18 +420,23 @@ class Whip:
         known, warnings = self.ledger.rankings(), []
         for source, result in found.items():
             if isinstance(result, Exception):
-                last, _ = known.get(source, ([], now))
-                warnings.append(f"The ranking of {TITLES[source]} cannot be read, so "
-                                + ("the last one counts" if last else "it does not count") + f": {result}")
-                result = last
-            self.ledger.cache_ranking(source, result, now)
+                self.ledger.take_note(UNREAD + source, stamp(now))
+                last = f"the one of {known[source][1]:%Y-%m-%d} counts" if source in known else "it does not count"
+                warnings.append(f"The ranking of {TITLES[source]} cannot be read, so {last}: {result}")
+            else:
+                self.ledger.take_note(UNREAD + source, "")
+                self.ledger.cache_ranking(source, result, now)
         return warnings
 
     def _rankings_missing(self, now: datetime) -> bool:
-        """Whether a ranking has never been read. After a failure, that is worth another try a day later."""
+        """Whether there is a ranking to read. One that could not be read is worth another try a day later."""
         known = self.ledger.rankings()
-        return any(source not in known or not known[source][0] and now - known[source][1] >= timedelta(days=1)
-                   for source, weight in self.config.ranking_weights.items() if weight and self._get)
+
+        def missing(source: str) -> bool:
+            failed_at = self.ledger.note(UNREAD + source)
+            return now - datetime.fromisoformat(failed_at) >= timedelta(days=1) if failed_at else source not in known
+
+        return any(missing(source) for source, weight in self.config.ranking_weights.items() if weight and self._get)
 
     # ---- the catalogues
 
@@ -448,7 +472,7 @@ class Whip:
             progress("The whip looks up which models can be had, and how they rank")
         warnings = self.scout(now) if refresh or self._rankings_missing(now) else []
         weights = self.config.ranking_weights
-        rankings = {source: found for source, found in self.ledger.rankings().items() if found[0] and weights[source]}
+        rankings = {source: found for source, found in self.ledger.rankings().items() if weights[source]}
         scout = Scout({source: names for source, (names, _) in rankings.items()}, weights)
         public, fetched_at, warning = self.catalogue(self._router, now, self._router.models, refresh=refresh)
         warnings += [warning] if warning else []
@@ -467,11 +491,13 @@ class Whip:
             except WhipError as exc:
                 return [], str(exc)
 
+        present = {self._router.name} if entries and not self._router.missing() else set()  # whose models can be called
         if others:
             with ThreadPoolExecutor(len(others)) as pool:
-                for found, warning in pool.map(offers, others):
+                for host, (found, warning) in zip(others, pool.map(offers, others), strict=True):
                     entries += found
                     warnings += [warning] if warning else []
+                    present |= {host.name} if found else set()
 
         cards, excluded = [], []
         for entry in entries:
@@ -481,23 +507,47 @@ class Whip:
                 verdict = f"its catalogue entry cannot be read: {exc}"
             if isinstance(verdict, ModelCard):
                 cards.append(replace(verdict, standing=scout.standing(verdict.model_id)))
-            elif is_candidate(entry["id"], self.config):
+            elif verdict == UNLISTED or is_candidate(entry["id"], self.config):
                 excluded.append((entry["id"], verdict))
         ranked = rank(cards, self.config.hosts)
+        seen = set(self.ledger.note(SEEN_HOSTS).split())
 
         def fit(current: list[Seat]) -> list[Seat]:
-            last = self.ledger.last_midterms()
+            last, scores = self.ledger.last_midterms(), self.ledger.scores()
             sitting_out = {swap.unseated for swap in last.swaps if swap.why == "merit"} if last else set()
-            return apportion(ranked, merit_order(current, self.ledger.scores()), self.config.max_seats, sitting_out)
+            if not self.ledger.has_sat():  # so nobody has a seat to lose, and today's best found the senate
+                current = []
+            elif present - seen:  # a new host's models are in the running too, so only merit protects a seat
+                current = [seat for seat in current if seat.model_id in scores and scores[seat.model_id].score > 0]
+            return apportion(ranked, merit_order(current, scores), self.config.max_seats, sitting_out)
 
-        seats = self.ledger.update_seats(fit)
+        if absent := self.absent():
+            seats = fit(self.ledger.seats())  # for this process alone. The next one may have all keys
+            warnings.append(absent)
+        else:
+            seats = self.ledger.update_seats(fit)
+            if present - seen:
+                self.ledger.take_note(SEEN_HOSTS, " ".join(sorted(present | seen)))
         return Roster(tuple(seats), {card.model_id: card for card in ranked}, tuple(sorted(excluded)), fetched_at,
                       tuple(warnings), {source: read_at for source, (_, read_at) in rankings.items()})
+
+    def absent(self) -> str:
+        """What to tell the user if senators of a host hold seats, but this process does not have the host's key. Their
+        seats are theirs all the same, because another program may have it. Empty if every key is there."""
+        seated = {host_of(seat.model_id) for seat in self.ledger.seats() if seat.status == "active"}
+        away = [host for host in self._hosts.values() if host.name in seated and host.missing()]
+        if not away or not self.ledger.has_sat():
+            return ""
+        return (f"{series(host.title for host in away)} {'holds' if len(away) == 1 else 'hold'} seats in this senate, "
+                f"but {series(host.KEY for host in away)} cannot be used here. Others sit in for now, and the midterms "
+                "wait. To give up a host for good, take it out of the rule hosts.")
 
     def hold_midterms(self, now: datetime, *, again: bool = False,
                       progress: Callable[[str], None] = lambda message: None) -> tuple[Midterms | None, Roster]:
         """Hold this quarter's midterms, for which the scout looks up the best models that can be had now. None if they
         were already held and ``again`` is not set. The roster is the one before, with the scout's warnings."""
+        if absent := self.absent():
+            raise WhipError(absent)
         quarter = Quarter.of(now)
         due = again or not self.ledger.held_in(quarter)
         roster = self.convene(now, refresh=due, progress=progress)
@@ -506,10 +556,10 @@ class Whip:
         standings = {model_id: card.standing for model_id, card in roster.cards.items()}
 
         def vote(seats: list[Seat], scores: dict[str, Score]) -> tuple[list[Seat], list[Swap]]:
-            last, senate = self.ledger.last_midterms(), self.ledger.last_senate()
+            last, have_sat = self.ledger.last_midterms(), self.ledger.have_sat()
             if last and last.quarter != str(quarter):  # those who lost a seat then have sat out their term
                 seats = [replace(seat, status="bench") if seat.status == "unseated" else seat for seat in seats]
-            newcomers = {seat.model_id for seat in seats} - senate if senate else ()
+            newcomers = {seat.model_id for seat in seats} - have_sat if have_sat else ()
             seats, swaps = elect(seats, scores, self.config.midterm_seats, newcomers, standings)
             if self.config.midterm_successions:
                 seats, successions = succeed(seats, scores, standings)

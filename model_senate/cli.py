@@ -1,8 +1,8 @@
 """The senate on the command line.
 
-    python -m model_senate.cli ask "Which of these two designs should we build?" --context-file designs.md
-    python -m model_senate.cli veto 12 "It ignores the budget"
-    python -m model_senate.cli status | roster | midterms
+    python3 -m model_senate.cli ask "Which of these two designs should we build?" --context-file designs.md
+    python3 -m model_senate.cli veto 12 "It ignores the budget"
+    python3 -m model_senate.cli status | roster | midterms
 
 Add ``--dry-run`` to any of them to see the procedure with scripted models.
 """
@@ -117,15 +117,16 @@ def veto_text(result: Mapping[str, Any]) -> str:
 def midterms_text(held: Mapping[str, Any] | None) -> str:
     if held is None:
         return "This quarter's midterms were already held."
+    told = "".join(f"\n{warning}" for warning in held.get("warnings", ()))
     if not held["swaps"]:
         return (f"Midterms of {held['quarter']}: every senator keeps its seat. A senator can only lose it to a model "
-                "from the bench whose family has no other seat, and not if it joined after the latest session.")
+                "from the bench whose family has no other seat, and not if it joined after the latest session.") + told
     reasons = {"merit": "least merit", "succession": "its lab has a better one"}
     rows = [("lost its seat", "merit", "why", "gained it", "its rankings"),
             *((swap["unseated"], swap["score"], reasons[swap["why"]], swap["seated"], swap["standing"])
               for swap in held["swaps"])]
     known = any(swap["standing"] for swap in held["swaps"])
-    return f"Midterms of {held['quarter']}\n" + table([row if known else row[:-1] for row in rows], right=(1,))
+    return f"Midterms of {held['quarter']}\n" + table([row if known else row[:-1] for row in rows], right=(1,)) + told
 
 
 def roster_json(roster: Roster) -> dict[str, Any]:
@@ -250,19 +251,22 @@ def execute(options: argparse.Namespace) -> tuple[dict[str, Any], str, int]:
         result = asdict(chamber.veto(options.bill_id, options.reason))
         return result, veto_text(result), 0
     if options.command == "status":
-        result = chamber.status()
+        result = chamber.status(ask=True)
         return result, status_text(result), 0
     if options.command == "roster":
         result = roster_json(chamber.roster(refresh=options.refresh))
         return result, roster_text(result), 0
     held = chamber.midterms(again=options.force)
     result = asdict(held) if held else None
-    note = midterms_text(result) + ("" if held else " Add --force to hold them again.")
+    note = midterms_text(result)
+    if held is None or held.warnings:
+        note += " Add --force to hold them again." if held is None else \
+            "\nTo hold them once more when all of it can be read, add --force."
     return {"midterms": result, "note": note}, note, 0
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="python -m model_senate.cli",
+    parser = argparse.ArgumentParser(prog="python3 -m model_senate.cli",
                                      description="Put a question to a senate of AI models from competing labs.",
                                      parents=[shared_options(json=False, **DEFAULTS)])
     output = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)

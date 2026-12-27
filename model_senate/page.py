@@ -1,4 +1,4 @@
-"""The senate as a page that shows who is who: ``python -m model_senate.page``, or ``senate.ipynb`` in Google Colab.
+"""The senate as a page that shows who is who: ``python3 -m model_senate.page``, or ``senate.ipynb`` in Google Colab.
 
 The page has a seat for each model, in the colour of its chamber, and a desk with the rulings that the user can still
 veto. It asks Python for the state about once a second. Python answers at once, because whatever takes time runs in a
@@ -16,6 +16,7 @@ import os
 import re
 import secrets
 import sys
+import tempfile
 import threading
 import webbrowser
 from dataclasses import asdict
@@ -26,7 +27,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .chamber import LABEL, Chamber, Desk, Session, Sitting
 from .cli import DEFAULTS, midterms_text, open_chamber, price, roster_json, shared_options
-from .config import LEADER_TITLES, LEADERS, SenateError
+from .config import LEADER_TITLES, LEADERS, SenateError, load_constitution
 from .hosts import CLASSES
 from .ledger import Score, stamp
 from .providers import die_with_children
@@ -84,6 +85,29 @@ class Directory:
 
         return re.sub(r"[\w.-]+/[\w.-]+(?:[:@]\w+)?", name, text)
 
+    def votes(self, rows: Sequence[Mapping[str, Any]], winner: str | None) -> list[dict[str, Any]]:
+        return [{"name": self.face(row["author"])["name"], "points": row["points"],
+                 "first_choices": row["first_choices"], "won": row["author"] == winner} for row in rows]
+
+    def told(self, texts: Sequence[str], decision: str, plainer: Mapping[str, str]) -> list[str]:
+        """What the user was told about a ruling. The decision has a place of its own on the page."""
+        return [self.spell_out(plainer.get(text, text)) for text in texts if text != decision]
+
+
+def midterms_in_words(held: Mapping[str, Any] | None, who: Directory) -> str:
+    """The table of the command line needs more room than the page has."""
+    if not held or not held["swaps"]:
+        return midterms_text(held)
+    why = {"merit": "had the least merit", "succession": "gives way to the better model of its own lab"}
+
+    def name(model_id: str) -> str:
+        face = who.face(model_id)
+        return f"{face['name']} ({face['lab']})"
+
+    return "\n".join([f"Midterms of {held['quarter']}", *(
+        f"{name(swap['seated'])} takes the seat of {name(swap['unseated'])}, which {why[swap['why']]}."
+        for swap in held["swaps"]), *held.get("warnings", ())])
+
 
 def scene(session: Session, who: Directory) -> dict[str, Any]:
     """A session as it stands."""
@@ -100,9 +124,12 @@ def scene(session: Session, who: Directory) -> dict[str, Any]:
     def seat(desk: Desk) -> dict[str, Any]:
         ballot, label = desk.ballot, desk.bill.label if desk.bill else None
         counted = tally is not None and label in tally.points
+        # A seat shows whose answer it holds. Another model may have cast its vote, if that one did not answer again.
+        voice = desk.bill.author if desk.bill else desk.voice.model_id
         return {
             **who.face(desk.senator.model_id), "state": desk.state, "bill": desk.draft,
-            "voice": who.face(desk.voice.model_id) if desk.voice != desk.senator else None,
+            "voice": who.face(voice) if voice != desk.senator.model_id else None,
+            "voter": who.face(ballot.senator)["name"] if ballot and ballot.senator != voice else "",
             "points": tally.points[label] if counted else None,
             "first_choices": tally.first_choices[label] if counted else None,
             "won": label is not None and label == session.enacted,
@@ -140,16 +167,18 @@ class Setup:
     PARTS = {
         "OpenRouter": "Free models from many labs. This key alone is enough to start.",
         "NVIDIA": "More free models, meant for testing. NVIDIA may use what you write and forbids personal data.",
-        "Vercel": "More models on a free credit of $5 a month, which the senate never exceeds. Vercel wants a payment "
-                  "card on file, so leave auto-reload off.",
+        "Vercel": "More models on a free credit of $5 a month. The senate stops before that is used up, and does not "
+                  "touch credit that you have bought. Vercel wants a payment card on file, so leave auto-reload off.",
         "ChatGPT": "OpenAI's leader, on your ChatGPT plan.",
         "Claude": "Anthropic's leader, on your Claude plan.",
         "Gemini": "Google's leader, on your Google AI plan.",
     }
     KEYS = {host.title: (host.KEY, host.KEYS_AT) for host in CLASSES.values()}
-    KEEPING = "A key that you enter here is used until this program ends. To keep it, set the variable in your shell."
+    KEEPING = ("A key that you enter here is used until this program ends. To keep it, add a line such as "
+               "export OPENROUTER_API_KEY=... to the file ~/.profile, or ~/.zprofile on a Mac.")
     LOG = "The window in which this program runs says more."
     CONNECTS: frozenset[str] = frozenset()  # the parts that a button can set up
+    NOTEBOOK = "https://colab.research.google.com/github/nowl9/mc/blob/main/model_senate/senate.ipynb"
 
     def __init__(self) -> None:
         self.connecting: set[str] = set()
@@ -167,10 +196,19 @@ class Setup:
 
     def advice(self, name: str, state: str) -> str:
         """What the user has to do. Without a key, the field for it says enough."""
-        return state if name not in self.KEYS or os.environ.get(self.KEYS[name][0]) else ""
+        variable, _ = self.KEYS.get(name, ("", ""))
+        if variable and not os.environ.get(variable):
+            return ""
+        if variable and state.startswith(f"{variable} is not set"):  # it was, when the session began
+            return "The senate uses this key from the next question on"
+        return state
 
     def refresh(self) -> None:
         """Look for keys that have been added since."""
+
+    def wanted(self) -> list[str]:
+        """The parts that can be connected now without the user."""
+        return []
 
     def connect(self, name: str) -> None:
         """Do what the button says. This may take as long as it wants."""
@@ -190,20 +228,25 @@ class Office:
     LOOKING = "Looking up the models, and what is ready to use"
 
     def __init__(self, live: Callable[[], Chamber], demo: Callable[[], Chamber], setup: Setup | None = None,
-                 after: Callable[[], None] = lambda: None):
+                 after: Callable[[], None] = lambda: None, rules: Callable[[], Any] = lambda: None):
         self._open = {False: live, True: demo}
+        self._rules = rules  # reads the constitution
         self.setup = setup or Setup()
         self._after = after  # called when the ledger has changed
         self._lock = threading.RLock()
         self.is_demo = False
         self.chamber: Chamber | None = None
+        self._opened_by: Any = None  # the rules with which it was opened
+        self._stale = False  # whether it has to be opened again as soon as its session has ended
         self.sitting: Sitting | None = None
         self._ticket = ""  # of the latest question, so that one click cannot start two sessions
         self._earlier: Session | None = None  # the chamber's session before the latest question
+        self._overtaken: Session | None = None  # the one after which midterms were held
         self.busy = ""  # what a thread is doing now, besides a session
         self._jobs: list[tuple[str, Callable[[], None], bool]] = []  # that one and those that wait for it
         self.problem = ""
         self.message = ""
+        self.caution = ""  # what the user should know all the time
         self.status: dict[str, Any] | None = None
         self.roster: Roster | None = None
         self.models: dict[str, str] = {}  # leader -> the model that it will probably answer with
@@ -222,21 +265,34 @@ class Office:
             self.problem = f"Unexpected {type(exc).__name__}. {self.setup.LOG}"
         return self.state()
 
+    def file(self) -> bytes:
+        """The ledger, to take it along to another computer."""
+        with tempfile.TemporaryDirectory(prefix="senate-") as folder:
+            copy = Path(folder, "senate.db")
+            self._chamber().ledger.copy_to(copy)
+            return copy.read_bytes()
+
     # ---- the calls
 
     def state(self, version: str = "") -> dict[str, Any]:
         """Everything that the page shows, or only the version if nothing has changed since that one."""
-        now = self.chamber.now() if self.chamber else None
-        view = self.view(now)
+        chamber = self.chamber  # looked up once, because a thread can replace it at any moment
+        now = chamber.now() if chamber else None
+        view = self.view(chamber, now)
         latest = hashlib.sha256(json.dumps(view, sort_keys=True).encode()).hexdigest()[:16]
-        session = self._session()
-        seconds = (now - session.now).total_seconds() if session and self._deliberating() else 0
+        session = self._session(chamber)
+        seconds = (now - session.now).total_seconds() if session and view["in_session"] else 0
         return {"version": latest, "seconds": int(seconds), "now": stamp(now) if now else "",
                 **({} if latest == version else {"view": view})}
 
     def look(self) -> None:
         """Look for new keys and logins, and at who sits in the senate."""
-        self._work(self.LOOKING, self.setup.refresh, reopen=True)
+        def refresh() -> None:
+            self.setup.refresh()
+            for name in self.setup.wanted():
+                self._connect(name)
+
+        self._work(self.LOOKING, refresh, reopen=True)
 
     def ask(self, ticket: str, question: str, context: str = "") -> None:
         with self._lock:
@@ -244,6 +300,8 @@ class Office:
                 return
             if self._deliberating():
                 raise SenateError("The senate is still in session. Wait for its ruling, or it is lost.")
+            if self._stale or self._rules() != self._opened_by:  # the user has changed the constitution
+                self._reopen()
             chamber = self._chamber()
             if not question.strip():
                 raise SenateError("There is no question yet.")
@@ -254,19 +312,22 @@ class Office:
             threading.Thread(target=self._conclude, args=(self.sitting,), daemon=True).start()
 
     def veto(self, bill_id: int, reason: str) -> None:
-        def cast() -> None:
-            veto = self._chamber().veto(int(bill_id), reason)
-            who = Directory(self.roster)
-            moved = [(who.face(change.senator)["name"], change.after - change.before) for change in veto.changes]
-            self.message = "Your veto is recorded. Merit: " + ", ".join(
-                f"{name} {'+' if points > 0 else '\u2212'}{abs(points)}" for name, points in moved if points)
+        """At once: while it waited for a look at the model lists, the next question could sign the ruling."""
+        veto = self._chamber().veto(int(bill_id), str(reason))
+        who = Directory(self.roster)
+        moved = [(who.face(change.senator)["name"], change.after - change.before) for change in veto.changes]
+        self._work("Counting the merit", lambda: None)
+        self.message = "Your veto is recorded. Merit: " + ", ".join(
+            f"{name} {'+' if points > 0 else '\u2212'}{abs(points)}" for name, points in moved if points)
 
-        self._work("Recording your veto", cast)
-
-    def midterms(self) -> None:
+    def midterms(self, again: bool = False) -> None:
         def hold() -> None:
-            held = self._chamber().midterms()
-            self.message = midterms_text(asdict(held) if held else None)
+            chamber = self._chamber()
+            held = chamber.midterms(again=bool(again))
+            self.roster = chamber.roster()
+            with self._lock:  # from now on the page shows the new senate, but not in the middle of a session
+                self._overtaken = None if self._deliberating() else chamber.session
+            self.message = midterms_in_words(asdict(held) if held else None, Directory(self.roster))
 
         self._work("The midterms: reading the rankings and the model lists", hold)
 
@@ -283,16 +344,23 @@ class Office:
             raise SenateError(f"The senate uses no key called {name!r}")
         os.environ[name] = str(value).strip()
         self._work(self.LOOKING, lambda: None, reopen=True)
+        if self._deliberating():
+            self.message = "The senate uses the new key from the next question on."
 
     def connect(self, name: str) -> None:
-        """The user may need minutes for a login. So it does not keep the rest of the page waiting."""
         if name not in self.setup.CONNECTS:
             raise SenateError(f"There is no button for {name!r}")
+        self.problem = ""
+        self._connect(name)
+
+    # ---- behind them
+
+    def _connect(self, name: str) -> None:
+        """The user may need minutes for a login. So it does not keep the rest of the page waiting."""
         with self._lock:
             if name in self.setup.connecting:
                 return
             self.setup.connecting.add(name)
-            self.problem = ""
 
         def run() -> None:
             try:
@@ -309,22 +377,39 @@ class Office:
 
         threading.Thread(target=run, daemon=True).start()
 
-    # ---- behind them
+    def _new_chamber(self) -> Chamber:
+        self._opened_by = self._rules()
+        return self._open[self.is_demo]()
 
     def _chamber(self) -> Chamber:
         with self._lock:
             if self.chamber is None:
-                self.chamber = self._open[self.is_demo]()
+                self.chamber = self._new_chamber()
             return self.chamber
+
+    def _reopen(self) -> None:
+        """Open the senate again, with today's keys and rules, but not before a session that is under way has ended.
+        The page never sees a gap between the two, and goes on showing the latest session."""
+        with self._lock:
+            self._stale = self._deliberating()
+            if self._stale:
+                return
+            session = self.chamber.session if self.chamber and self.sitting else None
+            try:
+                chamber = self._new_chamber()
+            except BaseException:
+                self.chamber = None  # or a demo could go on in the real senate
+                raise
+            chamber.session = session or chamber.session
+            self.chamber = chamber
 
     def _deliberating(self) -> bool:
         return self.sitting is not None and not self.sitting.done.is_set()
 
-    def _session(self) -> Session | None:
+    def _session(self, chamber: Chamber | None) -> Session | None:
         """The session on the page. None as long as the latest question has none yet."""
-        if self.sitting is None or self.chamber is None or self.chamber.session is self._earlier:
-            return None
-        return self.chamber.session
+        session = chamber.session if chamber and self.sitting else None
+        return None if session is self._earlier else session
 
     def _work(self, doing: str, work: Callable[[], None], *, reopen: bool = False) -> None:
         """Do something in a thread, after what is being done already, and look how the senate stands afterwards."""
@@ -339,9 +424,8 @@ class Office:
         while self._jobs:
             self.busy, work, reopen = self._jobs[0]
             self._attempt(work)
-            with self._lock:
-                if reopen and not self._deliberating():
-                    self.chamber = None  # so that it is opened again with today's keys and rules
+            if reopen:
+                self._attempt(self._reopen)
             if len(self._jobs) == 1:
                 self._attempt(self._survey)
             with self._lock:
@@ -361,16 +445,16 @@ class Office:
 
     def _survey(self) -> None:
         chamber = self._chamber()
-        status = chamber.status()
+        status = chamber.status(ask=True)
         for name in LEADERS:
             self.models[LEADER_TITLES[name]] = ""
-            if status["leaders"][LEADER_TITLES[name]] == "ready":
+            if status["leaders"][LEADER_TITLES[name]].startswith("ready"):
                 with contextlib.suppress(Exception):  # it is only a name
                     self.models[LEADER_TITLES[name]] = chamber.leaders[name].model()
         self.status = status  # shown at once: the model lists can take a while
         try:
             self.roster = chamber.roster()
-            self.status = chamber.status()
+            self.status = {**chamber.status(), "hosts": status["hosts"]}
         finally:
             if not self.is_demo:
                 self._after()
@@ -378,47 +462,64 @@ class Office:
     def _conclude(self, sitting: Sitting) -> None:
         """Bring the page up to date when a session has ended."""
         sitting.done.wait()
+        if sitting.error:
+            self.problem = sitting.error
+        if self._stale:
+            self._attempt(self._reopen)
         self._attempt(self._survey)
 
     # ---- the view
 
-    def view(self, now: datetime | None) -> dict[str, Any]:
-        status, session, sitting = self.status, self._session(), self.sitting
-        who = Directory(self.roster, {row["senator"]: Score(**row) for row in status["senators"]} if status else {})
-        states = {**status["hosts"], **status["leaders"]} if status else {}
-        rulings = self._rulings(who, now)
+    def view(self, chamber: Chamber | None, now: datetime | None) -> dict[str, Any]:
+        # Each is looked up once, because a thread can change it, and ``busy`` first: when it is empty, the rest is
+        # final.
+        busy, status, roster, sitting = self.busy, self.status, self.roster, self.sitting
+        session, deliberating = self._session(chamber), sitting is not None and not sitting.done.is_set()
+        who = Directory(roster, {row["senator"]: Score(**row) for row in status["senators"]} if status else {})
+        setup = self.setup.rows({**status["hosts"], **status["leaders"]} if status else {})
+        leaders = [row for row in setup if row["name"] in LABS]
+        plainer = {f"{row['name']} is absent: {status['leaders'][row['name']]}":
+                   f"{row['name']} is not set up yet. {row['state'][:1].upper()}{row['state'][1:]}"
+                   for row in leaders if not row["ready"]}
+        last = status["last_midterms"] if status else None
         return {
-            "demo": self.is_demo, "busy": self.busy, "problem": self.problem or (sitting.error if sitting else ""),
-            "message": self.message, "in_session": self._deliberating(),
-            "stage": sitting.stage if self._deliberating() else "",
+            "demo": self.is_demo, "busy": busy, "problem": self.problem, "message": self.message,
+            "caution": "" if self.is_demo else self.caution,
+            "in_session": deliberating, "stage": sitting.stage if deliberating else "",
             "quarter": status["quarter"] if status else "", "next_quarter": status["next_quarter"] if status else "",
-            "leaders": [{"name": name, "lab": LABS[name], "model": self.models.get(name, ""), "state": states[name],
-                         "ready": states[name] == "ready", "speaker": name == status["speaker"]}
-                        for name in map(LEADER_TITLES.get, LEADERS)] if status else [],
-            "setup": self.setup.rows(states), "keeping": self.setup.KEEPING,
-            "veto_hours": self.chamber.config.pocket_sign_hours if self.chamber else 0,
-            "question_signs": bool(self.chamber and self.chamber.config.pocket_sign_on_next_query),
-            "rulings": rulings, "latest": self._latest(sitting, who),
-            "senate": self._senate(self.roster, who), "session": scene(session, who) if session else None}
+            "midterms_due": bool(status and status["midterms_due"]),
+            "midterms_held": last["held_at"] if last and last["quarter"] == status["quarter"] else "",
+            "leaders": [{"name": row["name"], "lab": LABS[row["name"]], "model": self.models.get(row["name"], ""),
+                         "state": row["state"], "ready": row["ready"], "speaker": row["name"] == status["speaker"]}
+                        for row in leaders],
+            "setup": setup, "keeping": self.setup.KEEPING, "notebook": self.setup.NOTEBOOK,
+            "veto_hours": chamber.config.pocket_sign_hours if chamber else 0,
+            "question_signs": bool(chamber and chamber.config.pocket_sign_on_next_query),
+            "rulings": self._rulings(chamber, who, now, plainer) if chamber else [],
+            "latest": self._latest(sitting, who, plainer), "senate": self._senate(roster, who),
+            "session": scene(session, who) if session else None,
+            "overtaken": session is not None and session is self._overtaken}
 
-    def _rulings(self, who: Directory, now: datetime | None) -> list[dict[str, Any]]:
+    def _rulings(self, chamber: Chamber, who: Directory, now: datetime,
+                 plainer: Mapping[str, str]) -> list[dict[str, Any]]:
         """What the ledger holds, so that the page also shows what was asked in another app that uses this ledger.
         ``veto_until`` is empty when it is too late for a veto."""
-        if self.chamber is None:
-            return []
+        def ruling(session: dict[str, Any], end: datetime | None) -> dict[str, Any]:
+            until = stamp(end) if end and end > now else ""
+            votes = who.votes(session.pop("floor_vote"), session["author"])
+            return {**session, "votes": votes, "veto_until": until,
+                    "author": who.face(session["author"]) if session["author"] else None,
+                    "warnings": who.told(session["warnings"], session["decision"], plainer),
+                    "status": "signed" if session["status"] == "pending" and not until else session["status"]}
+
         with contextlib.suppress(SenateError):  # the ledger is busy, so the page keeps what it has
-            closing = {bill["id"]: bill["enacted_at"] + self.chamber.window
-                       for bill in self.chamber.ledger.pending_bills()}
-            self.rulings = [
-                {**session, "author": who.face(session["author"]) if session["author"] else None,
-                 "status": "signed" if session["status"] == "pending" else session["status"], "veto_until": "",
-                 **({"status": "pending", "veto_until": stamp(end)} if end and end > now else {})}
-                for session in self.chamber.ledger.recent_sessions(PAST_RULINGS, pending=True)
-                for end in [closing.get(session["bill_id"])]]
+            closing = {bill["id"]: bill["enacted_at"] + chamber.window for bill in chamber.ledger.pending_bills()}
+            self.rulings = [ruling(session, closing.get(session["bill_id"]))
+                            for session in chamber.ledger.recent_sessions(PAST_RULINGS, pending=True)]
         return self.rulings
 
     @staticmethod
-    def _latest(sitting: Sitting | None, who: Directory) -> dict[str, Any] | None:
+    def _latest(sitting: Sitting | None, who: Directory, plainer: Mapping[str, str]) -> dict[str, Any] | None:
         """The answer to the latest question, with what the ledger does not keep."""
         if sitting is None or sitting.outcome is None:
             return None
@@ -426,8 +527,9 @@ class Office:
         return {**{name: result[name] for name in ("ruling", "dissent", "decision", "bill_id", "speaker",
                                                    "written_by")},
                 "question": sitting.asked[0], "author": who.face(result["author"]) if result["author"] else None,
-                "midterms": midterms_text(result["midterms"]) if result["midterms"] else "",
-                "warnings": [who.spell_out(text) for text in result["warnings"] if text != result["decision"]]}
+                "votes": who.votes(result["floor_vote"], result["author"]),
+                "midterms": midterms_in_words(result["midterms"], who) if result["midterms"] else "",
+                "warnings": who.told(result["warnings"], result["decision"], plainer)}
 
     @staticmethod
     def _senate(roster: Roster | None, who: Directory) -> dict[str, Any] | None:
@@ -444,11 +546,12 @@ class Office:
 def open_office(options: argparse.Namespace, setup: Setup | None = None,
                 after: Callable[[], None] = lambda: None) -> Office:
     """The office of the senate that these options describe. A demo has a ledger of its own."""
-    def demo() -> Chamber:
-        script = {} if options.dry_run else {"dry_run": True, "db": None}
-        return open_chamber(argparse.Namespace(**{**vars(options), **script}), pace=DEMO_PACE)
+    def opened(dry_run: bool) -> Chamber:
+        changes = {} if dry_run == options.dry_run else {"dry_run": dry_run, "scenario": None, "db": None}
+        return open_chamber(argparse.Namespace(**{**vars(options), **changes}), pace=DEMO_PACE if dry_run else 0)
 
-    office = Office(lambda: open_chamber(options), demo, setup, after)
+    office = Office(lambda: opened(False), lambda: opened(True), setup, after,
+                    lambda: load_constitution(options.constitution))
     office.is_demo = options.dry_run
     return office
 
@@ -466,8 +569,8 @@ def serve(office: Office, port: int = 0) -> tuple[ThreadingHTTPServer, str]:
         def log_message(self, *args: Any) -> None:
             pass
 
-        def _reply(self, status: int, body: str, kind: str) -> None:
-            data = body.encode()
+        def _reply(self, status: int, body: str | bytes, kind: str) -> None:
+            data = body if isinstance(body, bytes) else body.encode()
             self.send_response(status)
             for name, value in (("Content-Type", f"{kind}; charset=utf-8"), ("Content-Length", str(len(data))),
                                 ("Cache-Control", "no-store"), ("X-Frame-Options", "DENY"),
@@ -483,6 +586,11 @@ def serve(office: Office, port: int = 0) -> tuple[ThreadingHTTPServer, str]:
         def do_GET(self) -> None:
             if self._known() and self.path == f"/{password}":
                 self._reply(200, page, "text/html")
+            elif self._known() and self.path == f"/{password}/senate.db":
+                try:
+                    self._reply(200, office.file(), "application/octet-stream")
+                except SenateError as exc:
+                    self._reply(503, str(exc), "text/plain")
             else:
                 self._reply(404, "Open the address that the program has printed.", "text/plain")
 
@@ -504,7 +612,7 @@ def serve(office: Office, port: int = 0) -> tuple[ThreadingHTTPServer, str]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m model_senate.page", parents=[shared_options(**DEFAULTS)],
+    parser = argparse.ArgumentParser(prog="python3 -m model_senate.page", parents=[shared_options(**DEFAULTS)],
                                      description="Open the senate as a page in your browser.")
     parser.add_argument("--port", type=int, default=0, help="the port on 127.0.0.1 (default: a free one)")
     parser.add_argument("--no-browser", action="store_true", help="only print the address")
@@ -517,8 +625,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: cannot use port {options.port}: {exc}", file=sys.stderr)
         return 1
     print(f"The senate's page: {address}\nIt works as long as this program runs. Stop it with Ctrl-C.", flush=True)
-    if not options.no_browser:
-        webbrowser.open(address)
+    if not options.no_browser:  # in a thread, because a browser in the terminal would wait for the server
+        threading.Thread(target=webbrowser.open, args=(address,), daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

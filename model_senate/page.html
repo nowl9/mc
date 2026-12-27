@@ -46,6 +46,7 @@ html[theme=dark] .ms {
 .ms button:disabled { opacity: .45; cursor: default; }
 .ms :focus-visible { outline: 3px solid var(--speaker); outline-offset: 2px; }
 .ms textarea, .ms input { width: 100%; font: inherit; color: var(--ink); background: var(--soft); border: 1px solid transparent; border-radius: 14px; padding: 12px 16px; }
+.ms ::placeholder { color: var(--dim); opacity: 1; }
 .ms textarea { min-height: 124px; resize: vertical; display: block; }
 .ms textarea:focus, .ms input:focus { background: var(--sheet); border-color: var(--speaker); outline: 2px solid var(--speaker); outline-offset: 0; }
 .ms summary { cursor: pointer; }
@@ -58,7 +59,7 @@ html[theme=dark] .ms {
 .ms .need { display: flex; flex-direction: column; gap: 8px; padding: 16px 18px; border-radius: 16px; background: var(--soft); font-size: 14.5px; line-height: 1.45; }
 .ms .need pre { margin: 0; padding: 10px 12px; background: var(--sheet); border-radius: 10px; white-space: pre-wrap; }
 .ms .need .bar { margin-top: auto; } .ms .need input { flex: 1 1 150px; width: auto; padding: 7px 14px; background: var(--sheet); font-size: 14px; }
-.ms .need code { padding: 1px 5px; border-radius: 5px; background: var(--sheet); }
+.ms .need code { padding: 1px 5px; border-radius: 5px; background: var(--sheet); } .ms .need details p { margin: 8px 0; }
 
 /* the question, and the desk beside it */
 .ms .front { display: grid; gap: 20px 32px; margin-top: 24px; }
@@ -83,7 +84,7 @@ html[theme=dark] .ms {
 .ms .pill.pending { background: var(--desk); }
 .ms .reader h2.title { margin: 14px 0 6px; font: 600 clamp(23px, 3cqw, 31px)/1.2 var(--serif); }
 .ms .columns { display: grid; gap: 28px 44px; margin-top: 22px; }
-.ms .columns > * > * + * { margin-top: 22px; } .ms .columns h3 + .text { margin-top: 6px; }
+.ms .columns > * > * + *, .ms .reader .block > * > * + * { margin-top: 22px; } .ms .columns h3 + .text { margin-top: 6px; }
 .ms .dissent { padding: 16px 20px; border-radius: 14px; background: var(--soft); }
 @container ms (min-width: 880px) { .ms .columns { grid-template-columns: minmax(0, 1fr) 316px; } }
 .ms .votes { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 12px; margin-top: 10px; font-size: 14px; line-height: 1.35; }
@@ -98,7 +99,7 @@ html[theme=dark] .ms {
 .ms .text h4 { margin-top: 18px; font-size: 16px; font-weight: 650; } .ms .text > h4:first-child { margin-top: 0; }
 .ms .text pre { padding: 12px 14px; background: var(--soft); border-radius: 10px; overflow-x: auto; }
 .ms .dissent .text pre { background: var(--sheet); }
-.ms .text ul, .ms .text ol { padding-left: 1.35em; } .ms .text li + li { margin-top: 4px; }
+.ms .text ul, .ms .text ol, .ms .steps { padding-left: 1.35em; } .ms .text li + li, .ms .text li > * + *, .ms .steps li + li { margin-top: 6px; }
 .ms .wide { overflow-x: auto; }
 .ms table { border-collapse: collapse; font-size: 14px; line-height: 1.4; }
 .ms th, .ms td { text-align: left; vertical-align: top; padding: 7px 18px 7px 0; border-bottom: 1px solid var(--line); overflow-wrap: normal; }
@@ -195,6 +196,7 @@ html[theme=dark] .ms {
 
 <details class="block" id="ms-more" hidden><summary><b>Bench, rankings and midterms</b></summary><div id="ms-elections"></div></details>
 <section class="block" id="ms-past" hidden><h2>Past rulings</h2><ul class="past" id="ms-past-list"></ul></section>
+<details class="block" id="ms-move" hidden><summary><b>Move to Google Colab</b></summary><div id="ms-moving"></div></details>
 </div>
 <script>
 (() => {
@@ -218,31 +220,35 @@ const el = (tag, options, ...children) => {
 const button = (title, onclick, options) => el('button', {type: 'button', onclick, ...options}, title);
 
 /* The little Markdown that models use: headings, lists, tables, code, bold and italics. */
-const inline = source => source.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`|\*[^*\s](?:[^*\n]*[^*\s])?\*)/).map(part =>
-  /^\*\*.+\*\*$/.test(part) ? el('b', null, part.slice(2, -2)) : /^`.+`$/.test(part) ? el('code', null, part.slice(1, -1))
+const inline = source => source.split(/(\*\*[^*\n]+\*\*|`+[^`\n]+`+|\*[^*\s](?:[^*\n]*[^*\s])?\*)/).map(part =>
+  /^\*\*.+\*\*$/.test(part) ? el('b', null, part.slice(2, -2)) : /^`.+`$/.test(part) ? el('code', null, part.replace(/^`+|`+$/g, ''))
   : /^\*[^*].*\*$/.test(part) ? el('i', null, part.slice(1, -1)) : part);
 const ITEM = /^\s*([-*+]|\d+[.)])\s+/, cells = line => line.trim().replace(/^\||\|$/g, '').split('|').map(cell => inline(cell.trim()));
-const text = source => {
+const text = (source, level = 0) => {
   const box = el('div', {class: 'text'}), lines = String(source || '').split('\n');
   let at = 0;
   const take = test => { const found = []; while (at < lines.length && test(lines[at])) found.push(lines[at++]); return found; };
   while (at < lines.length) {
     const line = lines[at];
     if (!line.trim()) at++;
-    else if (/^\s*```/.test(line)) { at++; box.append(el('pre', null, take(each => !/^\s*```/.test(each)).join('\n'))); at++; }
+    else if (/^\s*```[^`]*$/.test(line)) { at++; box.append(el('pre', null, take(each => !/^\s*```\s*$/.test(each)).join('\n'))); at++; }
     else if (/^#{1,6}\s/.test(line)) { at++; box.append(el('h4', null, inline(line.replace(/^#+\s+/, '')))); }
     else if (/^\s*\|/.test(line)) {
       const [head, ...rows] = take(each => /^\s*\|/.test(each));
       box.append(el('div', {class: 'wide'}, el('table', null, el('tr', null, cells(head).map(cell => el('th', null, cell))),
         rows.filter(row => !/^[\s|:-]+$/.test(row)).map(row => el('tr', null, cells(row).map(cell => el('td', null, cell)))))));
     }
-    else if (ITEM.test(line)) {
-      const list = /^\s*\d/.test(line) ? el('ol', {start: parseInt(line, 10)}) : el('ul');
-      for (const each of take(each => ITEM.test(each) || /^\s{2,}\S/.test(each)))
-        if (ITEM.test(each)) list.append(el('li', null, inline(each.replace(ITEM, '')))); else list.lastChild.append(' ', ...inline(each.trim()));
+    else if (ITEM.test(line) && level < 9) {  // what is indented below an item belongs to it: a list, code or more text
+      const numbered = each => /^\s*\d/.test(each), list = numbered(line) ? el('ol', {start: parseInt(line, 10)}) : el('ul');
+      const depth = each => each.search(/\S|$/), next = () => depth(lines.slice(at).find(each => each.trim()) || '');
+      do {
+        const item = [lines[at++].replace(ITEM, '')], inset = next();
+        while (next() > depth(line) + 1) item.push(lines[at++].replace(RegExp(`^\\s{0,${inset}}`), ''));
+        list.append(el('li', null, ...text(item.join('\n'), level + 1).childNodes));
+      } while (at < lines.length && ITEM.test(lines[at]) && depth(lines[at]) >= depth(line) && numbered(lines[at]) === numbered(line));
       box.append(list);
     }
-    else box.append(el('p', null, inline([lines[at++], ...take(each => each.trim() && !ITEM.test(each) && !/^\s*(```|\||#{1,6}\s)/.test(each))].join('\n'))));
+    else box.append(el('p', null, inline([lines[at++], ...take(each => each.trim() && !ITEM.test(each) && !/^\s*(```[^`]*$|\||#{1,6}\s)/.test(each))].join('\n'))));
   }
   return box;
 };
@@ -266,10 +272,11 @@ const draw = (box, items, make) => {
     const key = String(item.key), print = JSON.stringify(item);
     let node = had.get(key);
     if (!node || node.dataset.print !== print) {
-      const fresh = make(item), focused = node && node === document.activeElement;
+      const fresh = make(item), active = document.activeElement;
+      const focused = !node || !node.contains(active) ? null : node === active ? fresh : active.dataset.draft && fresh.querySelector('[data-draft]');
       fresh.dataset.key = key; fresh.dataset.print = print;
       if (node) node.replaceWith(fresh);
-      if (focused) fresh.focus();
+      if (focused) focused.focus({preventScroll: true});
       node = fresh;
     }
     if (box.children[place] !== node) box.insertBefore(node, box.children[place] || null);
@@ -289,28 +296,47 @@ const call = async (...args) => {
   if (!reply || !reply.data) throw new Error('the runtime has stopped');
   return reply.data['application/json'];
 };
-let view = null, version = '', seconds = 0, now = 0, heard = 0, timer = 0, failures = 0;
+let view = null, version = '', seconds = 0, now = 0, heard = 0, timer = 0, failures = 0, calls = 0, answered = 0;
 let settingUp = null, chosen = '', reading;  // the reader's choices. reading: undefined is the latest ruling, null is none
+let asked = null;  // the question and the facts that wait for a ruling
+const drafts = {};  // bill -> the reason for a veto, as far as it is typed
+const underway = new Set();
 const take = reply => {
   version = reply.version; seconds = reply.seconds; now = Date.parse(reply.now) || Date.now(); heard = Date.now(); failures = 0;
-  if (reply.view) { view = reply.view; render(); }
+  if (reply.view) {  // what the reader types in or reads stays where it is, whatever comes or goes above it
+    const place = node => node.getBoundingClientRect(), at = [document.activeElement, $('person')].find(node =>
+      node !== document.body && place(node).height && place(node).bottom > 0 && place(node).top < innerHeight), before = at && place(at).top;
+    view = reply.view; render(); tick();
+    const moved = at && at.isConnected ? place(at).top - before : 0;
+    if (Math.abs(moved) > 1) scrollBy(0, moved);
+  }
   tick();
+};
+const talk = async (...args) => {  // an answer that has been overtaken by a later one is out of date
+  const turn = ++calls, reply = await call(...args);
+  if (turn > answered) { answered = turn; take(reply); }
 };
 const poll = async () => {
   clearTimeout(timer);
   const slow = setTimeout(() => { $('when').textContent = 'Waiting for Python. Is another cell still running?'; version = ''; }, 4000);
-  try { take(await call('state', version)); }
-  catch (error) { if (++failures > 4) lost(error); }
+  try { await talk('state', version); }
+  catch (error) { console.error(error); if (++failures > 4) lost(error); }
   finally { clearTimeout(slow); }
   timer = setTimeout(poll, !view || view.in_session || view.busy ? 900 : 4000);
 };
 const act = async (...args) => {
-  try { take(await call(...args)); } catch (error) { lost(error); }
+  const print = JSON.stringify(args);
+  if (underway.has(print)) return;  // the second half of a double click
+  underway.add(print);
+  try { await talk(...args); } catch (error) { console.error(error); lost(error); } finally { underway.delete(print); }
   poll();
 };
-const lost = error => notices([{key: 'lost', bad: true, text: colab
-  ? 'The connection to Python is lost (' + error.message + '). Run the cell again.'
-  : 'The program has stopped (' + error.message + '). Start it again with: python -m model_senate.page'}]);
+const lost = error => {
+  version = '';  // so that the next answer brings the whole view, and this message goes away
+  notices([{key: 'lost', bad: true, text: colab
+    ? 'The connection to Python is lost (' + error.message + '). Run the cell again.'
+    : 'The program has stopped (' + error.message + '). Start it again with: python3 -m model_senate.page'}]);
+};
 const notices = items => draw($('notices'), items, item => el('div', {class: item.bad ? 'notice bad' : 'notice'}, linked(item.text)));
 
 /* What changes with every second. */
@@ -327,19 +353,28 @@ const tick = () => {
 };
 setInterval(tick, 1000);
 
+/* Colab's frame grows a moment after what is in it, and cannot scroll to what is not there yet. */
+const show = (node, block) => { for (const delay of colab ? [0, 500] : [0]) setTimeout(() => node.scrollIntoView({block, behavior: 'smooth'}), delay); };
+
 /* ---- drawing */
+/* The Speaker of this quarter or, if that leader is not set up, the next one, who takes over. */
+const chair = () => {
+  const at = view.leaders.findIndex(leader => leader.speaker), turn = [...view.leaders.slice(at), ...view.leaders.slice(0, at)];
+  return turn.find(leader => leader.ready) || turn[0];
+};
 const render = () => {
-  const hosts = view.setup.filter(row => row.variable), usable = view.demo || hosts.some(row => row.ready), speaker = view.leaders.find(leader => leader.speaker);
-  $('when').textContent = view.busy ? view.busy + ' …' : speaker ? `${view.quarter}. The Speaker is ${speaker.name}.` : '';
+  const hosts = view.setup.filter(row => row.variable), usable = view.demo || hosts.some(row => row.ready), speaker = chair(), due = view.leaders.find(leader => leader.speaker);
+  $('when').textContent = view.busy ? view.busy + ' …' : speaker ? `${view.quarter}. The Speaker is ${speaker.name}` + (speaker === due ? '.' : `, because ${due.name} is not set up.`) : '';
   $('demo').textContent = view.demo ? 'End the demo' : 'Watch a demo';
   $('demo').disabled = view.in_session || !!view.busy;
   notices([
     view.demo && {key: 'demo', text: 'This is a demo with made-up models and scripted answers. Ask anything to see how a session goes.'},
     view.problem && {key: 'problem', bad: true, text: view.problem},
     view.message && {key: 'message', text: view.message},
+    view.caution && {key: 'caution', text: view.caution},
   ].filter(Boolean));
 
-  $('setup').hidden = view.demo || !(settingUp ?? (hosts.length > 0 && !usable));
+  $('setup').hidden = view.demo || !(settingUp ?? (hosts.length > 0 && (!usable || $('setup').contains(document.activeElement))));
   $('setup-button').hidden = view.demo;
   $('setup-button').setAttribute('aria-expanded', String(!$('setup').hidden));
   draw($('hosts'), hosts.map(row => ({...row, key: row.name})), need);
@@ -351,6 +386,10 @@ const render = () => {
   desk(open);
   $('ask').disabled = view.in_session || !usable;
   $('ask').textContent = view.in_session ? 'In session' : 'Ask the senate';
+  if (asked && !view.in_session && view.latest && view.latest.ruling && view.latest.question === asked[0]) {
+    for (const [place, name] of ['question', 'context'].entries()) if ($(name).value === asked[place]) $(name).value = '';
+    asked = null;
+  }
   $('now').textContent = view.in_session ? (view.session && view.session.now || view.stage)
     : open.length && view.question_signs ? 'Your next question makes the ruling on your desk final.'
     : 'Leave out secrets and personal data. The hosts of free models may keep what you write and train on it.';
@@ -361,25 +400,38 @@ const render = () => {
   draw($('past-list'), view.rulings.map(({id, question, author, status, convened_at}) => ({key: id, question, author, status, convened_at})), each =>
     el('li', null, button([el('span', {class: 'clamp'}, each.question), el('span', {class: 'small dim'}, `${each.author ? each.author.name + ', ' + STATUS[each.status].toLowerCase() : 'No ruling'}, ${when(each.convened_at)}`)],
       () => read(each.key))));
+  $('move').hidden = view.demo || !view.notebook;
+  if (view.notebook) draw($('moving'), [{key: 'moving', notebook: view.notebook}], moving);
 };
 
+const link = (title, href, options) => el('a', {href, target: '_blank', rel: 'noopener noreferrer', ...options}, title);
+const unready = state => upper(state.replace(/^ready(, )?/, ''));
 const need = row => {
   const input = row.variable && el('input', {type: 'password', autocomplete: 'off', placeholder: row.variable, 'aria-label': row.variable});
+  const form = row.variable && [el('p', null, link(row.ready ? 'Get another key' : 'Get a key', row.link), ' and paste it here:'),
+    el('form', {class: 'bar', onsubmit: event => { event.preventDefault(); if (input.value.trim()) act('use_key', row.variable, input.value); input.value = ''; }}, input, el('button', null, 'Use it'))];
   return el('div', {class: 'need'}, el('div', {class: 'row'}, el('h3', null, row.name), row.ready && el('b', null, '✓ Ready')),
-    el('p', null, linked(row.what)), row.state && row.state !== 'ready' && el('p', {class: row.ready ? 'dim' : ''}, linked(upper(row.state.replace(/^ready, /, '')))),
+    el('p', null, linked(row.what)), unready(row.state) && el('p', {class: row.ready ? 'dim' : ''}, linked(unready(row.state))),
     row.output && el('pre', {role: 'status'}, linked(row.output)),
-    !row.ready && row.variable && [el('p', null, el('a', {href: row.link, target: '_blank', rel: 'noopener noreferrer'}, 'Get a key'), ' and paste it here:'),
-      el('form', {class: 'bar', onsubmit: event => { event.preventDefault(); if (input.value.trim()) act('use_key', row.variable, input.value); input.value = ''; }}, input, el('button', null, 'Use it'))],
+    row.ready && form ? el('details', null, el('summary', null, 'The key is called ', el('code', null, row.variable), '. Use another'), form) : form,
     !row.ready && row.connect && el('div', {class: 'bar'}, button(row.connecting ? 'Connecting …' : 'Connect ' + row.name, () => act('connect', row.name), {disabled: row.connecting})));
 };
+
+const moving = ({notebook}) => el('div', null,
+  el('ol', {class: 'steps', style: 'margin:12px 0;max-width:70ch'},
+    el('li', null, 'To take your rulings and the merit of the models along, save ', el('a', {href: `/${PASSWORD}/senate.db`, download: 'senate.db'}, 'senate.db'), '. Make a folder called ', el('code', null, 'model_senate'), ' in ', link('your Google Drive', 'https://drive.google.com/drive/my-drive'), ', and put the file there.'),
+    el('li', null, link('Open the notebook', notebook), ', tick ', el('code', null, 'remember_in_google_drive'), ' and press the play button.'),
+    el('li', null, 'Enter your keys on the page that appears, or save them in Colab’s Secrets under the same names.')),
+  el('p', {class: 'small dim'}, 'Without the first step, the senate starts anew there. What you do in Colab does not come back here by itself.'));
 
 /* ---- rulings, and the desk of the Executive */
 const STATUS = {pending: 'Waits for you', signed: 'Signed', vetoed: 'Vetoed', unrecorded: 'Not on record', null: 'No ruling'};
 const veto = (bill, title) => {
-  const reason = el('input', {placeholder: 'Why? The senate keeps your reason.', 'aria-label': 'Your reason'});
-  const form = el('form', {hidden: true, class: 'bar', onsubmit: event => { event.preventDefault(); if (reason.value.trim()) act('veto', bill.bill_id, reason.value); else reason.focus(); }},
+  const draft = drafts[bill.bill_id], reason = el('input', {placeholder: 'Why? The senate keeps your reason.', 'aria-label': 'Your reason', 'data-draft': 'yes',
+    value: draft, oninput: () => { drafts[bill.bill_id] = reason.value; }});
+  const form = el('form', {hidden: draft === undefined, class: 'bar', onsubmit: event => { event.preventDefault(); if (reason.value.trim()) act('veto', bill.bill_id, reason.value); else reason.focus(); }},
     reason, el('button', {class: 'main'}, 'Veto this ruling'));
-  const opener = button(title, () => { opener.hidden = true; form.hidden = false; reason.focus(); });
+  const opener = button(title, () => { drafts[bill.bill_id] ??= ''; opener.hidden = true; form.hidden = false; reason.focus(); }, {hidden: draft !== undefined});
   return [opener, form];
 };
 const desk = open => {
@@ -387,10 +439,10 @@ const desk = open => {
   $('desk').classList.toggle('waiting', open.length > 0);
   $('count').hidden = !open.length; $('count').textContent = open.length;
   if (!colab) document.title = (open.length ? `(${open.length}) ` : '') + 'Model Senate';
-  draw($('bills'), open.map(({bill_id, id, question, author, veto_until}) => ({key: bill_id, bill_id, id, question, author, veto_until})), bill => {
+  draw($('bills'), open.map(({bill_id, id, question, author, veto_until}) => ({key: bill_id, bill_id, id, question, by: `The answer of ${author.name}, ${author.lab}`, veto_until})), bill => {
     const [opener, form] = veto(bill, 'Veto');
     return el('div', {class: 'bill', 'data-until': bill.veto_until}, el('h3', {class: 'clamp', title: bill.question}, bill.question),
-      el('p', {class: 'small'}, `The answer of ${bill.author.name}, ${bill.author.lab}`),
+      el('p', {class: 'small'}, bill.by),
       el('div', {class: 'time'}, el('i')), el('p', {class: 'small left'}),
       el('div', {class: 'bar veto'}, button('Read', () => read(bill.id)), opener), form);
   });
@@ -402,31 +454,31 @@ const read = id => {
   reading = id;
   reader();
   tick();
-  $('reader').scrollIntoView({block: 'nearest', behavior: 'smooth'});
+  show($('reader'), 'start');
 };
 const reader = () => {
   const kept = view.latest && view.rulings.find(each => each.bill_id && each.bill_id === view.latest.bill_id);
-  const votes = view.session ? view.session.seats.map(({name, voice, points, first_choices, won}) => ({name: (voice || {name}).name, points, first_choices, won})) : [];
-  const latest = view.latest && {status: view.latest.ruling ? 'unrecorded' : null, ...kept, ...view.latest, votes};
+  const latest = view.latest && {status: view.latest.ruling ? 'unrecorded' : null, ...kept, ...view.latest};
   const ruling = reading === undefined ? latest : reading === null ? null : latest && kept && kept.id === reading ? latest : view.rulings.find(each => each.id === reading);
   $('reader').hidden = !ruling;
-  draw($('reader'), ruling ? [{...ruling, key: ruling.id || 'latest'}] : [], page);
+  draw($('reader'), ruling ? [{...ruling, author: ruling.author && `${ruling.author.name} from ${ruling.author.lab}`, key: ruling.id || 'latest'}] : [], page);
 };
 const page = ruling => {
-  const votes = (ruling.votes || []).filter(seat => seat.points !== null).sort((one, two) => two.points - one.points), most = Math.max(1, ...votes.map(seat => seat.points));
+  const votes = [...ruling.votes].sort((one, two) => two.points - one.points), most = Math.max(1, ...votes.map(seat => seat.points));
   const [opener, form] = ruling.veto_until ? veto(ruling, 'Veto this ruling') : [];
   const asides = [
     ruling.decision && el('div', null, el('h3', null, 'How it was decided'), el('p', {class: 'small'}, ruling.decision)),
     votes.length > 1 && el('div', null, el('h3', null, 'The floor vote'), el('p', {class: 'small dim'}, 'Points: 3 for a first choice, 2 for a second, 1 for a third'),
       el('div', {class: 'votes'}, votes.map(seat => [el('span', null, (seat.won ? '★ ' : '') + seat.name), el('b', null, seat.points),
         el('div', {class: 'track' + (seat.won ? ' won' : ''), title: `${seat.name}: ${count(seat.points, 'point', 'points')}, ${count(seat.first_choices, 'first choice', 'first choices')}`}, el('i', {style: `width:${100 * seat.points / most}%`}))]))),
-    ruling.midterms && el('div', null, el('h3', null, 'Midterms before this session'), el('pre', {class: 'wide'}, ruling.midterms)),
+    ruling.midterms && el('div', null, el('h3', null, 'Midterms before this session'), el('p', {class: 'small', style: 'white-space:pre-line'}, ruling.midterms)),
     ruling.warnings && ruling.warnings.length > 0 && el('div', null, el('h3', null, 'Good to know'), el('ul', {class: 'small', style: 'padding-left:1.2em'}, ruling.warnings.map(each => el('li', null, linked(each))))),
   ].filter(Boolean);
   return el('div', ruling.veto_until ? {'data-until': ruling.veto_until} : null,
     el('div', {class: 'row'}, el('span', {class: 'pill left ' + ruling.status}, STATUS[ruling.status]), button('Close', () => { reading = null; reader(); })),
     el('h2', {class: 'title clamp', title: ruling.question}, ruling.question),
-    el('p', {class: 'dim'}, ruling.author && `The answer is by ${ruling.author.name} from ${ruling.author.lab}. `,
+    /.{90}|\n/.test(ruling.question) && el('details', {class: 'small', style: 'margin-bottom:8px'}, el('summary', null, 'The whole question'), el('p', {style: 'white-space:pre-wrap;margin-top:6px;max-width:70ch'}, ruling.question)),
+    el('p', {class: 'dim'}, ruling.author && `The answer is by ${ruling.author}. `,
       ruling.author && ruling.speaker && ruling.speaker !== 'none' && `${ruling.speaker} wrote it up` + (ruling.written_by ? ` (${ruling.written_by}). ` : '. '), ruling.convened_at && when(ruling.convened_at) + '.'),
     el('div', {class: asides.length ? 'columns' : 'block'},
       el('div', null, ruling.ruling ? text(ruling.ruling) : el('p', null, 'The senate gave no ruling.'),
@@ -442,15 +494,16 @@ const DOING = {docket: {}, bills: {waiting: 'waits', working: 'is writing', done
   vote: {waiting: 'waits', working: 'is reading', done: 'has voted', silent: 'did not vote'}};
 let people = [];
 const chamber = () => {
-  const {session} = view, stage = session && session.stage, over = session && !['docket', 'bills', 'vote'].includes(stage), judging = view.in_session && stage === 'court';
+  const session = view.overtaken ? null : view.session, stage = session && session.stage;  // after midterms, today's senate is shown
+  const over = session && !['docket', 'bills', 'vote'].includes(stage), judging = view.in_session && stage === 'court';
   const presiding = session && (session.presiding || session.written_by && session.written_by.leader || session.framed_by && session.framed_by.leader);
-  const speaker = view.leaders.find(leader => presiding ? leader.name === presiding : leader.speaker);
+  const speaker = presiding ? view.leaders.find(leader => leader.name === presiding) : chair();
   const lead = (leader, chamber) => {
     const duties = !session ? [] : [[session.framed_by, 'framed the question'], [session.written_by, 'wrote the ruling']].filter(([duty]) => duty && duty.leader === leader.name);
     const absent = session && session.absent[leader.name], working = session && session.presiding === leader.name, ready = leader.ready || duties.length > 0;
     return {key: leader.name, chamber, kind: 'leader', name: leader.name, lab: leader.lab, id: duties.length ? duties[duties.length - 1][0].model : leader.model,
-      state: leader.state, absent, did: duties.map(([, what]) => what), look: working ? 'working' : absent || !ready ? 'off' : '',
-      line: working ? (stage === 'ruling' ? 'is writing the ruling' : 'is framing the question') : absent ? 'did not answer' : !ready ? 'not set up' : chamber === 'speaker' ? 'Speaker' : 'ready'};
+      facts: ready && absent || unready(leader.state), did: duties.map(([, what]) => what), look: working ? 'working' : absent || !ready ? 'off' : '',
+      line: working ? (stage === 'ruling' ? 'is writing the ruling' : 'is framing the question') : !ready ? 'not set up' : absent ? 'did not answer' : chamber === 'speaker' ? 'Speaker' : 'ready'};
   };
   const senators = (session ? session.seats : view.senate ? view.senate.seats : []).map(seat => ({...seat, key: seat.id, chamber: 'senate', kind: 'senator', stage,
     look: seat.won ? 'won' : !stage ? '' : over ? (seat.bill || seat.ranking.length ? '' : 'silent') : stage === 'docket' ? 'waiting' : seat.state === 'done' ? '' : seat.state,
@@ -472,13 +525,13 @@ const chamber = () => {
   $('way').replaceChildren(...STAGES.map(([name, title], place) => name === 'court' && over && !sits ? null
     : el('li', {class: stage === 'done' || place < here ? 'past' : place === here ? 'here' : ''}, title)).filter(Boolean));
   $('court-text').textContent = sits ? `${sits.why} It chooses between ${sits.reviewed.join(' and ')}.` + (sits.recused.length ? ` Recused as authors: ${sits.recused.join(', ')}.` : '')
-    : over ? 'Not needed this time. One answer won the floor, and nobody challenged it.'
+    : over ? senators.some(seat => seat.won) ? 'Not needed this time. One answer won the floor, and nobody challenged it.' : 'There was nothing to decide.'
     : 'Convenes if no answer wins 60% of the vote, or if a senator finds an error in one. The three senators with the most merit then join these two leaders.';
   person();
   arrange();
 };
 const seat = person => el('button', {type: 'button', class: `seat of-${person.chamber} ${person.look}`, 'aria-expanded': String(person.open), 'aria-controls': 'ms-person', title: person.id,
-  onclick: () => { chosen = chosen === person.key ? '' : person.key; chamber(); if (chosen) $('person').scrollIntoView({block: 'nearest', behavior: 'smooth'}); }},
+  onclick: () => { chosen = chosen === person.key ? '' : person.key; chamber(); if (chosen) show($('person'), 'nearest'); }},
   disc((person.voice || person).lab), el('b', null, (person.voice || person).name), el('span', {class: 'dim'}, (person.voice || person).lab), el('span', {class: 'line'}, (person.voice ? 'stand-in, ' : '') + person.line));
 
 /* The senators sit in one or two half circles, at equal distances. */
@@ -505,19 +558,19 @@ new ResizeObserver(arrange).observe($('house'));
 const person = () => {
   const found = people.find(each => each.key === chosen);
   $('person').hidden = !found;
-  draw($('person'), found ? [found] : [], each => {
-    const facts = each.kind === 'leader' ? each.absent || (each.state === 'ready' ? '' : each.state)
+  draw($('person'), found ? [found.voice ? {...found, ...found.voice, voice: null, stands_in: found.name + ' from ' + found.lab} : found] : [], each => {
+    const facts = each.kind === 'leader' ? each.facts
       : each.kind === 'senator' ? [upper(each.cost), each.merit ? `merit ${each.merit > 0 ? '+' : ''}${each.merit}` : 'no merit yet', each.rankings].filter(Boolean).join(', ') : each.leader ? 'Leader' : 'Senator';
     return el('div', null,
       el('div', {class: 'row'}, el('div', {class: `who of-${each.chamber}`}, disc(each.lab), el('div', null, el('h2', null, each.name), el('p', {class: 'small dim'}, each.lab, each.id && [' · ', el('code', null, each.id)]))),
         button('Close', () => { chosen = ''; chamber(); })),
       facts && el('p', {class: 'small', style: 'margin-top:12px'}, linked(facts)),
-      each.voice && el('p', {class: 'small', style: 'margin-top:6px'}, `It did not answer, so ${each.voice.name} from ${each.voice.lab} speaks for this seat (${each.voice.cost}).`),
+      each.stands_in && el('p', {class: 'small', style: 'margin-top:6px'}, `It stands in for ${each.stands_in}, which did not answer.`),
       each.kind === 'leader' && each.did.length > 0 && el('p', {style: 'margin-top:12px'}, `It ${each.did.join(' and ')}.`),
       each.kind === 'justice' && el('div', {class: 'block'}, el('h3', null, each.vote ? `Votes for the answer of ${each.vote}` : 'No opinion yet'), text(each.opinion)),
       each.kind === 'senator' && (each.bill || each.ranking && each.ranking.length || each.problem) && el('div', {class: 'columns'},
         el('div', null, el('h3', {style: 'margin-bottom:8px'}, (each.won ? '★ ' : '') + 'Its answer'), each.bill ? text(each.bill) : el('p', {class: 'dim'}, 'None.')),
-        el('div', null, el('h3', null, 'Its vote'), each.problem ? el('p', {class: 'small'}, 'The ballot was dropped: ' + each.problem) : each.ranking.length ? el('ol', {class: 'small', style: 'padding-left:1.4em;margin-top:6px'}, each.ranking.map(name => el('li', null, name))) : el('p', {class: 'small dim'}, 'Not cast yet.'),
+        el('div', null, el('h3', null, 'Its vote' + (each.voter && `, cast by ${each.voter}`)), each.problem ? el('p', {class: 'small'}, 'The ballot was dropped: ' + each.problem) : each.ranking.length ? el('ol', {class: 'small', style: 'padding-left:1.4em;margin-top:6px'}, each.ranking.map(name => el('li', null, name))) : el('p', {class: 'small dim'}, 'Not cast yet.'),
           each.challenge && el('p', {class: 'small'}, el('b', null, 'Challenge: '), each.challenge), each.note && el('p', {class: 'small'}, el('b', null, 'Objection: '), each.note))));
   });
 };
@@ -527,9 +580,13 @@ const roll = cards => el('div', {class: 'wide'}, el('table', null, el('tr', null
 const elections = () => {
   const {senate} = view;
   $('more').hidden = !senate;
-  if (senate) draw($('elections'), [{key: 'elections', senate, next: view.next_quarter, busy: !!view.busy || view.in_session}], ({busy, next}) => el('div', null,
-    el('p', {style: 'margin:12px 0;max-width:70ch'}, `In the midterms, the two senators with the least merit lose their seats to the best models on the bench. The rankings and the model lists are read again, so that new models move up, and a lab’s seat passes to its better new model. They come with the first question after ${when(next)}.`),
-    button('Hold the midterms now', event => { if (event.target.dataset.sure) act('midterms'); else { event.target.dataset.sure = 'yes'; event.target.textContent = 'Yes, hold them now'; } }, {disabled: busy}),
+  if (senate) draw($('elections'), [{key: 'elections', senate, next: view.next_quarter, due: view.midterms_due, held: view.midterms_held, busy: !!view.busy || view.in_session}], ({busy, next, due, held}) => el('div', null,
+    el('p', {style: 'margin:12px 0;max-width:70ch'}, 'In the midterms, the two senators with the least merit lose their seats to the best models on the bench. The rankings and the model lists are read again, so that new models move up, and a lab’s seat passes to its better new model. '
+      + (due ? 'This quarter’s are due: your next question holds them.' : (held ? `This quarter’s were held on ${when(held)}. ` : '') + `They come with the first question after ${when(next)}.`)),
+    button(held ? 'Hold them once more' : 'Hold the midterms now', ({target, detail}) => {
+      if (detail > 1) return;  // a double click is no confirmation
+      if (target.dataset.sure) { act('midterms', !!held); show($('notices'), 'nearest'); } else { target.dataset.sure = 'yes'; target.textContent = 'Yes, hold them now'; }
+    }, {disabled: busy}),
     el('h3', {class: 'block'}, 'On the bench, in the order in which they are called'),
     senate.bench.length ? roll(senate.bench.slice(0, 10)) : el('p', null, 'Nobody.'),
     senate.bench.length > 10 && el('details', {class: 'small', style: 'margin-top:10px'}, el('summary', null, `Show the other ${senate.bench.length - 10}`), roll(senate.bench.slice(10))),
@@ -541,7 +598,10 @@ const elections = () => {
 /* ---- what the reader does */
 $('form').addEventListener('submit', event => {
   event.preventDefault();
+  if ($('ask').disabled) return;  // Ctrl+Enter gets here all the same
   if (!$('question').value.trim()) { $('question').focus(); return; }
+  asked = [$('question').value, $('context').value];
+  $('ask').disabled = true; version = '';  // until the next answer is drawn, so that a double click asks once
   reading = undefined; chosen = '';
   act('ask', Date.now() + '-' + Math.random(), $('question').value, $('context').value);
 });

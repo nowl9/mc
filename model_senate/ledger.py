@@ -239,6 +239,7 @@ class Midterms:
     quarter: str
     held_at: str
     swaps: tuple[Swap, ...]
+    warnings: tuple[str, ...] = ()  # what could not be read for them. The ledger does not keep it
 
 
 @dataclass(frozen=True)
@@ -393,7 +394,7 @@ class Ledger:
     def rankings(self) -> dict[str, tuple[list[str], datetime]]:
         """The rankings as they were last read."""
         return {row["source"]: (json.loads(row["names"]), datetime.fromisoformat(row["fetched_at"]))
-                for row in self._rows("SELECT * FROM rankings")}
+                for row in self._rows("SELECT * FROM rankings WHERE names <> '[]'")}
 
     def mark_silent(self, model_id: str, moment: datetime | None) -> None:
         """Remember when this model last failed to answer at all, or with None, that it is back."""
@@ -441,7 +442,7 @@ class Ledger:
         """Book the most that a call can cost, before it is made. None if that could take the spending of the last
         ``SPENDING_DAYS`` days over the cap. Whatever happens to the call, and to this process, the sum stays below."""
         with self._transaction() as db:
-            if self.spent(host, now) + dollars > cap:
+            if not (dollars >= 0 and self.spent(host, now) + dollars <= cap):  # so "not a number" is refused as well
                 return None
             return db.execute("INSERT INTO spending (host, model_id, called_at, dollars, settled) "
                               "VALUES (?, ?, ?, ?, 0)", (host, model_id, now, dollars)).lastrowid
@@ -546,10 +547,17 @@ class Ledger:
                      ballot.problem))
         return ids[record.enacted]
 
-    def last_senate(self) -> set[str]:
-        """The senators of the latest session. Empty if there was none."""
-        rows = self._rows("SELECT record FROM sessions ORDER BY id DESC LIMIT 1")
-        return set(json.loads(rows[0][0]).get("senators", ())) if rows else set()
+    def has_sat(self) -> bool:
+        """Whether a session is on record."""
+        return bool(self._rows("SELECT 1 FROM sessions LIMIT 1"))
+
+    def have_sat(self) -> set[str]:
+        """The senators who have been in a session, and in one since the latest midterms that gave them their seat."""
+        since = {swap["seated"]: row["held_at"] for row in self._rows("SELECT * FROM midterm_history ORDER BY id")
+                 for swap in json.loads(row["swaps"])}
+        return {senator for row in self._rows("SELECT convened_at, record FROM sessions")
+                for senator in json.loads(row["record"]).get("senators", ())
+                if row["convened_at"] >= since.get(senator, "")}
 
     @contextlib.contextmanager
     def in_session(self, question: str, now: datetime) -> Iterator[None]:
@@ -577,11 +585,21 @@ class Ledger:
                  "state": "in session" if alive(note["process"]) else "broken off"} for note in self._session_notes()]
 
     def recent_sessions(self, limit: int = 5, *, pending: bool = False) -> list[dict[str, Any]]:
-        """The latest sessions, newest first, each with the bill it enacted. With ``pending``, every session whose bill
-        can still be vetoed is among them, however old it is."""
-        return [dict(row) for row in self._rows(
-            "SELECT sessions.id, convened_at, question, speaker, decided_by, ruling, dissent, bills.id AS bill_id, "
-            "author, status, reason AS veto_reason FROM sessions "
+        """The latest sessions, newest first, each with the bill it enacted and what the user was told about it. With
+        ``pending``, every session whose bill can still be vetoed is among them, however old it is."""
+        def told(row: sqlite3.Row) -> dict[str, Any]:
+            session = dict(row)
+            record = json.loads(session.pop("record"))
+            tally = record.get("tally") or {"order": ()}
+            author = dict(map(tuple, self._rows("SELECT label, author FROM bills WHERE session_id = ?", (row["id"],))))
+            return {**session, "decision": record.get("decision", ""), "warnings": record.get("warnings", []),
+                    "written_by": (record.get("written_by") or {}).get("model"),
+                    "floor_vote": [{"author": author[label], "first_choices": tally["first_choices"][label],
+                                    "points": tally["points"][label]} for label in tally["order"]]}
+
+        return [told(row) for row in self._rows(
+            "SELECT sessions.id, convened_at, question, speaker, decided_by, ruling, dissent, record, "
+            "bills.id AS bill_id, author, status, reason AS veto_reason FROM sessions "
             "LEFT JOIN bills ON bills.session_id = sessions.id AND status <> 'defeated' "
             "LEFT JOIN vetoes ON vetoes.bill_id = bills.id "
             "WHERE sessions.id IN (SELECT id FROM sessions ORDER BY id DESC LIMIT ?) OR (? AND status = 'pending') "

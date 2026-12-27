@@ -5,27 +5,33 @@
   it can cost is booked in the ledger, and a call that could take the last 31 days over the cap is not made.
 
 Both offer other labs' models than OpenRouter does for free. ``describe`` tells whether a model is a general one: it
-returns the entry of the same model in OpenRouter's catalogue.
+returns the entry of the same model in OpenRouter's catalogue, or None. The model is then ``unlisted`` and may not sit.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import re
+import urllib.error
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
-from .config import ConstitutionConfig
+from .config import VERCEL_CREDIT, ConstitutionConfig
 from .ledger import OPENROUTER, SPENDING_DAYS, Ledger
-from .providers import Host, OpenRouter, ProviderError, send
+from .providers import Host, OpenRouter, ProviderError, one_line, send
 from .whip import ModelCard, Pacer, dearest_rates
 
 Describe = Callable[[str], Mapping[str, Any] | None]
 
 TEXT = {"input_modalities": ["text"], "output_modalities": ["text"]}
 FREE = {"prompt": "0", "completion": "0"}
+
+
+def slug(model_id: str) -> str:
+    return model_id.partition("/")[2].partition(":")[0]
 
 
 class Nvidia(Host):
@@ -54,9 +60,7 @@ class Nvidia(Host):
             model_id = listed.get(self._plain(f"{(labels.get('publisher') or [''])[0]}/{resource['name']}"))
             if not model_id or "nim_type_preview" not in labels.get("general", ()):  # it has no free endpoint
                 continue
-            twin = describe(model_id)
-            if twin is not None:
-                offers.append((model_id, resource["name"], twin))
+            offers.append((model_id, resource["name"], describe(model_id)))
         with ThreadPoolExecutor(8) as pool:
             return list(pool.map(lambda offer: self._entry(*offer), offers))
 
@@ -66,7 +70,9 @@ class Nvidia(Host):
         ``glm-5-3-flash``."""
         return re.sub(r"[._]", "-", model_id.lower())
 
-    def _entry(self, model_id: str, name: str, twin: Mapping[str, Any]) -> dict[str, Any]:
+    def _entry(self, model_id: str, name: str, twin: Mapping[str, Any] | None) -> dict[str, Any]:
+        if twin is None:
+            return {"id": f"{model_id}@{self.name}", "unlisted": True}
         try:
             spec = self._fetch(f"{self.CATALOGUE}/endpoints/{self.SHELF}/{urllib.parse.quote(name)}/spec")
             about, interface = (json.loads(part) if isinstance(part, str) else part or {}
@@ -120,8 +126,10 @@ class Nvidia(Host):
                 struck = self._struck.setdefault(exc.status, set())
                 struck.add(card.model_id)
                 if len(struck) > 1:
-                    raise ProviderError("account", f"NVIDIA refused two models, so it gets no more calls in this "
-                                                   f"session: {exc}") from exc
+                    enough = ProviderError("account", "NVIDIA refused two models, so it gets no more calls in this "
+                                                      f"session: {exc}")
+                    enough.status = exc.status
+                    raise enough from exc
             raise
 
     def _parse(self, raw: bytes) -> Any:
@@ -179,6 +187,7 @@ class Vercel(Host):
     SHOP = "https://vercel.com/ai-gateway/models"  # the only place that tells which models the free credit covers
     COVERED = re.compile(r'"copyString":"([^"]+)"(?:(?!"copyString").)*?"availableToFreeTier":(true|false)', re.DOTALL)
     PROVIDERS = 2  # how many of a model's providers may take a call: one can be down
+    CRUMBS = 0.02  # US dollars that may be too little for a single call
     SPENT_NOTE = "vercel refused at"  # when Vercel last said that the credit is used up
 
     def __init__(self, *args: Any, **options: Any):
@@ -193,17 +202,21 @@ class Vercel(Host):
         flags = {model_id: covered == "true" for model_id, covered in self.COVERED.findall(page)}
         if len(flags) < 100 or len(set(flags.values())) < 2:
             raise ValueError("the page about the free credit has another format than expected")
-        return [self._entry(model, twin) for model in self._fetch(f"{self.API}/models")["data"]
+        return [self._entry(model, describe(model["id"])) for model in self._fetch(f"{self.API}/models")["data"]
                 if flags.get(model["id"]) and model.get("type") == "language" and model.get("kind") != "router"
                 and not model.get("deprecated_at")
-                and not model["id"].startswith("perplexity/")  # it searches the web in every call, for a further fee
-                and (twin := describe(model["id"])) is not None]
+                and not model["id"].startswith("perplexity/")]  # it searches the web in every call, for a further fee
 
-    def _entry(self, model: Mapping[str, Any], twin: Mapping[str, Any]) -> dict[str, Any]:
+    def _entry(self, model: Mapping[str, Any], twin: Mapping[str, Any] | None) -> dict[str, Any]:
+        if twin is None:
+            return {"id": f"{model['id']}@{self.name}", "unlisted": True}
+        name, lab = twin.get("name"), (twin.get("name") or "").rpartition(": ")[0]
+        if lab and model.get("name") and slug(twin.get("id") or "") != slug(model["id"]):  # the twin is another version
+            name = f"{lab}: {model['name']}"
         prices = model.get("pricing") or {}
         efforts = [effort for option in model.get("reasoning_options") or () for effort in option.get("values") or ()]
         return {
-            "id": f"{model['id']}@{self.name}", "name": twin.get("name") or model.get("name") or model["id"],
+            "id": f"{model['id']}@{self.name}", "name": name or model.get("name") or model["id"],
             "created": model.get("released") or 0, "context_length": model.get("context_window"),
             "architecture": {f"{way}_modalities": (model.get("modalities") or {}).get(way)
                              for way in ("input", "output")},
@@ -219,23 +232,37 @@ class Vercel(Host):
     def _spent(self) -> float:
         return self._pacer.ledger.spent(self.name, self._pacer.now())
 
+    def _balance(self) -> float | None:
+        """What the account holds in US dollars, or None if Vercel does not say. A wrong key fails here, and so does an
+        account whose credit was bought."""
+        try:
+            balance = float(self._request("GET", "/credits")["balance"])
+        except ProviderError as exc:
+            if exc.kind == "account":
+                raise
+            return None
+        except (KeyError, TypeError, ValueError):
+            return None
+        if balance > VERCEL_CREDIT and not self._config.allow_bought_credit:
+            raise ProviderError("account", f"the Vercel account holds ${balance:.2f}, but the free credit is never "
+                                           f"more than ${VERCEL_CREDIT:g}. So these calls would cost bought credit. "
+                                           "Use the key of an account without it, or allow it by the rule "
+                                           "allow_bought_credit")
+        return balance
+
+    def _present_key(self) -> None:
+        self._balance()
+
     def open(self, calls: int) -> str:
         super().open(calls)
         self._offers.clear()
         cap, spent = self._config.vercel_cap_dollars, self._spent()
-        self._limit = cap
-        try:
-            credit = self._request("GET", "/credits")  # an invalid key fails here
-            balance = float(credit["balance"])
-        except ProviderError as exc:
-            if exc.kind == "account":
-                raise
-            return ""
-        except (KeyError, TypeError, ValueError):
-            return ""
+        self._limit, balance = cap, self._balance()
         if spent >= cap:
             raise ProviderError("account", self._capped())
-        if balance > 0:
+        if balance is None:
+            return ""
+        if balance > self.CRUMBS:
             self._limit = min(cap, spent + balance)
         elif self._pacer.now() - float(self._pacer.ledger.note(self.SPENT_NOTE) or 0) < 24 * 3600:
             # The credit of a new month may only appear after a call, so one is made each day in spite of the balance.
@@ -246,33 +273,48 @@ class Vercel(Host):
         return f"${self._spent():.2f} of ${self._config.vercel_cap_dollars:.2f} used in {SPENDING_DAYS} days"
 
     def _capped(self) -> str:
+        if self._limit < self._config.vercel_cap_dollars:
+            return "Vercel's free credit is nearly used up"
         return (f"the hard cap of ${self._limit:.2f} for {SPENDING_DAYS} days is reached: ${self._spent():.2f} are "
                 "spent or reserved")
 
+    @staticmethod
+    def _dearest(prices: Mapping[str, Any]) -> tuple[float, float, float] | None:
+        """US dollars for a prompt token, a completion token and a call, each at its dearest: for the longest prompt, at
+        the busiest hour. None if one of them is unknown."""
+        try:
+            rates = dearest_rates({**prices, "request": 0, "overrides": [
+                *({"prompt": tier["cost"]} for tier in prices.get("prompt_tiers") or ()),
+                *({"prompt": tier["cost"]} for tier in prices.get("input_cache_write_tiers") or ()),
+                {"prompt": prices.get("input_cache_write") or 0},
+                *({"completion": tier["cost"]} for tier in prices.get("completion_tiers") or ()),
+                {"completion": prices.get("internal_reasoning") or 0}]})
+            fee, peak = (float(amount) for amount in (prices.get("request") or 0, (
+                prices.get("peak_pricing") or {}).get("multiplier") or 1))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return None
+        if not rates or not 0 <= fee < math.inf or not 0 < peak < math.inf:
+            return None
+        return rates[0] * max(peak, 1) / 1e6, rates[1] * max(peak, 1) / 1e6, fee
+
     def _offer(self, card: ModelCard) -> Offer:
-        """The cheapest providers of a model. Read once in every session, because prices change, and each at its
-        dearest: for the longest prompt, at the busiest hour."""
+        """The cheapest providers of a model. Read once in every session, because prices change."""
         if card.wire_id not in self._offers:
-            found = []
-            for provider in self._fetch(f"{self.API}/models/{card.wire_id}/endpoints")["data"]["endpoints"]:
-                prices = provider["pricing"]
-                rates = dearest_rates({**prices, "request": 0, "overrides": [
-                    *({"prompt": tier["cost"]} for tier in prices.get("prompt_tiers") or ()),
-                    *({"prompt": tier["cost"]} for tier in prices.get("input_cache_write_tiers") or ()),
-                    {"prompt": prices.get("input_cache_write") or 0},
-                    *({"completion": tier["cost"]} for tier in prices.get("completion_tiers") or ()),
-                    {"completion": prices.get("internal_reasoning") or 0}]})
-                if rates and not provider.get("status"):  # which is 0 as long as it is up
-                    peak = float((prices.get("peak_pricing") or {}).get("multiplier") or 1)
-                    found.append((not provider.get("has_no_training"), sum(rates) * peak, provider["provider_name"],
-                                  rates[0] * peak / 1e6, rates[1] * peak / 1e6, float(prices.get("request") or 0)))
+            try:
+                providers = self._fetch(f"{self.API}/models/{card.wire_id}/endpoints")["data"]["endpoints"]
+            except (LookupError, OSError, ProviderError, TypeError, ValueError) as exc:
+                raise ProviderError("gone" if getattr(exc, "kind", "") == "gone" else "down",
+                                    f"Vercel's price list cannot be read: {one_line(exc)}") from exc
+            found = sorted((not provider.get("has_no_training"), sum(prices[:2]), provider["provider_name"], prices)
+                           for provider in providers if not provider.get("status")  # which is 0 as long as it is up
+                           for prices in [self._dearest(provider.get("pricing") or {})] if prices)
             if not found:
                 raise ProviderError("gone", "Vercel names no provider and no price for it")
-            found.sort()  # those that do not train on prompts first, and then the cheapest
+            # Those that do not train on prompts come first, and then the cheapest.
             chosen = [offer for offer in found if offer[0] == found[0][0]][:self.PROVIDERS]
-            _, _, names, prompt, completion, call = zip(*chosen, strict=True)
+            _, _, names, prices = zip(*chosen, strict=True)
             # If one fails and the other takes over, both may charge.
-            self._offers[card.wire_id] = Offer(names, sum(prompt), sum(completion), sum(call), not found[0][0])
+            self._offers[card.wire_id] = Offer(names, *map(sum, zip(*prices, strict=True)), private=not found[0][0])
         return self._offers[card.wire_id]
 
     def _payload(self, card: ModelCard, system: str, user: str, json_reply: bool) -> dict[str, Any]:
@@ -292,12 +334,13 @@ class Vercel(Host):
         size = 100 + sum(20 + len(message["content"].encode()) for message in payload["messages"])  # a token has at
         most = size * offer.prompt + payload["max_tokens"] * offer.completion + offer.call  # least one byte
         reservation = ledger.reserve(self.name, card.model_id, most, self._pacer.now(), self._limit)
-        if reservation is None:
-            raise ProviderError("account", f"{self._capped()}, and this call could cost ${most:.3f}")
+        if reservation is None:  # other calls may cost less, or give back most of what is reserved for them
+            raise ProviderError("capped", f"{self._capped()}, and this call could cost ${most:.3f}")
         try:
             body = self._request("POST", "/chat/completions", payload, seconds=self._config.senator_timeout_seconds)
         except ProviderError as exc:
-            if 400 <= exc.status < 500:  # so no provider has done anything
+            # Refused, or not even sent to its end, so no provider has done anything.
+            if 400 <= exc.status < 500 or isinstance(exc.__cause__, urllib.error.URLError):
                 ledger.settle(reservation, 0.0)
             raise
         cost = self._cost(body)
@@ -319,9 +362,11 @@ class Vercel(Host):
         usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
         for cost in (gateway.get("gatewayCost"), gateway.get("cost"), usage.get("cost")):
             try:
-                return max(0.0, float(cost))
+                dollars = float(cost)
             except (TypeError, ValueError):
                 continue
+            if 0 <= dollars < math.inf:
+                return dollars
         return None
 
     def _failure(self, status: int, body: Mapping[str, Any] | None, raw: bytes) -> ProviderError:
@@ -335,13 +380,13 @@ class Vercel(Host):
         if status == 402:
             self._pacer.ledger.take_note(self.SPENT_NOTE, repr(self._pacer.now()))
             return ProviderError("account", f"Vercel's free credit is used up: {text}")
-        if status == 403 and "free tier" in text.lower() or status == 404:
-            return ProviderError("gone", text)
+        if status == 403 and (kind == "no_providers_available" or "free tier" in text.lower()) or status == 404:
+            return ProviderError("gone", text)  # this model, while others can go on
         if status in (401, 403):
             return ProviderError("account", f"Vercel rejected {self.KEY}: {text}")
         if status in (400, 413, 422):
             return ProviderError("refused", text)
-        return ProviderError("busy", text)
+        return ProviderError("down" if status >= 500 else "busy", text)
 
 
 CLASSES: Mapping[str, type[Host]] = {host.name: host for host in (OpenRouter, Nvidia, Vercel)}
@@ -384,7 +429,11 @@ class Floor:
     def complete(self, card: ModelCard, system: str, user: str, *, json_reply: bool = False) -> str:
         return self.hosts[card.host].complete(card, system, user, json_reply=json_reply)
 
-    def readiness(self) -> dict[str, str]:
-        """How each host stands, for people."""
-        return {host.title: host.missing() or ", ".join(filter(None, ("ready", host.usage())))
-                for host in self.hosts.values()}
+    def readiness(self, ask: bool = False) -> dict[str, str]:
+        """How each host stands, for people. With ``ask``, the hosts are asked whether they take the keys."""
+        def stands(host: Host) -> str:
+            return host.missing() or (host.refusal() if ask else "") or ", ".join(filter(None, ("ready", host.usage())))
+
+        with ThreadPoolExecutor(len(self.hosts)) as pool:
+            return dict(zip((host.title for host in self.hosts.values()), pool.map(stands, self.hosts.values()),
+                            strict=True))
