@@ -281,7 +281,8 @@ def build_parser() -> argparse.ArgumentParser:
     veto.add_argument("reason", metavar="REASON")
     command("status", "show the merit of the senators, open bills, latest sessions, and what is ready to use")
     roster = command("roster", "show who is seated, who is on the bench, and who may not sit")
-    roster.add_argument("--refresh", action="store_true", help="fetch OpenRouter's model list even if a copy is fresh")
+    roster.add_argument("--refresh", action="store_true",
+                        help="fetch the model lists and the rankings even if the copies are fresh")
     midterms = command("midterms", "replace the senators with the least merit by the bench")
     midterms.add_argument("--force", action="store_true", help="hold them again in a quarter that has had them")
     return parser

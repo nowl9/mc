@@ -14,9 +14,11 @@ than good places in two, and a new model that no ranking knows yet stands in the
 
 from __future__ import annotations
 
+import itertools
 import json
 import re
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import cached_property
 from typing import Callable, Mapping, Sequence
@@ -32,7 +34,7 @@ NEUTRAL, NEUTRAL_WEIGHT = 0.5, 1.0
 ARENA = "https://datasets-server.huggingface.co/rows"
 OPENROUTER = "https://openrouter.ai/api/v1/models?sort=top-weekly"
 METR = "https://metr.org/assets/benchmark_results_1_1.yaml"
-PAGE = 100  # rows that Hugging Face returns at most
+PAGE, PAGES_AT_ONCE = 100, 5  # Hugging Face returns at most 100 rows
 
 SIZE = re.compile(r"a?\d+(\.\d+)?[bt]")
 DATE = re.compile(r"\d{4}|\d{6}|\d{8}")
@@ -66,14 +68,20 @@ def without_sizes(name: str) -> str:
 
 def arena(get: Get) -> list[str]:
     """The table that Arena itself shows first: all kinds of text, with style control. Its rows open the data set."""
-    rows: list[dict] = []
-    while True:
+    def page(start: int) -> list[dict]:
         query = urllib.parse.urlencode({"dataset": "lmarena-ai/leaderboard-dataset", "config": "text_style_control",
-                                        "split": "latest", "offset": len(rows), "length": PAGE})
-        page = [row["row"] for row in json.loads(get(f"{ARENA}?{query}"))["rows"]]
-        rows += [row for row in page if row["category"] == "overall"]
-        if not page or page[-1]["category"] != "overall":
-            break
+                                        "split": "latest", "offset": start, "length": PAGE})
+        return [row["row"] for row in json.loads(get(f"{ARENA}?{query}"))["rows"]]
+
+    rows: list[dict] = []
+    with ThreadPoolExecutor(PAGES_AT_ONCE) as pool:  # Hugging Face can take seconds for each
+        while len(rows) % (PAGES_AT_ONCE * PAGE) == 0:
+            starts = range(len(rows), len(rows) + PAGES_AT_ONCE * PAGE, PAGE)
+            found = [row for rows_of_a_page in pool.map(page, starts) for row in rows_of_a_page]
+            table = [*itertools.takewhile(lambda row: row["category"] == "overall", found)]
+            rows += table
+            if not table:
+                break
     if [row["rank"] for row in rows] != sorted(row["rank"] for row in rows) or rows[0]["rank"] != 1:
         raise ValueError("the rows are not in the order of the ranks")
     return [row["model_name"].removeprefix("NVIDIA-") for row in rows]  # whose models carry the lab's name there

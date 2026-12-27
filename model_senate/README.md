@@ -1,48 +1,88 @@
 # Model Senate
 
 A senate of AI models from competing labs answers a hard question. The models answer it independently, vote on each
-other's anonymous answers, and return one ruling with the strongest dissent. Use it from the command line, or from any
-LLM app that speaks MCP.
+other's anonymous answers, and return one ruling with the strongest dissent. You can veto it. Use it as a page in your
+browser, in Google Colab, on the command line, or from any LLM app that speaks MCP.
 
-It needs Python 3.12 or newer on Linux, macOS or WSL. Run the commands below in the folder that contains
-`model_senate/`, and in a virtual environment, because the Python that comes with the system often accepts no packages:
+![The page after a demo session: your desk with an open decision, the senate in a half circle, the Speaker in front of
+it, and the Supreme Court](page.png)
+
+## Open it in Google Colab
+
+[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/nowl9/mc/blob/main/model_senate/senate.ipynb)
+
+1. Press the play button. Google points out that the notebook is not one of its own: choose **Run anyway**.
+2. The first time, get a free key from OpenRouter and paste it into the page that opens. **Watch a demo** works without
+   a key.
+3. Ask your question.
+
+Nothing has to be installed, and Gemini takes part at once. ChatGPT joins when you press **Connect ChatGPT** and enter a
+code. For Claude, run `claude setup-token` once on your own computer and save the token in Colab's Secrets as
+`CLAUDE_CODE_OAUTH_TOKEN`.
+
+Colab forgets everything when a session ends. Two things make the next start a single click:
+
+- Save your keys in Colab's Secrets (the key icon on the left), under the names that the page shows.
+- Tick `remember_in_google_drive`, so that the senate keeps its rulings and merit points. It uses the folder
+  `model_senate` in your Drive. To move a senate from your computer to Colab, put its `senate.db` there. A
+  `constitution.json` in that folder [changes the rules](#change-the-rules).
+
+## Open it on your own computer
+
+It needs Python 3.12 or newer on Linux, macOS or WSL. Run the commands in the folder that contains `model_senate/`:
+
+```bash
+python -m model_senate.page            # opens the page in your browser
+python -m model_senate.page --dry-run  # a demo: scripted models, no key, no cost
+```
+
+The page needs no further packages. It shows what is still missing and how to get it, and only this computer can reach
+it. **Your desk** lists every ruling that you can still veto, also those that you asked for on the command line or from
+an LLM app.
+
+For the MCP server, and for Claude with an API key, install two packages. Do so in a virtual environment, because the
+Python that comes with the system often accepts none:
 
 ```bash
 python3 -m venv ~/senate-venv     # on Ubuntu, "sudo apt install python3-venv" comes first
 . ~/senate-venv/bin/activate      # again in every new terminal
-```
-
-## Try it
-
-This needs no key and no login, and costs nothing: every model is scripted, but everything between them is the real
-procedure.
-
-```bash
-python -m model_senate.cli --dry-run ask "Should we rebuild it or repair it?" --scenario challenge
-python -m model_senate.cli --dry-run status
-```
-
-`--scenario` can also be `consensus` or `congestion`. Dry runs keep a ledger of their own.
-
-## Set it up
-
-```bash
 pip install -r model_senate/requirements.txt
 ```
 
-| Who | Role | What it needs | What it costs |
+## What it needs
+
+The senators come from three hosts. **One key is enough**, and each further one brings more and better models:
+
+| Host | Key | What it costs |
+| --- | --- | --- |
+| OpenRouter's free models | `OPENROUTER_API_KEY` from <https://openrouter.ai/settings/keys> | Nothing |
+| NVIDIA's free endpoints | `NVIDIA_API_KEY` from <https://build.nvidia.com/settings/api-keys> | Nothing, for tests only |
+| Vercel's AI Gateway | `AI_GATEWAY_API_KEY` from <https://vercel.com/dashboard/ai-gateway/api-keys> | The free credit of $5 a month, never more |
+
+The leaders use your own plans. They are optional: if one is not set up, the next one takes the Speaker's chair, and the
+Supreme Court sits without it.
+
+| Leader | Speaker in | What it needs | What it costs |
 | --- | --- | --- | --- |
-| OpenRouter's free models | Senators | `OPENROUTER_API_KEY` from <https://openrouter.ai/settings/keys> | Nothing |
-| ChatGPT | Speaker in Q4 and Q1 | `npm install -g @openai/codex`, then `codex login` with your ChatGPT account | Your plan's quota, then any credits already on your account |
-| Claude | Speaker in Q2 | `ANTHROPIC_API_KEY` from <https://platform.claude.com/settings/keys> | Billed to that key |
-| Gemini | Speaker in Q3 | The [Antigravity CLI](https://antigravity.google/docs/cli/install), then `agy login` with your Google account | Your plan's quota |
+| ChatGPT | Q4 and Q1 | `npm install -g @openai/codex`, then `codex login` with your ChatGPT account | Your plan's quota, then any credits already on your account |
+| Claude | Q2 | `npm install -g @anthropic-ai/claude-code`, then `claude auth login` with your Claude account. Or `ANTHROPIC_API_KEY` | Your plan's quota. The key is billed |
+| Gemini | Q3 | The [Antigravity CLI](https://antigravity.google/docs/cli/install), then `agy login` with your Google account. Nothing in Colab | Your plan's quota |
 
-Only the OpenRouter key is required. If a leader is not set up, the next one takes the Speaker's chair, and the Supreme
-Court sits without it. `python -m model_senate.cli status` shows what is ready.
+The page and `python -m model_senate.cli status` show what is ready.
 
-OpenRouter's free models share 1,000 requests a day if your account has ever bought about $10 of credits, and 50
-otherwise. A session takes about 15. Some of these models only answer if <https://openrouter.ai/settings/privacy>
-allows their hosts to store and train on prompts.
+- **OpenRouter** grants 1,000 free requests a day if your account has ever bought about $10 of credits, and 50
+  otherwise. With OpenRouter alone, a session takes about 15. Some free models only answer if
+  <https://openrouter.ai/settings/privacy> allows their hosts to store and train on prompts.
+- **NVIDIA** offers its endpoints for testing and evaluation, may use what you send to improve its products, and forbids
+  personal and confidential data. It checks your phone number, and a key expires after six months. Popular models are
+  often overloaded there. The senate then prefers others, and gives up on a model that stays silent for two minutes.
+- **Vercel** wants a payment card on file before it grants the credit. The senate books the most that a call can cost
+  before it makes the call, and stops at $5 in any 31 days. The rule `vercel_cap_dollars` can lower that limit, and
+  nothing can raise it. Never buy credits there, because that ends the free ones, and leave auto-reload off.
+- **Claude** answers through Claude Code on your plan. If that fails and there is a key, the key is used and billed, and
+  the ruling says so. The rule `claude_route` can be `login` or `api` to allow only one of the two.
+- Every ruling names the exact models of its leaders, and says so if Gemini had to answer with the smaller model that
+  comes with Colab.
 
 ## Use it on the command line
 
@@ -55,18 +95,27 @@ python -m model_senate.cli midterms    # replace the two senators with the least
 ```
 
 `--json` prints any result as JSON. A session takes a few minutes, because calls to OpenRouter start 3.5 seconds apart.
+With `--dry-run` before the command, every model is scripted, and `--scenario` shows a `consensus`, a `challenge` or a
+`congestion`:
+
+```bash
+python -m model_senate.cli --dry-run ask "Should we rebuild it or repair it?" --scenario challenge
+```
 
 ## Use it from an LLM app
 
 The server is `python -m model_senate.mcp_server`. It offers `consult_senate`, `senate_status`, `veto_bill` and
 `run_midterms`. Replace the paths below with your own; `which python` prints the second one.
 
-**Claude Code.** Give the Anthropic key to this server only. If you export it in your shell, Claude Code itself uses it
-instead of your subscription. `-P` keeps Python from loading files of the project that is open.
+Name the keys that you have: `OPENROUTER_API_KEY`, `NVIDIA_API_KEY` and `AI_GATEWAY_API_KEY`.
+
+**Claude Code.** `-P` keeps Python from loading files of the project that is open. If you want Claude to answer with an
+`ANTHROPIC_API_KEY`, give it to this server only: if you export it in your shell, Claude Code itself uses it instead of
+your subscription.
 
 ```bash
 claude mcp add --scope user --transport stdio senate \
-  --env PYTHONPATH=/path/to/mc --env OPENROUTER_API_KEY=... --env ANTHROPIC_API_KEY=... \
+  --env PYTHONPATH=/path/to/mc --env OPENROUTER_API_KEY=... --env NVIDIA_API_KEY=... \
   -- /path/to/python -P -m model_senate.mcp_server
 ```
 
@@ -77,7 +126,7 @@ claude mcp add --scope user --transport stdio senate \
 command = "/path/to/python"
 args = ["-m", "model_senate.mcp_server"]
 cwd = "/path/to/mc"
-env_vars = ["OPENROUTER_API_KEY", "ANTHROPIC_API_KEY"]  # passed on from your shell
+env_vars = ["OPENROUTER_API_KEY", "NVIDIA_API_KEY", "AI_GATEWAY_API_KEY"]  # passed on from your shell
 ```
 
 **Claude Desktop**, in `claude_desktop_config.json`:
@@ -90,9 +139,9 @@ env_vars = ["OPENROUTER_API_KEY", "ANTHROPIC_API_KEY"]  # passed on from your sh
       "args": ["-P", "-m", "model_senate.mcp_server"],
       "env": {
         "PYTHONPATH": "/path/to/mc",
-        "PATH": "/folders/that/contain/codex/and/agy:/usr/bin:/bin",
+        "PATH": "/folders/that/contain/codex/claude/and/agy:/usr/bin:/bin",
         "OPENROUTER_API_KEY": "...",
-        "ANTHROPIC_API_KEY": "..."
+        "NVIDIA_API_KEY": "..."
       }
     }
   }
@@ -133,7 +182,28 @@ veto it, which settles the merit of everyone involved:
 | It ranked a vetoed bill first | -2 |
 | It challenged a vetoed bill, or left it off its ballot | +2 |
 
-With the first question of a quarter, the two senators with the least merit lose their seats to the bench.
+## Who gets a seat
+
+Every lab except OpenAI, Google and Anthropic gets at most one seat, and there are twelve. A lab is represented by its
+best free model or, if it has none, by its best model on Vercel's credit. The best labs' models sit, and the others wait
+on the bench. A model that its host calls overloaded comes after all others.
+
+Three public rankings decide which model is better:
+
+| Ranking | What it measures | Weight |
+| --- | --- | --- |
+| [Arena](https://arena.ai) | Which of two anonymous answers people prefer | 1 |
+| [OpenRouter](https://openrouter.ai/rankings) | How much a model was used in the last week | 0.5 |
+| [METR](https://metr.org/time-horizons) | How long a task can be that the model still completes | 1 |
+
+A model gets a share from each ranking that knows it, and one neutral vote, so that a single good place proves less than
+two. METR has added no models since May 2026, so for now it knows none of the candidates and decides nothing.
+
+**Midterms** come with the first question of a quarter, or when you ask for them. The model lists and the rankings are
+read again. The two senators with the least merit lose their seats to the best models on the bench, and if a lab has a
+clearly better new model, that one takes over the lab's seat. `python -m model_senate.cli roster` shows the places of
+every candidate, and why a model may not sit.
+
 
 ## Change the rules
 
@@ -143,20 +213,25 @@ you want to change. [`config.py`](config.py) lists them all; a misspelt one is a
 ```json
 {
   "speaker_rotation": {"Q1": "claude"},
-  "allow_micro_budget_seats": true,
-  "max_cost_per_1m_tokens": 0.10,
+  "hosts": ["openrouter", "nvidia"],
+  "vercel_cap_dollars": 2.0,
+  "arena_weight": 1.0,
+  "midterm_successions": false,
+  "claude_route": "login",
   "quorum": 0.6,
   "pocket_sign_hours": 72,
   "pocket_sign_on_next_query": false
 }
 ```
 
-`allow_micro_budget_seats` seats `tencent/hy4-flash` (about $0.09 per million tokens) from your OpenRouter credits. It
-is off by default, and then no request can go to a paid model. `amazon/ergo-1.0` is on the list too, but costs $2.00 and
-so stays above the cap.
+`"allow_micro_budget_seats": true` also seats `tencent/hy4-flash` (about $0.09 per million tokens) from your OpenRouter
+credits. It is off by default, and then no request to OpenRouter can go to a paid model. `max_cost_per_1m_tokens` is its
+price cap.
 
 ## Where the specification left room
 
+- **Three hosts, the rankings and the succession of a lab's better model** are additions. They decide which models sit.
+  How the senate works is as specified.
 - **Only the question is reworded.** The context goes to the models as it is, so that no evidence is lost. Keep your
   own opinion out of it.
 - **A YEA on a vetoed bill costs 2 points**, as the text says. The score formula has no term for it, so it got one.
@@ -169,26 +244,28 @@ so stays above the cap.
 - **A family never gets two seats**, so a senator can survive the midterms if no bench model may legally replace it.
 - **Midterms do not judge a senator that joined after the latest session**, because there is nothing to judge it by.
   One that loses its seat sits out for the rest of the quarter.
-- **The cost cap applies to the average** of a model's input and output price.
+- **The price caps apply to the average** of a model's input and output price.
 - **Quarters are in UTC**, and the first midterms come in the quarter after the senate first sat.
 
 ## What leaves your machine
 
 - Your question and context go to the Speaker. The framed question and the context go to every senator, whose hosts may
   store them and train on them, and in a Supreme Court case to the other two leaders as well. Leave out secrets and
-  personal data.
+  personal data. On Vercel, the senate uses providers that promise not to train on prompts, if a model has any.
+- The model lists and rankings come from the hosts, huggingface.co and metr.org. These requests say nothing about you.
 - Questions, their context, bills, ballots and rulings are kept in `~/.local/share/model_senate/senate.db`, which only
   you can read. To start over, quit the apps that use the senate and delete the file. `--db` or `MODEL_SENATE_DB` puts
-  it elsewhere.
-- ChatGPT and Gemini run through coding agents. They start in an empty folder, without your API keys and with their
-  tools switched off, except for one in Codex: it cannot write, but it can tell whether a guessed line is in a file.
+  it elsewhere. In Colab, the file is on Google's machine, and in your Drive if you wish.
+- Keys are never written to a file. One that you enter on the page is used until the program ends.
+- The leaders run through coding agents. They start in an empty folder, without your API keys and with their tools
+  switched off, except for one in Codex: it cannot write, but it can tell whether a guessed line is in a file.
 - ChatGPT also reads your global `~/.codex/AGENTS.md`, and every Codex skill that a text names as `$name`. To keep them
   out, start the senate with a `CODEX_HOME` of its own and log in there with `codex login`. Skills in `~/.agents/skills`
   are still read.
 - `agy` keeps a copy of each prompt under `~/.gemini/antigravity-cli`. While it works, other users of the same machine
   can see the prompt in the list of processes.
-- Google and OpenAI allow their command-line tools to run without a person at the keyboard, but have rules on how. Read
-  their terms before you use the senate for more than your own questions.
+- Anthropic, Google and OpenAI allow their command-line tools to run without a person at the keyboard, but have rules on
+  how. Read their terms before you use the senate for more than your own questions.
 
 ## Tests
 

@@ -17,7 +17,6 @@ import re
 import secrets
 import sys
 import threading
-import time
 import webbrowser
 from dataclasses import asdict
 from datetime import datetime
@@ -149,6 +148,7 @@ class Setup:
     }
     KEYS = {host.title: (host.KEY, host.KEYS_AT) for host in CLASSES.values()}
     KEEPING = "A key that you enter here is used until this program ends. To keep it, set the variable in your shell."
+    LOG = "The window in which this program runs says more."
     CONNECTS: frozenset[str] = frozenset()  # the parts that a button can set up
 
     def __init__(self) -> None:
@@ -201,6 +201,7 @@ class Office:
         self._ticket = ""  # of the latest question, so that one click cannot start two sessions
         self._earlier: Session | None = None  # the chamber's session before the latest question
         self.busy = ""  # what a thread is doing now, besides a session
+        self._jobs: list[tuple[str, Callable[[], None], bool]] = []  # that one and those that wait for it
         self.problem = ""
         self.message = ""
         self.status: dict[str, Any] | None = None
@@ -218,7 +219,7 @@ class Office:
             self.problem = str(exc)
         except Exception as exc:
             log.exception("a call of the page failed")
-            self.problem = f"Unexpected {type(exc).__name__}. The log says more."
+            self.problem = f"Unexpected {type(exc).__name__}. {self.setup.LOG}"
         return self.state()
 
     # ---- the calls
@@ -300,12 +301,9 @@ class Office:
                 self.problem = f"{name} is not connected: {exc}"
             except Exception as exc:
                 log.exception("connecting failed")
-                self.problem = f"{name} is not connected, because of an unexpected {type(exc).__name__}."
+                self.problem = f"{name} is not connected: unexpected {type(exc).__name__}. {self.setup.LOG}"
             else:
-                while self.busy:
-                    time.sleep(0.2)
-                with contextlib.suppress(SenateError):
-                    self._work(self.LOOKING, lambda: None, reopen=True)
+                self._work(self.LOOKING, lambda: None, reopen=True)
             finally:
                 self.setup.connecting.discard(name)
 
@@ -329,23 +327,28 @@ class Office:
         return self.chamber.session
 
     def _work(self, doing: str, work: Callable[[], None], *, reopen: bool = False) -> None:
-        """Do something in a thread, and look how the senate stands afterwards."""
+        """Do something in a thread, after what is being done already, and look how the senate stands afterwards."""
         with self._lock:
-            if self.busy:
-                raise SenateError(f"One moment please. {self.busy}.")
-            self.busy, self.problem, self.message = doing, "", ""
+            self.problem = self.message = ""
+            self._jobs.append((doing, work, reopen))
+            if len(self._jobs) == 1:
+                self.busy = doing
+                threading.Thread(target=self._do_jobs, daemon=True).start()
 
-        def run() -> None:
-            try:
-                self._attempt(work)
-                with self._lock:
-                    if reopen and not self._deliberating():
-                        self.chamber = None  # so that it is opened again with today's keys and rules
+    def _do_jobs(self) -> None:
+        while self._jobs:
+            self.busy, work, reopen = self._jobs[0]
+            self._attempt(work)
+            with self._lock:
+                if reopen and not self._deliberating():
+                    self.chamber = None  # so that it is opened again with today's keys and rules
+            if len(self._jobs) == 1:
                 self._attempt(self._survey)
-            finally:
-                self.busy = ""
-
-        threading.Thread(target=run, daemon=True).start()
+            with self._lock:
+                del self._jobs[0]
+                if not self._jobs:
+                    self.busy = ""
+                    return
 
     def _attempt(self, work: Callable[[], None]) -> None:
         try:
@@ -354,7 +357,7 @@ class Office:
             self.problem = str(exc)
         except Exception as exc:
             log.exception("the page's work failed")
-            self.problem = f"Unexpected {type(exc).__name__}. The log says more."
+            self.problem = f"Unexpected {type(exc).__name__}. {self.setup.LOG}"
 
     def _survey(self) -> None:
         chamber = self._chamber()

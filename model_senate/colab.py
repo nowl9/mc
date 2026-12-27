@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import logging
 import os
 import re
 import shutil
@@ -26,6 +27,8 @@ from .providers import one_line, run
 CALLBACK = "model_senate.page"
 DRIVE = Path("/content/drive")
 KEPT = DRIVE / "MyDrive/model_senate"  # the folder in Google Drive
+
+LOG = "~/.model_senate/log.txt"
 
 office: Office | None = None  # one for each runtime, so that running the cell again loses nothing
 _connected = False  # whether the ledger is kept in Google Drive
@@ -45,6 +48,7 @@ class ColabSetup(Setup):
                   "Secrets as CLAUDE_CODE_OAUTH_TOKEN, then press Look again"}
     KEEPING = ("A key that you enter here is gone when Colab ends the session. To keep it, click the key icon at the "
                "left edge of Colab, save it there under the name in the field, and allow this notebook to read it.")
+    LOG = f"More is in {LOG}."
     CONNECTS = frozenset({"ChatGPT"})
     SECRETS = (*(key for key, _ in Setup.KEYS.values()), "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY")
 
@@ -65,11 +69,11 @@ class ColabSetup(Setup):
                 continue
             try:
                 value = (userdata.get(name) or "").strip()
-            except (userdata.SecretNotFoundError, userdata.NotebookAccessError):
-                continue
             except userdata.TimeoutException:  # Colab may still be asking the user. A second request would ask again
                 raise SenateError(f"Colab wants to know whether this notebook may read {name}. Choose Grant access, "
                                   "then press Look again under Set up.") from None
+            except Exception:  # there is no such secret, or this notebook may not read it
+                continue
             if value:
                 os.environ[name] = value
         if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") and not shutil.which("claude"):
@@ -174,6 +178,9 @@ def start(keep_in_drive: bool = False) -> None:
         if office and office.chamber:
             office.chamber.ledger.close()
         told = restore(work) if connected else ""
+        file = Path(LOG).expanduser()
+        file.parent.mkdir(exist_ok=True)
+        logging.basicConfig(filename=file)
         office, _connected = open_office(options, ColabSetup(), after=keep), connected
         office.look()
         office.message = told

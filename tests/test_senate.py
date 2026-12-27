@@ -1883,10 +1883,16 @@ METR_FILE = "benchmark_name: x\nresults:\n" + "".join(f"""\
 
 def test_the_three_rankings_are_read():
     get, seen = publish(ranked_rows(231), METR_FILE)
-    assert read("arena", get) == [f"Model {place}" for place in range(1, 231)] and len(seen) == 3
+    assert read("arena", get) == [f"Model {place}" for place in range(1, 231)] and len(seen) == 5
     assert read("openrouter", get)[:2] == ["x/model-0", "x/model-1"], "no aliases"
     assert read("metr", get)[:2] == ["model_11_inspect", "model_10_inspect"] and len(read("metr", get)) == 12
     assert Ranking(read("metr", get)).place("x/model-11") == 1
+
+
+@pytest.mark.parametrize("models, pages", [(499, 5), (500, 10), (501, 10), (1000, 15)])
+def test_a_long_table_is_read_to_its_end(models, pages):
+    get, seen = publish(ranked_rows(models + 1))
+    assert read("arena", get) == [f"Model {place}" for place in range(1, models + 1)] and len(seen) == pages
 
 
 @cases("source, get, complaint", {
@@ -5205,9 +5211,10 @@ def test_what_the_page_says_when_something_is_wrong(make, caplog):
     assert shown.call("ask", "one", "  ")["problem"] == "There is no question yet."
     for call in (["_work"], ["__class__"], [None], [["state"]]):
         assert "unknown" in shown.call(*call)["problem"]
-    assert shown.call("ask")["problem"] == "Unexpected TypeError. The log says more." and "ask()" in caplog.text
+    more = "The window in which this program runs says more."
+    assert shown.call("ask")["problem"] == f"Unexpected TypeError. {more}" and "ask()" in caplog.text
     senate.chamber.midterms = lambda: 1 / 0
-    assert shown.midterms()["problem"] == "Unexpected ZeroDivisionError. The log says more."
+    assert shown.midterms()["problem"] == f"Unexpected ZeroDivisionError. {more}"
     senate.chamber.floor.missing = lambda: "NO KEY"
     assert shown.call("ask", "two", "What now?")["problem"] == "NO KEY"
     del senate.chamber.floor.missing
@@ -5397,7 +5404,8 @@ class TimeoutException(Exception):
 def google(monkeypatch, tmp_path):
     """Colab's own modules. ``google.secrets`` maps a name to a secret or an error, ``google.shown`` holds the output of
     the cell, and ``google.callbacks`` what the page can call."""
-    google = SimpleNamespace(secrets={}, asked=[], shown=[], callbacks={}, mounted=[], drive=tmp_path / "drive")
+    google = SimpleNamespace(secrets={}, asked=[], shown=[], callbacks={}, mounted=[], logs=[],
+                             drive=tmp_path / "drive")
 
     def get(name: str) -> str:
         google.asked.append(name)
@@ -5423,6 +5431,7 @@ def google(monkeypatch, tmp_path):
     monkeypatch.setattr(colab, "KEPT", google.drive / "MyDrive/model_senate")
     monkeypatch.setattr(colab, "office", None)
     monkeypatch.setattr(colab, "_connected", False)
+    monkeypatch.setattr(colab.logging, "basicConfig", lambda filename: google.logs.append(filename))
     environment = dict(os.environ)
     yield google
     os.environ.clear()
@@ -5527,7 +5536,7 @@ echo "$@" >> {tmp_path}/npm.txt
     assert (tmp_path / "codex.txt").read_text() == "login --device-auth\n" * 2
 
 
-def test_the_page_in_colab(google):
+def test_the_page_in_colab(google, tmp_path):
     for _ in range(2):
         colab.start()
     first, again = google.shown
@@ -5538,6 +5547,7 @@ def test_the_page_in_colab(google):
     rows = {row["name"]: row for row in reply["view"]["setup"]}
     assert rows["ChatGPT"]["connect"] and not rows["Claude"]["connect"] and "Colab's Secrets" in rows["Claude"]["state"]
     assert "key icon" in reply["view"]["keeping"] and not google.mounted
+    assert google.logs == [tmp_path / ".model_senate/log.txt"] and google.logs[0].parent.is_dir()
     colab.start()
     assert colab.office is office, "another run of the cell loses nothing"
 

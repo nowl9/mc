@@ -48,6 +48,7 @@ A session was broken off, because the server that held it was stopped, and there
 framework starts a server for every call, do not ask again before it keeps one connection open, or starts the server \
 with --wait 900."""
 
+
 async def off_loop(work: Callable[[], T]) -> T:
     """Do blocking work in a thread. Since mcp 2.1 a client only sees the text of a ToolError."""
     try:
@@ -148,7 +149,8 @@ def build_server(senate: Callable[[], Chamber], wait_seconds: float = WAIT_SECON
 
     @server.tool()
     async def run_midterms() -> dict[str, Any]:
-        """Hold this quarter's midterms: the senators with the least merit lose their seats to the bench.
+        """Hold this quarter's midterms: the senators with the least merit lose their seats to the bench, and if a lab
+        has a clearly better new model, it takes over the lab's seat. Public rankings decide which model is better.
 
         They take place by themselves with the first question of a quarter, and only once in each quarter. Call this
         when the human user asks for it.
