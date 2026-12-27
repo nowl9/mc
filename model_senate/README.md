@@ -282,6 +282,8 @@ up to the same limit of $5.
   have recused themselves. A seat that is only rate-limited does.
 - **Only the question is reworded.** The context goes to the models as it is, so that no evidence is lost. Keep your
   own opinion out of it.
+- **The labels are `Bill_1` to `Bill_N`,** unless the question or an answer speaks of bills itself. Then they have
+  higher numbers, so that nobody takes a law or an invoice for an answer.
 - **A YEA on a vetoed bill costs 2 points**, as the text says. The score formula has no term for it, so it got one.
 - **NAY** means that a senator could have ranked the bill and left it off its ballot. A second or third choice is
   neither YEA nor NAY.

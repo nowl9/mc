@@ -104,7 +104,7 @@
 /* the chamber: the senate in a half circle, the Speaker in front of it, the Court on its own bench */
 .ms .chamber { margin-top: 32px; }
 .ms .house { display: grid; gap: 14px; }
-.ms .house, .ms .bench { break-inside: avoid; }  /* on paper */
+@media print { .ms { padding-bottom: 0; } .ms .house, .ms .bench { break-inside: avoid; } }  /* or the last sheet could be empty and dark */
 .ms .caption { max-width: 60ch; }
 .ms .seats { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 16px 6px; padding: 18px 10px; border-radius: 20px; background: var(--senate-field); }
 .ms .dais { display: grid; justify-items: center; padding: 14px 10px; border-radius: 20px; background: var(--speaker-field); }
@@ -217,9 +217,10 @@ const el = (tag, options, ...children) => {
 const button = (title, onclick, options) => el('button', {type: 'button', onclick, ...options}, title);
 
 /* The little Markdown that models use: headings, lists, tables, code, rules, bold and italics. */
+const lines = source => source.split('\n').flatMap((line, at) => at ? [el('br'), line] : line);
 const inline = source => source.split(/(\*\*[^*\n]+\*\*|`+[^`\n]+`+|\*[^*\s](?:[^*\n]*[^*\s])?\*)/).flatMap(part =>
   /^\*\*.+\*\*$/.test(part) ? el('b', null, part.slice(2, -2)) : /^`.+`$/.test(part) ? el('code', null, part.replace(/^`+|`+$/g, ''))
-  : /^\*[^*].*\*$/.test(part) ? el('i', null, part.slice(1, -1)) : part.split('\n').flatMap((line, at) => at ? [el('br'), line] : line));
+  : /^\*[^*].*\*$/.test(part) ? el('i', null, part.slice(1, -1)) : lines(part));
 const RULE = /^\s*([-*_])(\s*\1){2,}\s*$/, ITEM = /^\s*([-*+]|\d+[.)])\s+/;
 /* A tab is as wide as four spaces. Below an item, only so much is cut off as belongs to the list, because in code a tab can have a meaning. */
 const depth = line => [...line.match(/^\s*/)[0]].reduce((sum, space) => sum + (space === '\t' ? 4 : 1), 0);
@@ -493,20 +494,20 @@ const page = ruling => {
   const [opener, form] = ruling.veto_until ? veto(ruling, 'Veto this ruling') : [];
   const asides = [
     ruling.decision && el('div', null, el('h3', null, 'How it was decided'), el('p', {class: 'small'}, ruling.decision),
-      ruling.framed_by && el('details', {class: 'small', style: 'margin-top:8px'}, el('summary', null, 'The question as the senate got it'), el('p', {style: 'white-space:pre-wrap;margin-top:6px'}, ruling.docket.question),
+      ruling.framed_by && el('details', {class: 'small', style: 'margin-top:8px'}, el('summary', null, 'The question as the senate got it'), el('p', {style: 'white-space:pre-wrap;margin-top:6px'}, lines(ruling.docket.question)),
         el('p', {class: 'dim', style: 'margin-top:8px'}, `Worded by ${ruling.framed_by.leader} (${ruling.framed_by.model}). The answers were judged on:`), el('ul', {style: 'padding-left:1.2em'}, ruling.docket.criteria.map(each => el('li', null, each))))),
     votes.length > 1 && el('div', null, el('h3', null, 'The floor vote'), el('p', {class: 'small dim'}, 'Points: 3 for a first choice, 2 for a second, 1 for a third'),
       el('div', {class: 'votes'}, votes.map(seat => [el('span', null, (seat.won ? '★ ' : '') + seat.name), ' ', el('b', null, seat.points),
         el('div', {class: 'track' + (seat.won ? ' won' : ''), title: `${seat.name}: ${count(seat.points, 'point', 'points')}, ${count(seat.first_choices, 'first choice', 'first choices')}`}, el('i', {style: `width:${100 * seat.points / most}%`}))]))),
     ruling.recusals && ruling.recusals.length > 0 && el('div', null, el('h3', null, 'Who recused itself'),
       el('ul', {class: 'small', style: 'padding-left:1.2em'}, ruling.recusals.map(each => el('li', null, el('b', null, each.name), ` from ${each.from}: `, linked(each.why))))),
-    ruling.midterms && el('div', null, el('h3', null, 'Midterms before this session'), el('p', {class: 'small', style: 'white-space:pre-line'}, ruling.midterms)),
+    ruling.midterms && el('div', null, el('h3', null, 'Midterms before this session'), el('p', {class: 'small'}, lines(ruling.midterms))),
     ruling.warnings && ruling.warnings.length > 0 && el('div', null, el('h3', null, 'Good to know'), el('ul', {class: 'small', style: 'padding-left:1.2em'}, ruling.warnings.map(each => el('li', null, linked(each))))),
   ].filter(Boolean);
   return el('div', ruling.veto_until ? {'data-until': ruling.veto_until} : null,
     el('div', {class: 'row'}, el('span', {class: 'pill left ' + ruling.status}, STATUS[ruling.status]), button('Close', () => { reading = null; reader(); })),
     el('h2', {class: 'title clamp', title: ruling.question}, ruling.question),
-    el('details', {class: 'small whole', style: 'margin-bottom:8px'}, el('summary', null, 'The whole question'), el('p', {style: 'white-space:pre-wrap;margin-top:6px;max-width:70ch'}, ruling.question)),
+    el('details', {class: 'small whole', style: 'margin-bottom:8px'}, el('summary', null, 'The whole question'), el('p', {style: 'white-space:pre-wrap;margin-top:6px;max-width:70ch'}, lines(ruling.question))),
     el('p', {class: 'dim'}, ruling.author && `The answer is by ${ruling.author}. `,
       ruling.author && ruling.speaker && ruling.speaker !== 'none' && `${ruling.speaker} wrote it up` + (ruling.written_by ? ` (${ruling.written_by}). ` : '. '), ruling.convened_at && when(ruling.convened_at) + '.'),
     el('div', {class: asides.length ? 'columns' : 'block'},
@@ -562,6 +563,7 @@ const chamber = () => {
       ? el('a', {href: '#ms-reader', onclick: event => { event.preventDefault(); read(undefined); }}, end.ruling ? 'Read the ruling' : 'Why no ruling') : title)).filter(Boolean));
   $('court-text').textContent = sits ? `${sits.why} It chooses between ${sits.reviewed.join(' and ')}.` + (sits.recused.length ? ` Recused as authors: ${sits.recused.join(', ')}.` : '')
     : over ? senators.some(seat => seat.won) ? 'Not needed this time. One answer won the floor, and nobody challenged it.' : 'There was nothing to decide.'
+    : !rules.supermajority ? ''  // they cannot be read, and a message says so
     : `Convenes if no answer wins ${Math.round(100 * rules.supermajority)}% of the vote, or if a senator finds an error in one. The ${rules.merit_justices === 1 ? 'senator' : word(rules.merit_justices) + ' senators'} with the most merit then ${able.length ? 'join' : 'decide'}${rules.merit_justices === 1 ? 's' : ''}${able.length ? ' ' + able.join(' and ') : ''}.`;
   person();
   arrange();
@@ -662,7 +664,7 @@ document.getElementById('ms').addEventListener('copy', event => {
   if (around.nodeType === 3) around = around.parentNode;
   for (; /^(PRE|OL|UL|TR|TABLE)$/.test(around.nodeName); around = around.parentNode) { const frame = around.cloneNode(); frame.append(part); part = frame; }
   const box = el('div', null, part);
-  box.querySelectorAll('button, form, summary, details:not([open]), [hidden]').forEach(node => node.remove());
+  box.querySelectorAll('button, form, details:not([open]), [hidden]').forEach(node => node.remove());
   box.querySelectorAll('p, pre, li, ol, ul, h3, h4').forEach(node => node.textContent || node.remove());  // a triple click reaches into the next one
   event.preventDefault();
   event.clipboardData.setData('text/plain', String(picked));

@@ -20,6 +20,7 @@ model that has nothing against a question.
 from __future__ import annotations
 
 import contextlib
+import itertools
 import logging
 import queue
 import random
@@ -37,8 +38,8 @@ from .config import LEADER_TITLES, LEADERS, ConstitutionConfig, Quarter, SenateE
 from .ledger import Ballot, Bill, Ledger, LedgerError, Midterms, Score, Seat, SessionRecord, Veto, stamp
 from .providers import ProviderError, Reply, clean, one_line
 from .replies import (
-    LABEL, SPELLING, Docket, Malformed, Opinion, about_refusals, declines, heed, numbers_of_bills, parse_ballot,
-    parse_docket, parse_opinion, relabel, split_ruling)
+    LABEL, Docket, Malformed, Opinion, about_refusals, declines, heed, parse_ballot, parse_docket, parse_opinion,
+    relabel, split_ruling)
 from .scout import Get, key
 from .whip import ROUNDING, SEATED_HOSTS, Bench, Host, ModelCard, Roster, Whip, host_of, merit_order, quorum
 
@@ -47,6 +48,7 @@ T = TypeVar("T")
 BORDA = (3, 2, 1)
 WITHHELD = "[name withheld]"
 ASIDE = 2  # how many models may recuse themselves from one seat in a round, before it stays empty
+UNUSUAL = 501  # the first label if the asker or an answer speaks of bills, because few of them have such a number
 STRIKES = 3  # how many models of one host may fail in a row because of the host, before it lends no more stand-ins
 
 log = logging.getLogger("model_senate")
@@ -635,11 +637,13 @@ class Session:
             for desk, _ in filed:
                 desk.draft = "This answer was set aside, because more models recused themselves than answered."
             return
-        # The asker may have a Bill 1, too, or bills 1 to 3, and an answer can tell of Senate Bill 8. Then the labels go
-        # on after the highest of these numbers.
-        known = re.findall(r"\d+", brief) if SPELLING.search(brief) else []
-        known += [number for _, text in filed for number in numbers_of_bills(text)]
-        first = 1 + max((int(number) for number in known if len(number) < 5), default=0)
+        first, texts = 1, (brief, *(text for _, text in filed))
+        if any(re.search(r"(?<![^\W_])bills?(?![^\W\d_])", text, re.IGNORECASE) for text in texts):
+            # The asker can have a Bill 1, too, and an answer can tell of Senate Bill 8 or of a bill 3 days late. So no
+            # label has a number that is there already, or that others may add to such a text.
+            seen = {int(number) for text in texts for number in re.findall(r"\d+", text) if len(number) < 5}
+            first = next(number for number in itertools.count(UNUSUAL, len(filed))
+                         if seen.isdisjoint(range(number, number + len(filed))))
         numbers = self.chamber.rng.sample(range(first, first + len(filed)), len(filed))
         for (desk, text), number in zip(filed, numbers, strict=True):
             desk.bill = Bill(f"Bill_{number}", desk.voice.model_id, text)
