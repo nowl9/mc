@@ -449,6 +449,8 @@ class Floor:
             try:
                 return self.hosts[name].open(calls[name])
             except ProviderError as exc:
+                if exc.status not in (0, 429):  # what is used up for today, or for this month, comes back by itself
+                    self.hosts[name].closed = exc
                 return exc
 
         if not calls:

@@ -136,12 +136,14 @@ def scene(session: Session, who: Directory) -> dict[str, Any]:
         # A seat shows whose answer it holds. Another model may have cast its vote, if that one did not answer again.
         voice, senator = desk.bill.author if desk.bill else desk.voice.model_id, desk.senator.model_id
         state, recused = desk.state, aside.get(key(voice), "")
-        if recused and state == "working":  # it has nothing to do with that any more
-            state = "replaced"
-        elif state in ("recused", "silent"):
+        if state in ("recused", "silent"):
             state = "recused" if recused else "silent"
         return {
-            **who.face(senator), "state": state, "bill": desk.draft, "recused": aside.get(key(senator), ""),
+            **who.face(senator), "state": state, "recused": aside.get(key(senator), ""),
+            # The senate does not search for the one model that has nothing against a question. So nobody can read an
+            # answer before it is known whether there will be a ruling.
+            "bill": desk.draft and (desk.draft if session.stage != "bills" else
+                                    "You can read it when all have answered."),
             "voice": {**who.face(voice), "recused": recused} if voice != senator else None,
             "voter": who.face(ballot.senator)["name"] if ballot and ballot.senator != voice else "",
             "points": tally.points[label] if counted else None,
@@ -157,12 +159,12 @@ def scene(session: Session, who: Directory) -> dict[str, Any]:
         known = {"id": "", "name": member, "lab": LABS[member]} if member in LABS else who.face(member)
         return {**known, "leader": member in LABS, "vote": name(opinion.vote) if opinion else "",
                 "opinion": plain(opinion.opinion) if opinion else "", "recused": aside.get(key(member), ""),
+                "left": member in session.left,
                 "model": opinion.model if opinion and member in LABS else ""}
 
     return {
         "stage": session.stage, "now": who.spell_out(session.log[-1][1]) if session.log else "",
         "presiding": session.presiding,
-        "docket": asdict(session.docket) if session.docket else None,
         "framed_by": asdict(session.framed_by) if session.framed_by else None,
         "written_by": asdict(session.written_by) if session.written_by else None,
         "absent": {LEADER_TITLES[leader]: why for leader, why in session.absent.items()},
@@ -530,6 +532,8 @@ class Office:
                         for row in leaders],
             "setup": setup, "keeping": self.setup.KEEPING, "notebook": self.setup.NOTEBOOK,
             "veto_hours": chamber.config.pocket_sign_hours if chamber else 0,
+            "rules": {name: getattr(chamber.config, name) for name in (
+                "supermajority", "merit_justices", "midterm_seats")} if chamber else {},
             "question_signs": bool(chamber and chamber.config.pocket_sign_on_next_query),
             "rulings": self._rulings(chamber, who, now, plainer) if chamber else [],
             "latest": self._latest(sitting, who, plainer), "senate": self._senate(roster, who),
@@ -561,8 +565,8 @@ class Office:
         if sitting is None or sitting.outcome is None:
             return None
         result = sitting.outcome.summary()
-        return {**{name: result[name] for name in ("ruling", "dissent", "decision", "bill_id", "speaker",
-                                                   "written_by")},
+        return {**{name: result[name] for name in ("ruling", "dissent", "decision", "bill_id", "docket", "framed_by",
+                                                   "speaker", "written_by")},
                 "question": sitting.asked[0], "author": who.face(result["author"]) if result["author"] else None,
                 "votes": who.votes(result["floor_vote"], result["author"]),
                 "midterms": midterms_in_words(result["midterms"], who) if result["midterms"] else "",

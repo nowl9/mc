@@ -37,8 +37,8 @@ from .config import LEADER_TITLES, LEADERS, ConstitutionConfig, Quarter, SenateE
 from .ledger import Ballot, Bill, Ledger, LedgerError, Midterms, Score, Seat, SessionRecord, Veto, stamp
 from .providers import ProviderError, Reply, clean, one_line
 from .replies import (
-    LABEL, SPELLING, Docket, Malformed, Opinion, about_refusals, declines, heed, parse_ballot, parse_docket,
-    parse_opinion, split_ruling)
+    LABEL, SPELLING, Docket, Malformed, Opinion, about_refusals, declines, heed, numbers_of_bills, parse_ballot,
+    parse_docket, parse_opinion, relabel, split_ruling)
 from .scout import Get, key
 from .whip import ROUNDING, SEATED_HOSTS, Bench, Host, ModelCard, Roster, Whip, host_of, merit_order, quorum
 
@@ -222,6 +222,8 @@ class Outcome:
             "author": self.author,
             "veto_until": stamp(self.veto_until) if self.veto_until else None,
             "next_question_signs_it": self.next_question_signs_it,
+            "docket": {"question": self.docket.question, "criteria": [*self.docket.criteria]},
+            "framed_by": asdict(self.framed_by) if self.framed_by else None,
             "speaker": self.speaker,
             "written_by": self.written_by.model if self.written_by else None,
             "floor_vote": [{"author": author[label], "first_choices": self.tally.first_choices[label],
@@ -239,8 +241,8 @@ class Outcome:
 def describe(decided_by: str, enacted: str | None, tally: Tally, court: Court | None, declined: bool = False) -> str:
     """How the bill was chosen. ``declined`` says that most models recused themselves."""
     if decided_by == "nobody":
-        return (f"{'More models recused themselves than took part' if declined else 'No senator could be reached'}, so "
-                "the senate adjourned without a ruling.")
+        return (f"{'More models recused themselves than took part' if declined else 'No senator answered'}, so the "
+                "senate adjourned without a ruling.")
     if decided_by == "floor":
         return (f"The floor passed the bill with {tally.first_choices[enacted]} of {tally.ballots} first choices and "
                 f"{tally.points[enacted]} of {BORDA[0] * tally.ballots} points, and no senator challenged it.")
@@ -270,7 +272,7 @@ class Desk:
     recallable: bool = True  # whether it could help to ask the senator again in this round
     gone: bool = False  # the senator's endpoint was withdrawn or is dead, so it will not answer in any round
     aside: int = 0  # how many models have recused themselves from speaking for it in this round
-    state: str = "waiting"  # in this stage; then working, done, recused or silent
+    state: str = "waiting"  # in this stage; then working, replaced while another model tries, done, recused or silent
 
 
 # -------------------------------------------------------------------- one session
@@ -312,6 +314,7 @@ class Session:
         self.written_by: Duty | None = None
         self.court: Court | None = None  # its opinions as they come in
         self.sitting: tuple[str, ...] = ()  # the justices who have been called
+        self.left: set[str] = set()  # those of them who failed and will not decide
         self.tally: Tally | None = None
         self.enacted: str | None = None
 
@@ -338,9 +341,11 @@ class Session:
             desk.state = "waiting"
 
     def leave(self, taken_part: int) -> None:
-        """End such a stage, in which this many seats have done it."""
+        """End such a stage, in which this many seats have done it. If none has, the line can be the reason. Then most
+        have declined only if that would be so even with an answer from every silent seat."""
         self.note_silence()
-        self.declined = sum(recusal.stage == self.stage for recusal in self.recusals) > taken_part
+        recused = sum(recusal.stage == self.stage for recusal in self.recusals)
+        self.declined = recused > (taken_part or sum(desk.state == "silent" for desk in self.desks))
 
     def recuse(self, who: str, why: ProviderError) -> None:
         told = self.unmask(str(why))
@@ -355,7 +360,7 @@ class Session:
         """What a model says about "Bill_2", with the author in the place of the label. The user has not seen the
         labels, and could take one for a bill of the ledger."""
         authors = {desk.bill.label: desk.bill.author for desk in self.desks if desk.bill}
-        return SPELLING.sub(lambda match: authors.get(f"Bill_{match[1]}", match[0]), text)
+        return LABEL.sub(lambda match: authors.get(match[0], match[0]), relabel(text, authors))
 
     def together(self, jobs: Sequence[Callable[[], T]]) -> list[T]:
         """Run the jobs side by side and return their results in order.
@@ -433,6 +438,7 @@ class Session:
             if getattr(exc, "kind", "") == "recused":
                 self.recuse(LEADER_TITLES[name], exc)
             else:
+                self.left.add(LEADER_TITLES[name])
                 self.warn(f"{LEADER_TITLES[name]} is absent: {exc}")
             return None
 
@@ -481,6 +487,7 @@ class Session:
         for seat in self.voices(desk):
             if host_of(seat.model_id) in self.closed:
                 continue
+            desk.state = "working" if seat == desk.voice else "replaced"
             try:
                 answer = ask(seat)
             except ProviderError as exc:
@@ -601,7 +608,8 @@ class Session:
 
     def frame(self) -> tuple[Docket, Duty | None]:
         docket = self.ask_speaker(self.config.speaker_for(Quarter.of(self.now)), "framing the docket", prompts.FRAME,
-                                  prompts.request(self.question, self.context), parse_docket)
+                                  prompts.request(self.question, self.context),
+                                  partial(parse_docket, about=self.about or declines(self.question)))
         if docket:
             return docket
         self.warn("No leader could take the chair, so the senators get the question as it was asked.")
@@ -627,8 +635,10 @@ class Session:
             for desk, _ in filed:
                 desk.draft = "This answer was set aside, because more models recused themselves than answered."
             return
-        # The asker may have a Bill 1, too, or bills 1 to 3. Then the labels go on after the highest number in sight.
-        known = re.findall(r"\d+", brief) if SPELLING.search(brief) else ()
+        # The asker may have a Bill 1, too, or bills 1 to 3, and an answer can tell of Senate Bill 8. Then the labels go
+        # on after the highest of these numbers.
+        known = re.findall(r"\d+", brief) if SPELLING.search(brief) else []
+        known += [number for _, text in filed for number in numbers_of_bills(text)]
         first = 1 + max((int(number) for number in known if len(number) < 5), default=0)
         numbers = self.chamber.rng.sample(range(first, first + len(filed)), len(filed))
         for (desk, text), number in zip(filed, numbers, strict=True):
@@ -741,6 +751,7 @@ class Session:
                     if getattr(exc, "kind", "") == "recused":
                         self.recuse(seat.model_id, exc)
                         continue
+                    self.left.add(seat.model_id)
                     self.warn(f"{seat.model_id} left the Court: {exc}")
                     if isinstance(exc, ProviderError):
                         self.let_down(seat.model_id, exc)
@@ -772,13 +783,16 @@ class Session:
         majority = [opinion.opinion for opinion in opinions if opinion.vote == enacted]
         minority = [opinion.opinion for opinion in opinions if opinion.vote != enacted]
         notes = [charge(ballot) for ballot in ballots if ballot.challenged]
-        notes += [ballot.dissent_note for ballot in ballots if ballot.dissent_note]
+        # The author of the winning bill had only the others in front of it.
+        notes += [ballot.dissent_note for ballot in ballots if ballot.dissent_note and ballot.barred != enacted]
         labels = {desk.bill.label for desk in self.desks if desk.bill}
         # What only names bills that lost is no objection to the ruling, and the Speaker does not even see those bills.
         notes = [text for text in notes if not (named := labels.intersection(LABEL.findall(text))) or enacted in named]
 
         def plain(text: str) -> str:
             """The reader has not seen the labels."""
+            text = relabel(text, labels)
+
             def words(match: re.Match) -> str:
                 if match[0] not in labels:  # it is the asker's own
                     return match[0]
@@ -801,6 +815,8 @@ class Session:
             if answer:
                 (ruling, dissent), duty = answer
                 return (plain(ruling), plain(dissent)), duty
+            self.speaker = ""
+            self.warn("No leader could write up the ruling, so this is the winning answer as it was filed.")
 
         corrections = "\n\n".join(["\n\n## From the justices who chose it", *map(plain, majority)]) if majority else ""
         objections = "\n".join(f"- {plain(text)}" for text in (*minority, *notes))
@@ -915,6 +931,8 @@ class Chamber:
         quarter, scores, seats = Quarter.of(now), self.ledger.scores(), self.ledger.seats()
         active = merit_order((seat for seat in seats if seat.status == "active"), scores)
         sessions = [{**session, "question": one_line(session["question"])} for session in self.ledger.recent_sessions()]
+        for session in sessions:  # the ruling has it, and the question again would be long
+            del session["docket"], session["framed_by"]
         latest, *earlier = sessions or [None]
         last = self.ledger.last_midterms()
         return {

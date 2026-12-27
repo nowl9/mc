@@ -83,6 +83,10 @@ def ask_text(result: Mapping[str, Any], command: Sequence[str]) -> str:
     parts = []
     if result["ruling"]:
         parts += [f"MAJORITY RULING\n\n{result['ruling']}", f"MINORITY DISSENT\n\n{result['dissent']}"]
+    if framed := result["framed_by"]:
+        parts.append(f"THE QUESTION AS THE SENATE GOT IT\n\n{result['docket']['question']}\n\n"
+                     f"Worded by {framed['leader']} ({framed['model']}). The answers were judged on\n"
+                     f"{bullets(result['docket']['criteria'])}")
     parts.append(f"HOW IT WAS DECIDED\n\n{result['decision']}")
     if result["floor_vote"]:
         votes = [(bill["author"], bill["first_choices"], bill["points"]) for bill in result["floor_vote"]]

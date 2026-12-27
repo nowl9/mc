@@ -206,7 +206,7 @@ class Host:
         self._pacer = pacer
         self._key = api_key.strip()
         self._send = send
-        self._closed: ProviderError | None = None  # why this session makes no more calls
+        self.closed: ProviderError | None = None  # why this session makes no more calls
 
     def missing(self) -> str:
         if not self._key:
@@ -222,7 +222,7 @@ class Host:
         except ProviderError as exc:
             if exc.kind == "account":
                 return str(exc)
-        closed = self._closed
+        closed = self.closed
         return str(closed) if closed and closed.status != 429 else ""  # too many calls do not matter for long
 
     def _present_key(self) -> Any:
@@ -244,7 +244,7 @@ class Host:
     def open(self, calls: int) -> str:
         """Get ready for a session that will make this many calls. Raises a ProviderError if none can be made, and
         returns a warning if they may not all be possible."""
-        self._closed = None
+        self.closed = None
         return ""
 
     def usage(self) -> str:
@@ -259,13 +259,13 @@ class Host:
                 self._pacer.wait()
             except SenateError as exc:  # today's requests are spent, or the ledger cannot count them
                 raise ProviderError("account", str(exc)) from exc
-            if self._closed:  # since this call began to wait
-                raise self._closed
+            if self.closed:  # since this call began to wait
+                raise self.closed
             try:
                 return self._chat(card, payload)
             except ProviderError as exc:
                 if exc.kind == "account":
-                    self._closed = exc
+                    self.closed = exc
                 if exc.resume_at is not None:
                     self._pacer.hold(exc.resume_at)  # after the last try too, because it holds for every call
                 elif exc.kind == "refused" and payload.keys() & self.OPTIONAL:

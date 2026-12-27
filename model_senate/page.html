@@ -66,6 +66,7 @@
 .ms .desk .bill h3 { font: 600 19px/1.3 var(--serif); }
 .ms .count { display: inline-grid; place-items: center; min-width: 26px; height: 26px; margin-left: 8px; padding: 0 8px; border-radius: 99px; background: var(--ink); color: var(--page); font-size: 14px; }
 .ms .clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.ms .now { flex: 1 1 240px; display: flex; gap: 10px; align-items: center; min-height: 2.9em; } .ms .now .clamp { -webkit-line-clamp: 2; } .ms #ms-clock { flex: none; }
 .ms .time { height: 6px; margin: 10px 0 4px; border-radius: 99px; background: color-mix(in srgb, currentColor 18%, transparent); overflow: hidden; }
 .ms .time i { display: block; height: 100%; border-radius: 99px; background: currentColor; }
 .ms .veto, .ms .veto + form { margin-top: 10px; } .ms .veto input, .ms .veto + form input { background: var(--sheet); }
@@ -89,7 +90,7 @@
 
 /* what models write */
 .ms .text { max-width: 70ch; }
-.ms .text > * { margin: 0 0 12px; } .ms .text > :last-child { margin-bottom: 0; } .ms .text p { white-space: pre-line; }
+.ms .text > * { margin: 0 0 12px; } .ms .text > :last-child { margin-bottom: 0; }
 .ms .text > hr { margin: 18px 0; border: 0; border-top: 1px solid var(--line); }
 .ms .text h4 { margin-top: 18px; font-size: 16px; font-weight: 650; } .ms .text > h4:first-child { margin-top: 0; }
 .ms .text pre { padding: 12px 14px; background: var(--soft); border-radius: 10px; overflow-x: auto; }
@@ -103,6 +104,7 @@
 /* the chamber: the senate in a half circle, the Speaker in front of it, the Court on its own bench */
 .ms .chamber { margin-top: 32px; }
 .ms .house { display: grid; gap: 14px; }
+.ms .house, .ms .bench { break-inside: avoid; }  /* on paper */
 .ms .caption { max-width: 60ch; }
 .ms .seats { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 16px 6px; padding: 18px 10px; border-radius: 20px; background: var(--senate-field); }
 .ms .dais { display: grid; justify-items: center; padding: 14px 10px; border-radius: 20px; background: var(--speaker-field); }
@@ -172,7 +174,7 @@
     <textarea id="ms-question" placeholder="Which of these two designs should we build, and why?"></textarea>
     <details class="small"><summary>Add facts, code or documents</summary>
       <textarea id="ms-context" aria-label="Facts, code or documents" placeholder="The models see nothing but your question and this."></textarea></details>
-    <div class="bar"><button class="main" id="ms-ask">Ask the senate</button><p class="small dim" style="flex:1 1 240px"><span id="ms-now" role="status"></span> <span id="ms-clock"></span></p></div>
+    <div class="bar"><button class="main" id="ms-ask">Ask the senate</button><p class="small dim now"><span id="ms-now" role="status"></span> <span id="ms-clock"></span></p></div>
   </form>
 </div>
 
@@ -215,9 +217,9 @@ const el = (tag, options, ...children) => {
 const button = (title, onclick, options) => el('button', {type: 'button', onclick, ...options}, title);
 
 /* The little Markdown that models use: headings, lists, tables, code, rules, bold and italics. */
-const inline = source => source.split(/(\*\*[^*\n]+\*\*|`+[^`\n]+`+|\*[^*\s](?:[^*\n]*[^*\s])?\*)/).map(part =>
+const inline = source => source.split(/(\*\*[^*\n]+\*\*|`+[^`\n]+`+|\*[^*\s](?:[^*\n]*[^*\s])?\*)/).flatMap(part =>
   /^\*\*.+\*\*$/.test(part) ? el('b', null, part.slice(2, -2)) : /^`.+`$/.test(part) ? el('code', null, part.replace(/^`+|`+$/g, ''))
-  : /^\*[^*].*\*$/.test(part) ? el('i', null, part.slice(1, -1)) : part);
+  : /^\*[^*].*\*$/.test(part) ? el('i', null, part.slice(1, -1)) : part.split('\n').flatMap((line, at) => at ? [el('br'), line] : line));
 const RULE = /^\s*([-*_])(\s*\1){2,}\s*$/, ITEM = /^\s*([-*+]|\d+[.)])\s+/;
 /* A tab is as wide as four spaces. Below an item, only so much is cut off as belongs to the list, because in code a tab can have a meaning. */
 const depth = line => [...line.match(/^\s*/)[0]].reduce((sum, space) => sum + (space === '\t' ? 4 : 1), 0);
@@ -260,6 +262,7 @@ const linked = source => source.split(/(“[^]*”)/).map((words, quoted) => quo
     : part.startsWith('https://') ? el('a', {href: part, target: '_blank', rel: 'noopener noreferrer'}, part) : el('code', null, part)));
 const upper = source => source.charAt(0).toUpperCase() + source.slice(1);
 const count = (number, one, many) => number + ' ' + (number === 1 ? one : many);
+const word = number => ['no', 'one', 'two', 'three', 'four', 'five'][number] || number;
 const when = stamp => new Date(stamp).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'});
 /* Two letters for a lab: DeepSeek is DS, Thinking Machines is TM, NVIDIA is NV. */
 const mark = lab => {
@@ -380,7 +383,7 @@ const chair = () => {
 };
 const render = () => {
   const hosts = view.setup.filter(row => row.variable), usable = view.demo || hosts.some(row => row.ready), speaker = chair(), due = view.leaders.find(leader => leader.speaker);
-  $('when').textContent = view.busy ? view.busy + ' …' : speaker ? `${view.quarter}. The Speaker is ${speaker.name}` + (speaker === due ? '.' : `, because ${due.name} is not set up.`) : '';
+  $('when').textContent = view.busy ? view.busy + ' …' : speaker ? `${view.quarter}. ` + (!speaker.ready ? 'No leader is set up, so there is no Speaker.' : `The Speaker is ${speaker.name}` + (speaker === due ? '.' : `, because ${due.name} is not set up.`)) : '';
   $('demo').textContent = view.demo ? 'End the demo' : 'Watch a demo';
   $('demo').disabled = view.in_session || !!view.busy;
   notices([
@@ -407,6 +410,7 @@ const render = () => {
     if ($('context').value) $('context').closest('details').open = true;  // the next question may need the facts as well. If not, the reader sees them
     asked = null;
   }
+  $('now').classList.toggle('clamp', view.in_session);  // or a long message would push down what the reader is about to tap. The seat has it all
   $('now').textContent = view.in_session ? (view.session && view.session.now || view.stage)
     : open.length && view.question_signs ? 'Your next question makes the ruling on your desk final.'
     : 'Leave out secrets and personal data. The hosts of free models may keep what you write and train on it.';
@@ -488,7 +492,9 @@ const page = ruling => {
   const votes = [...ruling.votes].sort((one, two) => two.points - one.points), most = Math.max(1, ...votes.map(seat => seat.points));
   const [opener, form] = ruling.veto_until ? veto(ruling, 'Veto this ruling') : [];
   const asides = [
-    ruling.decision && el('div', null, el('h3', null, 'How it was decided'), el('p', {class: 'small'}, ruling.decision)),
+    ruling.decision && el('div', null, el('h3', null, 'How it was decided'), el('p', {class: 'small'}, ruling.decision),
+      ruling.framed_by && el('details', {class: 'small', style: 'margin-top:8px'}, el('summary', null, 'The question as the senate got it'), el('p', {style: 'white-space:pre-wrap;margin-top:6px'}, ruling.docket.question),
+        el('p', {class: 'dim', style: 'margin-top:8px'}, `Worded by ${ruling.framed_by.leader} (${ruling.framed_by.model}). The answers were judged on:`), el('ul', {style: 'padding-left:1.2em'}, ruling.docket.criteria.map(each => el('li', null, each))))),
     votes.length > 1 && el('div', null, el('h3', null, 'The floor vote'), el('p', {class: 'small dim'}, 'Points: 3 for a first choice, 2 for a second, 1 for a third'),
       el('div', {class: 'votes'}, votes.map(seat => [el('span', null, (seat.won ? '★ ' : '') + seat.name), ' ', el('b', null, seat.points),
         el('div', {class: 'track' + (seat.won ? ' won' : ''), title: `${seat.name}: ${count(seat.points, 'point', 'points')}, ${count(seat.first_choices, 'first choice', 'first choices')}`}, el('i', {style: `width:${100 * seat.points / most}%`}))]))),
@@ -536,8 +542,9 @@ const chamber = () => {
       : stage ? DOING[stage][seat.state] || 'waits' : seat.free ? 'free at ' + seat.host : seat.host + ' credit'}));
   const sits = session && session.court;
   const justices = sits ? sits.justices.map(each => ({...each, key: 'justice ' + each.name, chamber: 'court', kind: 'justice',
-      id: each.id || each.model, look: each.vote ? '' : judging && !each.recused ? 'working' : 'off',
-      line: each.vote ? 'for ' + each.vote : each.recused ? 'recused' : judging ? 'is reading' : 'did not decide'}))
+      id: each.id || each.model, look: each.vote ? '' : judging && !each.recused && !each.left ? 'working' : 'off',
+      line: each.vote ? 'for ' + each.vote : each.recused ? 'recused' : judging && !each.left ? 'is reading'
+        : view.leaders.some(({name, ready}) => name === each.name && !ready) ? 'not set up' : 'did not decide'}))
       .concat(view.leaders.filter(leader => leader !== speaker && recused[leader.name] && !sits.justices.some(each => each.name === leader.name)).map(leader => lead(leader, 'court')))
     : view.leaders.filter(leader => leader !== speaker).map(leader => lead(leader, 'court'));
   people = [...speaker ? [lead(speaker, 'speaker')] : [], ...senators, ...justices];
@@ -547,7 +554,7 @@ const chamber = () => {
   draw($('dais'), seats('speaker'), seat); draw($('seats'), seats('senate'), seat); draw($('justices'), seats('court'), seat);
   $('seats').hidden = !senators.length;
 
-  const here = STAGES.findIndex(([name]) => name === stage);
+  const here = STAGES.findIndex(([name]) => name === stage), able = justices.filter(each => !each.look).map(each => each.name), {rules} = view;
   $('way').hidden = !session;
   const voted = senators.some(seat => seat.ranking && seat.ranking.length || seat.problem), end = stage === 'done' && view.latest;
   $('way').replaceChildren(...STAGES.map(([name, title], place) => over && (name === 'court' && !sits || name === 'vote' && !voted) ? null
@@ -555,18 +562,18 @@ const chamber = () => {
       ? el('a', {href: '#ms-reader', onclick: event => { event.preventDefault(); read(undefined); }}, end.ruling ? 'Read the ruling' : 'Why no ruling') : title)).filter(Boolean));
   $('court-text').textContent = sits ? `${sits.why} It chooses between ${sits.reviewed.join(' and ')}.` + (sits.recused.length ? ` Recused as authors: ${sits.recused.join(', ')}.` : '')
     : over ? senators.some(seat => seat.won) ? 'Not needed this time. One answer won the floor, and nobody challenged it.' : 'There was nothing to decide.'
-    : 'Convenes if no answer wins 60% of the vote, or if a senator finds an error in one. The three senators with the most merit then join these two leaders.';
+    : `Convenes if no answer wins ${Math.round(100 * rules.supermajority)}% of the vote, or if a senator finds an error in one. The ${rules.merit_justices === 1 ? 'senator' : word(rules.merit_justices) + ' senators'} with the most merit then ${able.length ? 'join' : 'decide'}${rules.merit_justices === 1 ? 's' : ''}${able.length ? ' ' + able.join(' and ') : ''}.`;
   person();
   arrange();
 };
 const seat = person => el('button', {type: 'button', class: `seat of-${person.chamber} ${person.look}`, 'aria-expanded': String(person.open), 'aria-controls': 'ms-person', title: person.id,
   onclick: () => { chosen = chosen === person.key ? '' : person.key; chamber(); if (chosen) show($('person'), 'nearest'); }},
-  disc((person.voice || person).lab), el('b', null, (person.voice || person).name), el('span', {class: 'dim'}, (person.voice || person).lab), el('span', {class: 'line'}, (person.voice ? 'stand-in, ' : '') + person.line));
+  disc((person.voice || person).lab), el('b', null, (person.voice || person).name), el('span', {class: 'dim'}, (person.voice || person).lab), el('span', {class: 'line'}, person.voice ? 'stand-in, ' + person.line.replace('stand-in', 'another') : person.line));
 
 /* The senators sit in one or two half circles, at equal distances. */
 const arrange = () => {
   const house = $('house'), seats = [...$('seats').children], width = house.clientWidth, front = seats.length > 7 ? Math.ceil(seats.length * .58) : seats.length;
-  const plan = width >= 740 && seats.length > 2 && seats.length <= 16;
+  const plan = width >= (front < seats.length ? 820 : 740) && seats.length > 2 && seats.length <= 16;
   house.classList.toggle('plan', plan);
   if (!plan) { house.style.height = ''; seats.forEach(node => { node.style.left = node.style.top = ''; }); return; }
   const sky = 44, rows = front < seats.length ? [[front, width / 2 - 86, 318], [seats.length - front, width * .245, 172]] : [[front, Math.min(width / 2 - 86, 400), 236]], base = sky + rows[0][2] + 34;
@@ -577,7 +584,7 @@ const arrange = () => {
     for (let step = 1; step < 401; step++) lengths.push(lengths[step - 1] + Math.hypot(points[step][0] - points[step - 1][0], points[step][1] - points[step - 1][1]));
     for (let place = 0; place < many; place++) {
       const [x, y] = points[lengths.findIndex(length => length >= lengths[400] * (many > 1 ? place / (many - 1) : .5) - .01)], node = seats[next++];
-      node.style.left = width / 2 + x + 'px'; node.style.top = base - y - 24 + 'px';
+      node.style.left = 50 + 100 * x / width + '%'; node.style.top = base - y - 24 + 'px';
     }
   }
 };
@@ -597,7 +604,7 @@ const person = () => {
       each.stands_in && el('p', {class: 'small', style: 'margin-top:6px'}, linked(`It stands in for ${each.stands_in}`)),
       each.kind === 'leader' && each.did.length > 0 && el('p', {style: 'margin-top:12px'}, `It ${each.did.join(' and ')}.`),
       each.recused && el('p', {style: 'margin-top:12px'}, linked(`It recused itself from ${each.recused}`)),
-      each.kind === 'justice' && (each.vote || !each.recused) && el('div', {class: 'block'}, el('h3', null, each.vote ? `Votes for the answer of ${each.vote}` : 'No opinion yet'), text(each.opinion)),
+      each.kind === 'justice' && (each.vote || !each.recused) && el('div', {class: 'block'}, el('h3', null, each.vote ? `Votes for the answer of ${each.vote}` : each.look === 'working' ? 'No opinion yet' : 'No opinion'), text(each.opinion)),
       each.kind === 'senator' && (each.bill || each.ranking && each.ranking.length || each.problem) && el('div', {class: 'columns'},
         el('div', null, el('h3', {style: 'margin-bottom:8px'}, (each.won ? '★ ' : '') + 'Its answer'), each.bill ? text(each.bill) : el('p', {class: 'dim'}, 'None.')),
         el('div', null, el('h3', null, 'Its vote' + (each.voter && `, cast by ${each.voter}`)), each.problem ? el('p', {class: 'small'}, 'The ballot was dropped: ' + each.problem) : each.ranking.length ? el('ol', {class: 'small', style: 'padding-left:1.4em;margin-top:6px'}, each.ranking.map(name => el('li', null, name))) : el('p', {class: 'small dim'}, ['docket', 'bills', 'vote'].includes(each.stage) && !['recused', 'silent'].includes(each.state) ? 'Not cast yet.' : 'None.'),
@@ -611,10 +618,10 @@ const elections = () => {
   const {senate} = view;
   $('more').hidden = !senate;
   if (!senate) return;
-  const {next_quarter: next, midterms_due: due, midterms_held: held} = view, title = held ? 'Hold them once more' : 'Hold the midterms now';
+  const {next_quarter: next, midterms_due: due, midterms_held: held, rules: {midterm_seats: few}} = view, title = held ? 'Hold them once more' : 'Hold the midterms now';
   const {candidates, rankings, warnings} = senate, bench = senate.bench.map(card => [card.name, card.lab, upper(card.cost), card.rankings]);
-  draw($('elections'), [{key: 'elections', next, due, held, candidates, rankings, warnings, bench}], () => el('div', null,
-    el('p', {style: 'margin:12px 0;max-width:70ch'}, 'In the midterms, the two senators with the least merit lose their seats to the best models on the bench. The rankings and the model lists are read again, so that new models move up, and a lab’s seat passes to its better new model. '
+  draw($('elections'), [{key: 'elections', next, due, held, few, candidates, rankings, warnings, bench}], () => el('div', null,
+    el('p', {style: 'margin:12px 0;max-width:70ch'}, 'In the midterms, ' + (few ? `the ${few === 1 ? 'senator with the least merit loses its seat' : word(few) + ' senators with the least merit lose their seats'} to the best models on the bench. The` : 'the') + ' rankings and the model lists are read again, so that new models move up, and a lab’s seat passes to its better new model. '
       + (due ? 'This quarter’s are due: your next question holds them.' : (held ? `This quarter’s were held on ${when(held)}. ` : '') + `They come with the first question after ${when(next)}.`)),
     button(title, ({target, detail}) => {
       if (detail > 1) return;  // a double click is no confirmation
@@ -645,15 +652,21 @@ $('question').addEventListener('keydown', event => { if (event.key === 'Enter' &
 $('demo').addEventListener('click', () => { settingUp = null; reading = undefined; chosen = ''; act('demo', !view.demo); });
 $('setup-button').addEventListener('click', () => { settingUp = $('setup').hidden; render(); });
 $('look').addEventListener('click', () => act('look'));
-/* What is copied leaves the colours of this page behind, or it would be a dark patch in a mail. */
+/* What is copied leaves the colours of this page behind, or it would be a dark patch in a mail. Code, items of a list and cells of a table take along
+   what is around them. A single item or cell does not, or a word out of it would arrive as a list. */
 document.getElementById('ms').addEventListener('copy', event => {
   const picked = getSelection();
-  if (!picked.rangeCount || event.target.closest('input, textarea')) return;
-  const box = el('div', null, picked.getRangeAt(0).cloneContents());
-  box.querySelectorAll('button, form, details, [hidden]').forEach(node => node.remove());
+  if (picked.isCollapsed || event.target.closest('input, textarea')) return;  // with nothing selected, the clipboard stays as it is
+  const range = picked.getRangeAt(0);
+  let part = range.cloneContents(), around = range.commonAncestorContainer;
+  if (around.nodeType === 3) around = around.parentNode;
+  for (; /^(PRE|OL|UL|TR|TABLE)$/.test(around.nodeName); around = around.parentNode) { const frame = around.cloneNode(); frame.append(part); part = frame; }
+  const box = el('div', null, part);
+  box.querySelectorAll('button, form, summary, details:not([open]), [hidden]').forEach(node => node.remove());
+  box.querySelectorAll('p, pre, li, ol, ul, h3, h4').forEach(node => node.textContent || node.remove());  // a triple click reaches into the next one
   event.preventDefault();
   event.clipboardData.setData('text/plain', String(picked));
-  if (box.querySelector('table') || !box.querySelector('td, th')) event.clipboardData.setData('text/html', new XMLSerializer().serializeToString(box));  // some cells of a table are no table
+  event.clipboardData.setData('text/html', [...box.childNodes].map(node => new XMLSerializer().serializeToString(node)).join(''));  // not the box, or a word would get a line of its own
 });
 
 if (colab) {

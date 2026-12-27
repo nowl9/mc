@@ -619,7 +619,8 @@ class Ledger:
             tally = record.get("tally") or {"order": ()}
             author = dict(map(tuple, self._rows("SELECT label, author FROM bills WHERE session_id = ?", (row["id"],))))
             return {**session, "decision": record.get("decision", ""), "warnings": record.get("warnings", []),
-                    "recusals": record.get("recusals", []),
+                    "recusals": record.get("recusals", []), "docket": record.get("docket"),
+                    "framed_by": record.get("framed_by"),
                     "written_by": (record.get("written_by") or {}).get("model"),
                     "floor_vote": [{"author": author[label], "first_choices": tally["first_choices"][label],
                                     "points": tally["points"][label]} for label in tally["order"]]}
@@ -682,10 +683,12 @@ class Ledger:
         return Veto(bill_id, bill["author"], bill["question"], reason, tuple(changes))
 
     def scores(self) -> dict[str, Score]:
-        """Merit by senator. One that has neither voted nor recused itself yet is absent: its score is 0."""
+        """Merit by senator. One that has neither voted nor recused itself yet is absent: its score is 0. A recusal
+        makes up for a missed ballot, so it counts only if there was a roll call."""
         found = {row["senator"]: Score(**row) for row in self._rows("SELECT * FROM senator_scores")}
         aside = Counter(recusal["who"] for row in self._rows(
-            """SELECT record FROM sessions WHERE instr(record, '"recusals": [{')""")
+            """SELECT record FROM sessions WHERE instr(record, '"recusals": [{')
+               AND id IN (SELECT session_id FROM ballots)""")
                         for recusal in json.loads(row["record"])["recusals"] if recusal["stage"] in ("bills", "vote"))
         return {who: replace(found.get(who, Score(who)), recusals=aside[who]) for who in {**found, **aside}}
 

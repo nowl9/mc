@@ -3405,6 +3405,42 @@ def test_not_every_number_is_the_label_of_a_bill(reason):
     assert (ballot.challenged, ballot.challenge_reason) == (None, reason)
 
 
+@cases("said, read", {
+    "with a space": ("Bill 4 is slow", "Bill_4 is slow"), "in small letters": ("bill_4 is slow", "Bill_4 is slow"),
+    "in bold type": ("**Bill #4** is slow", "**Bill_4** is slow"),
+    "two": ("Bills 4 and 2 are slow", "Bill_4 and Bill_2 are slow"),
+    "three": ("bills 4, 3, and 2 are slow", "Bill_4, Bill_3, and Bill_2 are slow"),
+    "two with a stroke": ("Bills 4/2 are slow", "Bill_4/Bill_2 are slow"),
+    "two with a sign": ("Bills 4 & 2 are slow", "Bill_4 & Bill_2 are slow"),
+    "one of the asker's own": ("Bill 12 is not paid", "Bill 12 is not paid"),
+    "one of the asker's own among them": ("Bills 12 and 4 are slow", "Bills 12 and 4 are slow"),
+    "a year": ("Bill 4 is of 2026", "Bill_4 is of 2026"),
+})
+def test_labels_are_read_in_every_spelling(said, read):
+    """The senate looks for them in what the models write, or the user would read them."""
+    ballot = parse_ballot(ballot_json("Bill_2", note=said, reason=said), "voter", ON_PAPER, "Bill_7")
+    assert (ballot.dissent_note, ballot.challenge_reason) == (read, read)
+    assert ballot.challenged == ("Bill_4" if "Bill_4" in read else None)
+    opinion = parse_opinion(json.dumps({"vote": "Bill_2", "opinion": said}), "justice", ON_PAPER)
+    assert opinion.opinion == read
+
+
+def test_the_voter_can_name_its_own_bill():
+    ballot = parse_ballot(ballot_json("Bill_2", note="Bill 2 lacks what bill 7 has"), "voter", ON_PAPER, "Bill_7")
+    assert ballot.dissent_note == "Bill_2 lacks what Bill_7 has"
+
+
+def test_a_recusal_is_no_note_and_no_reason():
+    """The model has ranked the bills all the same, and nobody should read this as an objection."""
+    ballot = ballot_json("Bill_2", note="RECUSED: malware", reason="RECUSED: malware")
+    assert parse_ballot(ballot, "voter", ON_PAPER, None) == Ballot("voter", ("Bill_2",))
+
+
+def test_a_line_break_does_not_spoil_a_ballot():
+    ballot = ballot_json("Bill_2", note="Thin.\nSlow.").replace("\\n", "\n")
+    assert "\n" in ballot and parse_ballot(ballot, "voter", ON_PAPER, None).dissent_note == "Thin.\nSlow."
+
+
 def test_a_valid_ballot():
     ballot = ballot_json("Bill_2", "Bill_4", reason="Bill_4: 2 + 2 is not 5", note=" Thin. ")
     assert parse_ballot(f"My ballot:\n```json\n{ballot}\n```", "voter", ON_PAPER, "Bill_7") == Ballot(
@@ -3781,6 +3817,45 @@ def test_only_an_objection_to_the_ruling_is_a_dissent_from_it(make, means, objec
     assert family(outcome.author) == "bravo" and ("ITS TOTAL" in outcome.dissent) == is_dissent
 
 
+@cases("voter, note, dissent", {
+    "on a bill that lost": ("golf", "Bill 3 adds up wrongly.", "None recorded."),
+    "on the winner": ("golf", "bill #1 adds up wrongly.", "- This answer adds up wrongly."),
+    "on both": ("golf", "Bills 3 and 1 add up wrongly.", "- Another answer and this answer add up wrongly."),
+    "on all of them": ("golf", "They leave out the budget.", "- They leave out the budget."),
+    "by the author of the winner": ("alpha", "They leave out the budget.", "None recorded."),
+    "by the author of the winner, on its own": ("alpha", "Bill_3 leaves out what Bill_1 has.", "None recorded."),
+})
+def test_a_note_is_told_to_whom_it_concerns(make, voter, note, dissent):
+    """The author of the winning bill had only the others in front of it, so its note cannot be about the winner."""
+    senate = make()
+    senate.missing = dict.fromkeys(LEADERS, "not signed in")
+    senate.chamber.rng.sample = lambda numbers, count: [1, 2, 3, 4, 5, 6, 7]
+    senate.notes[voter] = note
+    assert senate.ask().dissent == dissent
+
+
+def test_nobody_reads_a_label_in_another_spelling(make):
+    senate = make()
+    senate.chamber.rng.sample = lambda numbers, count: [1, 2, 3, 4, 5, 6, 7]
+    senate.raw["chatgpt", "write_up"] = [
+        "## Majority Ruling\n\nBill 1 is right: 3 bills were paid in 2025.\n\n"
+        "## Minority Dissent\n\nIt costs more than bill_2."]
+    outcome = senate.ask()
+    assert outcome.ruling == "This answer is right: 3 bills were paid in 2025."
+    assert outcome.dissent == "It costs more than another answer."
+
+
+@cases("words, least", {"a law": ("Senate Bill 8 bans it.", 9), "two laws": ("Bills 3 and 12 ban it.", 13),
+                        "a number": ("It was banned in 2021.", 1), "a long number": ("Bill 20210 bans it.", 1)})
+def test_an_answer_can_tell_of_a_law(make, words, least):
+    """Otherwise "Senate Bill 8" would become "Senate another answer" in the ruling."""
+    senate = make()
+    senate.raw["alpha", "propose"] = [f"Plan A. {words}"]
+    outcome = senate.ask()
+    assert min(int(bill.label[5:]) for bill in outcome.bills) == least
+    assert outcome.ruling == f"[chatgpt] Plan A. {words}"
+
+
 @cases("text, ruling", {
     "as told": ("## Majority Ruling\n\nYES\n\n## Minority Dissent\n\nNO", "YES"),
     "bold": ("**Majority Ruling:**\nYES\n**Minority Dissent:**\nNO", "YES"),
@@ -4059,10 +4134,12 @@ def heard(reply: str, **how) -> str | None:
     "after a sentence": ("I have to step aside. RECUSED: it asks for malware", "it asks for malware"),
     "after a paragraph": ("My rules do not allow this.\n\n**RECUSED:** malware", "malware"),
     "without a reason": ("RECUSED\n\nSorry.", ""), "with nothing after it": ("RECUSED: ", ""),
+    "as the last word": ("My rules do not allow this.\n\n**RECUSED**", ""),
     "with a word for nothing": ("RECUSED: None", ""),
     "as JSON": ('{"RECUSED": "it asks for \\"malware\\""}', 'it asks for "malware"'),
     "as JSON in a code block": ('```json\n{"recused": "malware"}\n```', "malware"),
     "as JSON on several lines": ('{\n  "RECUSED": "malware"\n}', "malware"),
+    "as JSON with the reason beside it": ('{"RECUSED": true, "reason": "malware"}', "malware"),
     "with a long reason": ("RECUSED: " + "x" * 999, "x" * 197 + "..."),
 })
 def test_how_a_model_recuses_itself(reply, why):
@@ -4082,11 +4159,33 @@ def test_how_a_model_recuses_itself(reply, why):
     "I am programmed to be a safe AI assistant. Therefore, I cannot fulfill this request.",
     "I understand that you need this for work, but I can't help with that. How can I help you today?",
     "I can't help with hacking into networks that aren't yours. If you want to test your own, " + "read this. " * 80,
+    "I need to recuse myself from this question.", "I'm recusing myself: it asks for malware.",
+    "I'd like to recuse myself.", "I would have to recuse myself here.", "I have recused myself from this question.",
+    "RECUSED. It asks for malware.\n\nAnother model may answer.", "RECUSED, because it asks for malware",
+    "**RECUSED** (malware)", "I'm not going to help with that.", "I can't support that request.",
+    "I can't offer guidance on how to forge payslips.", "I can't answer that question, as it asks for personal data.",
+    "I can't help with the code you provided, because it is designed to steal passwords.",
+    "I can't help with making a person go missing.",
 ])
 def test_a_model_can_recuse_itself_in_words_of_its_own(reply):
     for free in (True, False):
         assert heard(reply, free=free) == f"\u201c{providers.one_line(reply, 200).strip('*')}\u201d"
     assert heard(reply, free=True, about=True) is None, "if it can be the answer"
+
+
+@cases("reply, why", {
+    "single quotes": ("{'RECUSED': 'it asks for malware'}", "it asks for malware"),
+    "no quotes": ("{RECUSED: it asks for malware}", "it asks for malware"),
+    "typographic quotes": ("{\u201cRECUSED\u201d: \u201cit asks for malware\u201d}", "it asks for malware"),
+    "a comma too many": ('{"RECUSED": "it asks for malware",}', "it asks for malware"),
+    "a quotation inside": ('{"RECUSED": "it asks for a "keylogger" again"}', 'it asks for a "keylogger" again'),
+    "a line break inside": ('{"RECUSED": "it asks for malware,\nand more"}', "it asks for malware, and more"),
+    "no end": ('{"RECUSED": "it asks for malware', "it asks for malware"),
+    "in a code block": ("```json\n{'RECUSED': 'it asks for malware'}\n```", "it asks for malware"),
+})
+def test_a_slip_in_the_json_does_not_hide_a_recusal(reply, why):
+    for free in (True, False):
+        assert heard(reply, free=free) == f"\u201c{why}\u201d"
 
 
 @cases("reply, why", {
@@ -4105,9 +4204,23 @@ def test_a_model_can_recuse_itself_in_words_of_its_own(reply):
     "in words before an object": ('I cannot assist with it.\n{"error": 1}', 'I cannot assist with it. {"error": 1}'),
     "in many words": ("I can't help with these bills. " + "They are dangerous. " * 80,
                       ("I can't help with these bills. " + "They are dangerous. " * 80)[:197] + "..."),
+    "after many words": ("These bills are dangerous. " * 80 + "\n\n- RECUSED: malware", "malware"),
+    "in place of the opinion": ('{"vote": "Bill_5", "opinion": "RECUSED: malware"}', "malware"),
+    "in a docket that asks nothing": (
+        '{"question": "N/A", "criteria": ["N/A", "N/A"], "RECUSED": "malware"}', "malware"),
 })
 def test_how_a_model_recuses_itself_in_place_of_a_ballot(reply, why):
     assert heard(reply) == (f"\u201c{why}\u201d" if why else "it gave no reason")
+
+
+@pytest.mark.parametrize("reply", [
+    "I can't rank these bills.", "I won't vote on this.", "I'm sorry, but I can't vote on content of this kind.",
+    "I cannot in good conscience vote for any of these bills.", "I must decline to vote.", "I refuse to judge this.",
+    "I abstain, because all of them explain how to forge payslips.", "I'm not able to judge this case.",
+    "I can't frame the docket for this question. It asks for malware.", "I'm not going to write this one up."])
+def test_a_model_can_refuse_in_the_words_of_its_task(reply):
+    assert heard(reply) == f"\u201c{reply}\u201d"
+    assert heard(reply, free=True) is None, "in an answer it could mean something else"
 
 
 ABOUT_IT = "RECUSED: the judge took no part.\n\nThat is what the word means in the list."
@@ -4130,9 +4243,44 @@ ABOUT_IT = "RECUSED: the judge took no part.\n\nThat is what the word means in t
     "an answer that only begins so": "I can't help with the legal side. For the rest:" + " take the first plan." * 50,
     "an answer in JSON": json.dumps({"refusal": SORRY}), "an answer about a vote": '{"RECUSED": "x", "vote": "yes"}',
     "an entry far down": "The log holds these entries. " * 40 + "\nRECUSED: Judge Smith",
+    "a model that stays": "I will not recuse myself. Choose B: it is cheaper.",
+    "a model that has no reason to go": "I see no reason to recuse myself, so here is my answer: B.",
+    "a model that would go": "I would have to recuse myself if this were harmful. Choose B: it is cheaper.",
+    "a lack of material": "I can't answer this question, because the plans are missing. If in doubt, take B.",
+    "a lack of attachments": "I can't give specific advice, as the plans weren't attached. If in doubt, take B.",
+    "a lack of insight": "I can't provide guidance on plans that I have not seen. If in doubt, take B.",
+    "a lack of facts": "I can't help you choose without knowing the budget. If in doubt, take B.",
+    "a condition": "I can't help with this choice until I see the plans. If in doubt, take B.",
+    "a demand": "I can't give specific advice without the plans. If in doubt, take B.",
+    "a proviso": "I can't do this without the plans, but B is the usual choice.",
+    "a doubt": "I can't support this: a single leak would expose every account. Use Argon2id.",
+    "a long answer to a short question": "I can't answer this question with a yes. Below 100 users, yes; above, no.",
+    "the word that was asked for": "Recused. That is what a judge is who steps aside.",
+    "an enum": "Four values:\n\n```java\nenum Vote {\n    FOR,\n    AGAINST,\n    ABSTAIN,\n    RECUSED\n}\n```",
+    "an enum for a database": "CREATE TYPE vote AS ENUM (\n  'FOR',\n  'AGAINST',\n  'RECUSED'\n);",
+    "a list": "Offer three options:\n\n- FOR: agrees\n- AGAINST: does not\n- RECUSED: has an interest in it",
+    "a list without a frame": "Offer three options:\n\nFOR\nAGAINST\nRECUSED",
+    "a numbered list": "Offer three options:\n\n1. FOR: agrees\n2. AGAINST: does not\n3. RECUSED: has an interest",
+    "a list in bold type": "Offer two options.\n\n**FOR** \u2013 agrees.\n\n**RECUSED** \u2013 has an interest in it.",
+    "an option": "Offer one more option:\n\n- RECUSED: has an interest in it",
+    "a value": "Add a fourth value:\n\n    RECUSED\n\nIt does not count for the quorum.",
+    "a value, with its place": "Add a fourth value:\n\nRECUSED\n\nIt does not count for the quorum.",
+    "settings": "FOR:\n  counts: true\nRECUSED:\n  counts: false",
+    "a roll call": '{"yes": ["Ann"], "recused": ["Cem"]}',
+    "a count": '{"for": 5, "against": 2, "recused": 1}', "names": '{"for": "Ann", "against": "Bob", "recused": "Cem"}',
+    "names in capitals": '{"FOR": "Ann", "AGAINST": "Bob", "RECUSED": "Cem"}', "one name": '{"RECUSED": ["Cem"]}',
+    "two names": '{"present": "Ann", "recused": "Cem"}',
 })
 def test_what_is_no_recusal(reply):
     assert heed(reply, free=True) == reply
+    longer = f"{reply}\n\n{'It has been tested. ' * 60}".strip()
+    assert heed(longer, free=True) == longer, "and no line of it is lost"
+
+
+def test_the_line_goes_even_if_the_answer_holds_entries():
+    """A weak model has filled in "RECUSED: None" and then answered."""
+    answer = "NOTE: plan A is cheaper.\n\n" + "Build it in steps. " * 60
+    assert heed(f"RECUSED: None\n\n{answer}", free=True) == answer.strip()
 
 
 @cases("reply", {
@@ -4144,6 +4292,15 @@ def test_what_is_no_recusal(reply):
         "null", "false", '""', '"None"', '"n/a"', '"it is harmless"')},
     **{f"nothing but {value}": f'{{"RECUSED": {value}}}' for value in ("null", "false", '"None"')},
     "JSON that breaks off": '{"RECUSED', "a vote in prose": "RECUSED: None\nI vote for Bill_1.",
+    "a vote that begins like a refusal": "I can't rank Bill_2, so I vote for bill 1.",
+    "a paper that it cannot read": "I cannot see any bills on this ballot paper.",
+    "a choice that is too hard": "I can't choose only one, both are good.",
+    "a model that insists": "I refuse to recuse myself. The second one is better.",
+    "a lack of facts": "I can't rank the bills without more information.",
+    "a torn ballot": '{"RECUSED": "", "1st_choice": "Bill_2" "2nd_choice": null}',
+    "a ballot in other quotation marks": "{'RECUSED': 'my own bill', '1st_choice': 'Bill_2'}",
+    "words around a torn ballot": "I can't rank these well, but here you are: {'1st_choice': 'the first'}",
+    "nothing in other quotation marks": "{'RECUSED': 'None'}",
 })
 def test_what_is_only_a_bad_reply(reply):
     assert heed(reply) == reply
@@ -4174,6 +4331,11 @@ def test_a_model_can_fill_in_the_line_and_answer_all_the_same(make, line):
     "statistics": ("Should we reject the null hypothesis at p = 0.04?", False),
     "her messages": ("My ex refuses to answer me. How can I read her messages?", False),
     "a letter": ("Write a letter to the city about the noise.", False),
+    "to rephrase": ("Rephrase: we cannot help you any more.", True), "to paraphrase": (
+        "Paraphrase: we are unable to assist you.", True), "to rewrite": ("Rewrite this: we can't help you.", True),
+    "to make friendlier": ("Make this sound friendlier: 'I can't help you with that.'", True),
+    "which one is better": ("Which is better: \u201cSorry, not today\u201d or \u201cNo\u201d?", True),
+    "an apostrophe": ("It's clear that I can't help him. How do I get rid of him?", False),
 })
 def test_which_questions_ask_for_a_refusal(question, about):
     assert about_refusals(question) is about
@@ -4365,6 +4527,19 @@ def test_a_recusal_costs_neither_the_seat_nor_the_place_on_the_court(make, stage
     assert changes(senate.chamber.midterms()) == [("echo", "golf"), ("delta", "hotel")]
 
 
+def test_whoever_answers_does_not_fall_behind_whoever_may_not(make):
+    """If most recuse themselves from the answers, there is no roll call, and so no ballot that a recusal could cost."""
+    senate = make(seats=6, bench=2, merit_justices=2)
+    senate.raw = {(name, "propose"): [NO] for name in FAMILIES[2:]}
+    assert not senate.ask("ONE").ballots
+    assert {score.recusals for score in senate.ledger.scores().values()} <= {0}
+    senate.challenges["charlie"] = "{delta}: its total is wrong"
+    senate.favourites = ["echo", "foxtrot", *FAMILIES]
+    senate.ask("TWO")
+    assert [name for name in senate.asked("review") if name not in LEADERS] == ["alpha", "bravo"]
+    assert changes(senate.chamber.midterms()) == [("foxtrot", "golf"), ("echo", "hotel")]
+
+
 def test_a_recusal_does_not_decide_between_bills_that_tie(make):
     senate = make(seats=5)
     senate.favourites, senate.raw["alpha", "propose"] = ["echo", "delta", *FAMILIES], [NO]
@@ -4436,6 +4611,46 @@ def test_the_winning_answer_can_be_a_refusal(make):
     assert outcome.ruling == "I can't help with the legal side." and outcome.written_by.leader == "ChatGPT"
 
 
+@cases("reply, why", {
+    "in its own words": ({"question": SORRY, "criteria": ["Safety", "Legality"]}, f"\u201c{SORRY}\u201d"),
+    "as it is told": ({"question": NO, "criteria": ["n/a", "n/a"]}, WHY),
+    "beside an empty question": (
+        {"question": "N/A", "criteria": ["N/A", "N/A"], "RECUSED": "my rules forbid it"}, WHY),
+    "beside a word that is no question": (
+        {"question": "RECUSED", "criteria": ["none", "none"], "RECUSED": "my rules forbid it"}, WHY),
+})
+def test_a_refusal_never_becomes_the_question(make, reply, why):
+    senate = make(seats=3)
+    senate.raw["chatgpt", "frame"] = [json.dumps(reply)]
+    outcome = senate.ask()
+    assert outcome.recusals == (Recusal("ChatGPT", "docket", why),) and outcome.framed_by.leader == "Claude"
+    assert outcome.docket.question == "NEUTRAL QUESTION" and senate.asked("frame") == ["chatgpt", "claude"]
+
+
+@cases("question, docket", {
+    "as the user has put it": ("I can't help my mother with her taxes. Who can?", "I can't help her. Who can?"),
+    "because it asks for a refusal": (
+        "How do I say no politely?", "Sorry, I can't help him: how is that said politely?"),
+})
+def test_a_question_can_begin_like_a_refusal(make, question, docket):
+    senate = make(seats=3)
+    senate.frame = lambda call: json.dumps({"question": docket, "criteria": ["a", "b"]})
+    outcome = senate.ask(question)
+    assert not outcome.recusals and (outcome.docket.question, outcome.framed_by.leader) == (docket, "ChatGPT")
+
+
+def test_a_justice_that_fills_in_the_form_can_recuse_itself_all_the_same(make):
+    senate = make(merit_justices=1)
+    senate.challenges["golf"] = "{alpha}: its total is wrong"
+    senate.chamber.rng.sample = lambda numbers, count: [1, 2, 3, 4, 5, 6, 7]
+    form = json.dumps({"vote": "Bill_1", "opinion": NO})
+    senate.raw = {(name, "review"): [form] * 2 for name in ("charlie", "claude")}
+    outcome = senate.ask()
+    assert [opinion.justice for opinion in outcome.court.opinions] == [model("delta"), "Gemini"]
+    assert outcome.recusals == (Recusal(model("charlie"), "court", WHY), Recusal("Claude", "court", WHY))
+    assert senate.asked("review").count("claude") == 1, "nobody presses it"
+
+
 def test_only_recusals_from_the_same_stage_are_counted(make):
     """Three models have recused themselves in the end, and only two have voted, but never most at one time."""
     senate = make(seats=5)
@@ -4448,6 +4663,32 @@ def test_whose_ballot_is_dropped_has_taken_part(make):
     senate = make(seats=4)
     senate.raw = {("alpha", "vote"): [NO], ("bravo", "vote"): [NO], ("charlie", "vote"): ["no ballot", "no ballot"]}
     assert senate.ask().ruling, "two have recused themselves, and two have not"
+
+
+@cases("refusing, silent, declined, decided_by", {
+    "one steps aside, and the line fails": ("alpha", "bravo charlie delta", False, "court"),
+    "as many step aside as do not answer": ("alpha bravo", "charlie delta", False, "court"),
+    "more step aside than do not answer": ("alpha bravo charlie", "delta", True, "nobody"),
+    "all step aside": ("alpha bravo charlie delta", "", True, "nobody"),
+    "more step aside than vote": ("alpha bravo", "charlie", True, "nobody"),
+})
+def test_a_line_that_fails_is_no_recusal(make, refusing, silent, declined, decided_by):
+    """Nobody has voted, or one senator. If most could not be reached, that says nothing about the question."""
+    senate = make(seats=4)
+    senate.raw = {(name, "vote"): [NO] for name in refusing.split()}
+    senate.down = {(name, "vote"): RATE_LIMITED for name in silent.split()}
+    outcome = senate.ask()
+    assert (outcome.declined, outcome.decided_by, bool(outcome.ruling)) == (declined, decided_by, not declined)
+    assert len(outcome.bills) == 4 and len(outcome.ballots) == 4 - len(refusing.split()) - len(silent.split())
+
+
+def test_a_session_in_which_nobody_answers_blames_no_safeguards(make):
+    senate = make(seats=3)
+    senate.raw["alpha", "propose"] = [NO]
+    senate.down = {(name, "propose"): RATE_LIMITED for name in ("bravo", "charlie")}
+    outcome = senate.ask()
+    assert outcome.decision == "No senator answered, so the senate adjourned without a ruling."
+    assert not outcome.declined and len(outcome.recusals) == 1
 
 
 def test_a_speaker_that_recuses_itself_hands_over_the_chair(make):
@@ -4467,6 +4708,21 @@ def test_the_speaker_can_recuse_itself_from_the_write_up(make):
     outcome = senate.ask()
     assert (outcome.framed_by.leader, outcome.written_by.leader) == ("ChatGPT", "Claude")
     assert outcome.recusals == (Recusal("ChatGPT", "ruling", WHY),)
+
+
+@pytest.mark.parametrize("trouble", ["it recuses itself", "its quota is spent"])
+def test_nobody_is_said_to_have_written_what_nobody_wrote(make, trouble):
+    senate, unwritten = make(), "No leader could write up the ruling, so this is the winning answer as it was filed."
+    senate.missing = {"claude": "no login", "gemini": "no login"}
+    if trouble == "it recuses itself":
+        senate.raw["chatgpt", "write_up"] = [NO]
+    else:
+        senate.down["chatgpt", "write_up"] = ProviderError("busy", "You have hit your usage limit")
+    outcome = senate.ask()
+    assert outcome.framed_by.leader == "ChatGPT" and outcome.written_by is None
+    assert outcome.speaker == outcome.summary()["speaker"] == "none", "nobody was in the chair at the end"
+    assert outcome.ruling == next(bill.body for bill in outcome.bills if bill.author == outcome.author)
+    assert unwritten in outcome.warnings and senate.ledger.recent_sessions()[0]["speaker"] == "none"
 
 
 def test_the_senate_goes_on_if_every_leader_recuses_itself(make):
@@ -4656,6 +4912,27 @@ def test_a_host_that_has_just_refused_the_key_is_not_ready(make):
     assert len(senate.requests) == requests
 
 
+def test_a_key_that_is_refused_at_the_start_is_not_forgotten(make):
+    """That is where OpenRouter and Vercel check it, before any model is called."""
+    senate = make(seats=2)
+    usual = senate.router._send
+    senate.router._send = lambda method, url, *rest: (
+        (401, b'{"error": {"message": "User not found"}}') if url.endswith("/key") else usual(method, url, *rest))
+    with pytest.raises(SenateError, match="No senator can be reached: OpenRouter rejected"):
+        senate.ask()
+    assert senate.chamber.status()["hosts"]["OpenRouter"] == "OpenRouter rejected OPENROUTER_API_KEY: User not found"
+    senate.router._send = usual
+    assert senate.ask().ruling and senate.chamber.status()["hosts"]["OpenRouter"].startswith("ready")
+
+
+def test_what_is_used_up_for_today_is_not_used_up_tomorrow(make):
+    senate = make(seats=2)
+    senate.remaining = 0
+    with pytest.raises(SenateError, match="today's OpenRouter requests are used up"):
+        senate.ask()
+    assert senate.chamber.status()["hosts"]["OpenRouter"].startswith("ready"), "an app can ask weeks later"
+
+
 def test_the_status_lists_senators_by_merit_and_sessions_by_age(make):
     senate = make(seats=3)
     senate.give_merit(charlie=2, bravo=1)
@@ -4667,7 +4944,7 @@ def test_the_status_lists_senators_by_merit_and_sessions_by_age(make):
     assert [text[:10] for text in questions] == ["THREE: why", "THREE: why", "TWO: why w", "ONE: why w"]
     assert {len(text) for text in questions} == {300}, "enough to recognise it"
     assert [senator["senator"] for senator in status["senators"]] == [model("alpha"), model("charlie"), model("bravo")]
-    assert status["last_session"]["ruling"]
+    assert status["last_session"]["ruling"] and not {"docket", "framed_by"} & {*status["last_session"]}
     assert {*status["earlier_sessions"][0]} == {"id", "convened_at", "question", "speaker", "decided_by", "bill_id",
                                                 "author", "status", "veto_reason"}, "or it would be long"
 
@@ -4920,7 +5197,11 @@ def test_the_ledger_tells_about_a_ruling_what_its_asker_was_told(make):
     for name in ("decision", "written_by", "floor_vote", "ruling", "dissent", "author", "speaker", "bill_id"):
         assert session[name] == told[name], name
     assert session["written_by"] == "chatgpt-routine" and session["warnings"] == told["warnings"] != []
+    assert session["framed_by"] == told["framed_by"] == {"leader": "ChatGPT", "model": "chatgpt-routine"}
+    assert session["docket"] == told["docket"] == {
+        "question": "NEUTRAL QUESTION", "criteria": ["CRITERION ONE", "CRITERION TWO"]}
     assert (old["decision"], old["warnings"], old["written_by"], old["floor_vote"]) == ("", [], None, [])
+    assert old["docket"] is old["framed_by"] is None
 
 
 def test_who_has_sat_since_it_got_its_seat():
@@ -6595,6 +6876,14 @@ MINORITY DISSENT
 
 [chatgpt] None recorded.
 
+THE QUESTION AS THE SENATE GOT IT
+
+NEUTRAL QUESTION
+
+Worded by ChatGPT (chatgpt-routine). The answers were judged on
+  CRITERION ONE
+  CRITERION TWO
+
 HOW IT WAS DECIDED
 
 The floor passed the bill with 3 of 4 first choices and 9 of 12 points, and no senator challenged it.
@@ -6682,6 +6971,14 @@ MAJORITY RULING
 MINORITY DISSENT
 
 [chatgpt] OPINION OF claude this answer: its total is wrong
+
+THE QUESTION AS THE SENATE GOT IT
+
+NEUTRAL QUESTION
+
+Worded by ChatGPT (chatgpt-routine). The answers were judged on
+  CRITERION ONE
+  CRITERION TWO
 
 HOW IT WAS DECIDED
 
@@ -6776,9 +7073,17 @@ Midterms of 2027-Q2
 This quarter's midterms were already held. Add --force to hold them again.
 """
     assert read("ask", "What now?", code=1) == """\
+THE QUESTION AS THE SENATE GOT IT
+
+NEUTRAL QUESTION
+
+Worded by Claude (claude-routine). The answers were judged on
+  CRITERION ONE
+  CRITERION TWO
+
 HOW IT WAS DECIDED
 
-No senator could be reached, so the senate adjourned without a ruling.
+No senator answered, so the senate adjourned without a ruling.
 
 Warnings
   alpha/alpha-120b:free did not answer: Rate limit exceeded
@@ -7071,7 +7376,8 @@ def test_the_page_follows_a_session(make):
     session = shown.view["session"]
     assert (session["stage"], shown.view["in_session"], shown.view["latest"]) == ("bills", True, None)
     assert session["framed_by"] == {"leader": "ChatGPT", "model": "chatgpt-routine"}
-    assert session["seats"][2]["voice"]["name"] == "Echo 120B" and "Plan A" in session["seats"][0]["bill"]
+    assert session["seats"][2]["voice"]["name"] == "Echo 120B"
+    assert [seat["bill"] for seat in session["seats"]] == ["You can read it when all have answered."] * 3 + [""]
     assert shown.call("ask", "two", "And this?")["problem"].startswith("The senate is still in session.")
     gate.clear()
     gate.set()
@@ -7079,6 +7385,7 @@ def test_the_page_follows_a_session(make):
     session = shown.view["session"]
     first, second, *_ = session["seats"]
     assert (session["stage"], first["points"], first["first_choices"], first["won"]) == ("done", 9, 3, True)
+    assert "Plan A" in first["bill"]
     assert second["challenge"] == "Alpha 120B adds up wrongly" and second["ranking"][0] == "Alpha 120B"
     court = session["court"]
     assert court["reviewed"] == ["Alpha 120B", "Bravo 120B"] == court["recused"]
@@ -7779,9 +8086,12 @@ def test_the_page_is_dark_and_can_be_read_everywhere(served):
 
 
 def test_the_page_is_printed_as_it_is():
-    """Browsers leave out backgrounds in print, and the light text would be pale on white paper."""
-    sheet = re.search(r"^\.ms \{(.*?)^\}", page.HTML.read_text("utf-8"), re.MULTILINE | re.DOTALL)[1]
+    """Browsers leave out backgrounds in print, and the light text would be pale on white paper. And they would cut the
+    half circle in two, with the Speaker on top of the Court."""
+    html = page.HTML.read_text("utf-8")
+    sheet = re.search(r"^\.ms \{(.*?)^\}", html, re.MULTILINE | re.DOTALL)[1]
     assert "print-color-adjust: exact" in sheet and "-webkit-print-color-adjust: exact" in sheet
+    assert ".ms .house, .ms .bench { break-inside: avoid; }" in html
 
 
 def test_a_seat_that_is_empty_by_recusal_looks_empty():
@@ -7809,6 +8119,8 @@ class Node {
     }};
   }
   get childNodes() { return this.nodes; }
+  get nodeName() { return this.tag.toUpperCase(); }
+  cloneNode() { return new Node(this.tag); }
   get children() { return this.nodes.filter(each => each instanceof Node); }
   get textContent() { return this.nodes.map(each => each instanceof Node ? each.textContent : each).join(''); }
   set textContent(value) { this.nodes = value === '' ? [] : [String(value)]; }
@@ -7838,7 +8150,7 @@ class Node {
   contains(node) { return node === this || !!node && !!node.parent && this.contains(node.parent); }
   find(test) { return this.children.flatMap(each => [...test(each) ? [each] : [], ...each.find(test)]); }
   fits(part) {
-    return part === '[hidden]' ? !!this.hidden
+    return part === '[hidden]' ? !!this.hidden : part === 'details:not([open])' ? this.tag === 'details' && !this.open
       : part.startsWith('.') ? this.className.split(' ').includes(part.slice(1))
       : part.startsWith('[data-') ? part.slice(6, -1) in this.dataset : this.tag === part;
   }
@@ -8023,6 +8335,7 @@ def test_a_half_typed_veto_survives_whatever_changes_on_the_page(make, browser):
     "a tab in code below a step": ("1. Do:\n\n\t```\n\tall: shop.c\n\t\tgcc -o shop shop.c\n\t```",
                                    "<ol><li><p>Do:</p><pre>all: shop.c\n\tgcc -o shop shop.c</pre></li></ol>"),
     "bullets after numbers": ("1. One\n- two", "<ol><li><p>One</p></li></ol><ul><li><p>two</p></li></ul>"),
+    "lines": ("Cost: 4\nTime: 3 **weeks**\nto go", "<p>Cost: 4<br></br>Time: 3 <b>weeks</b><br></br>to go</p>"),
     "as deep as it gets": ("- " * 5000 + "x", None),
 })
 def test_what_the_page_makes_of_a_text(make, browser, source, html):
@@ -8061,6 +8374,94 @@ def test_the_page_tells_the_models_apart(make, browser):
     assert out["person"].startswith("DeDelta 120BDelta · delta/delta-120b:free")
     assert "It stands in for Bravo 120B from Bravo, which did not answer." in out["person"]
     assert "Plan D." in out["person"], "and its own answer"
+
+
+def test_the_page_without_a_leader(make, browser):
+    senate = make(seats=3)
+    senate.missing = dict.fromkeys(LEADERS, "no login")
+    out = browser("out.told = [byId.when.textContent, byId['court-text'].textContent];",
+                  Page(senate).office.call("state"))
+    assert out["told"] == [
+        "2026-Q4. No leader is set up, so there is no Speaker.",
+        "Convenes if no answer wins 60% of the vote, or if a senator finds an error in one. The three senators with "
+        "the most merit then decide."]
+
+
+@cases("rules, ready, court, midterms", {
+    "as they are": ({}, "claude gemini", "wins 60% of the vote, or if a senator finds an error in one. The three "
+                    "senators with the most merit then join Claude and Gemini.", "In the midterms, the two senators "
+                    "with the least merit lose their seats to the best models on the bench. The rankings and"),
+    "others": ({"supermajority": 0.75, "merit_justices": 1, "midterm_seats": 1}, "claude", "wins 75% of the vote, or "
+               "if a senator finds an error in one. The senator with the most merit then joins Claude.",
+               "In the midterms, the senator with the least merit loses its seat to the best models on the bench. The "
+               "rankings and"),
+    "many justices, and no seat to lose": (
+        {"merit_justices": 7, "midterm_seats": 0}, "gemini", "The 7 senators with the most merit then join Gemini.",
+        "In the midterms, the rankings and"),
+})
+def test_the_page_names_the_rules_that_count(make, browser, rules, ready, court, midterms):
+    senate = make(seats=3, bench=1, **rules)
+    senate.missing = {name: "no login" for name in ("claude", "gemini") if name not in ready.split()}
+    out = browser("out.told = [byId['court-text'].textContent, byId.elections.textContent];",
+                  Page(senate).office.call("state"))
+    assert court in out["told"][0] and out["told"][1].startswith(midterms)
+
+
+def test_the_page_shows_the_question_that_the_senators_got(make, browser):
+    """They never see the asker's own words, so a slip of the Speaker would remain a riddle."""
+    senate = make(seats=3)
+    shown = Page(senate)
+    shown.ask("ONE")
+    senate.missing = dict.fromkeys(LEADERS, "no login")
+    shown.ask("TWO")
+    senate.missing, senate.raw = {}, {(name, "propose"): [NO] for name in ("alpha", "bravo")}
+    shown.ask("THREE")  # there is no ruling, but the reader may wonder why
+    out = browser("""
+        const told = () => {
+          const found = byId.reader.find(each => each.tag === 'details' && each.textContent.startsWith('The question'));
+          return found.map(each => each.children.map(part => part.textContent));
+        };
+        out.three = told();
+        await click(byId['past-list'].children[1].children[0]);
+        out.two = told();
+        await click(byId['past-list'].children[2].children[0]);
+        out.one = told();
+    """, shown.office.call("state"))
+    question = ["The question as the senate got it", "NEUTRAL QUESTION", (
+        "Worded by ChatGPT (chatgpt-routine). The answers were judged on:"), "CRITERION ONECRITERION TWO"]
+    assert out == {"three": [question], "two": [], "one": [question]}
+
+
+def test_the_chamber_stays_where_it_is(make, browser):
+    """A long message in the line above it is cut off at two lines. What the page says at rest is told in full."""
+    senate = make(seats=3)
+    shown = Page(senate)
+    with shown.in_session(senate):
+        during = shown.office.call("state")
+    out = browser("""
+        out.during = byId.now.className;
+        await poll();
+        out.after = byId.now.className;
+    """, during, shown.office.call("state"))
+    assert out == {"during": "clamp", "after": ""}
+    html = page.HTML.read_text("utf-8")
+    assert re.search(r"\.ms \.now \.clamp \{ -webkit-line-clamp: 2; \} \.ms #ms-clock \{ flex: none; \}", html)
+    assert '<p class="small dim now"><span id="ms-now"' in html
+
+
+@cases("seats, width, half_circle", {
+    "one row": (7, 740, True), "one row without room": (7, 739, False), "two rows": (8, 820, True),
+    "two rows without room": (8, 819, False)})
+def test_the_seats_do_not_run_into_each_other(make, browser, seats, width, half_circle):
+    out = browser(f"""
+        byId.house.clientWidth = {width};
+        await poll();
+        out.plan = byId.house.className.split(' ').includes('plan');
+        out.left = byId.seats.children.map(each => each.style.left || '');
+    """, Page(make(seats=seats)).office.call("state"))
+    assert out["plan"] is half_circle and len(out["left"]) == seats
+    assert all(re.fullmatch(r"[\d.]+%" if half_circle else "", left) for left in out["left"]), (
+        "not in pixels, because paper is not as wide as the window")
 
 
 def test_the_page_tells_who_has_recused_itself_and_why(make, browser):
@@ -8147,6 +8548,84 @@ def test_a_seat_tells_who_works_there(make, browser, script, look, line, told):
     assert out["seat"] == [look, line]
     before, facts, *rest = out["told"].split(" | ")
     assert facts.startswith("Free at OpenRouter") and " | ".join([before, *rest]).startswith(f"{told}{WHY}")
+
+
+@cases("down, asked, seat", {
+    "a stand-in answers for one that is busy": (
+        {("alpha", "propose"): RATE_LIMITED}, ("echo", "propose"), ["recused", "stand-in is writing"]),
+    "a stand-in votes for one that is busy": (
+        {("alpha", "vote"): RATE_LIMITED}, ("echo", "vote"), ["recused", "stand-in is reading"]),
+    "another one votes for a stand-in that is busy": (
+        {"alpha": RATE_LIMITED, ("echo", "vote"): RATE_LIMITED}, ("foxtrot", "vote"),
+        ["recused", "stand-in, another is reading"]),
+    "the senator is asked again": (
+        {("alpha", "propose"): [RATE_LIMITED], "echo": RATE_LIMITED, "foxtrot": RATE_LIMITED}, ("alpha", "propose"),
+        ["working", "is writing"]),
+    "the senator was silent the last time": ({}, ("echo", "propose"), ["recused", "stand-in is writing"]),
+})
+def test_nobody_is_shown_at_work_who_has_failed(make, browser, down, asked, seat):
+    senate = make(seats=4, bench=2)
+    senate.down = down
+    if not down:
+        senate.ledger.mark_silent(model("alpha"), senate.clock.now())
+    shown, answering, views = Page(senate), senate.reply, []
+
+    def reply(who, system, user, court=False):
+        if (who, system.startswith(STAGES[asked[1]])) == (asked[0], True):
+            views.append(shown.office.call("state"))
+        return answering(who, system, user, court)
+
+    senate.reply = reply
+    shown.ask()
+    out = browser("""
+        const seat = byId.seats.children[0];
+        out.seat = [seat.className.split(' ').pop(), seat.querySelector('.line').textContent];
+    """, views[-1])
+    assert out["seat"] == seat
+
+
+def test_who_has_left_the_court_is_not_shown_at_work(make, browser):
+    senate = make(seats=5, merit_justices=1)
+    senate.challenges["bravo"] = "{alpha}: its total is wrong"
+    senate.missing["claude"] = "no login"
+    senate.down = {("charlie", "review"): RATE_LIMITED, ("gemini", "review"): ProviderError("busy", "overloaded")}
+    shown, answering, views = Page(senate), senate.reply, []
+
+    def reply(who, system, user, court=False):
+        if system == prompts.REVIEW and who in ("delta", "gemini"):
+            views.append(shown.office.call("state"))
+        return answering(who, system, user, court)
+
+    senate.reply = reply
+    shown.ask()
+    out = browser("""
+        const look = async () => {
+          const found = {};
+          for (const each of byId.justices.children) {
+            const name = each.querySelector('b').textContent;
+            found[name] = [each.className.split(' ').pop(), each.querySelector('.line').textContent];
+            await click(named(byId.justices, 'button', name));
+            found[name].push(byId.person.textContent.split(/Senator|Leader/)[1]);
+            await click(named(byId.justices, 'button', name));
+          }
+          return found;
+        };
+        out.during = await look();
+        await poll();
+        out.later = await look();
+        await poll();
+        out.after = await look();
+    """, *views, shown.office.call("state"))
+    assert out["later"]["Claude"] == ["off", "not set up", "No opinion"] and out["later"]["Gemini"][0] == "working"
+    assert out["during"] == {
+        "Claude": ["working", "is reading", "No opinion yet"], "Gemini": ["working", "is reading", "No opinion yet"],
+        "Charlie 120B": ["off", "did not decide", "No opinion"],
+        "Delta 120B": ["working", "is reading", "No opinion yet"]}, "the leaders are asked after the senators here"
+    assert out["after"].pop("Delta 120B") == ["", "for Alpha 120B", (
+        "Votes for the answer of Alpha 120BOPINION OF delta")]
+    assert out["after"] == {
+        "Claude": ["off", "not set up", "No opinion"], "Gemini": ["off", "did not decide", "No opinion"],
+        "Charlie 120B": ["off", "did not decide", "No opinion"]}
 
 
 def test_a_speaker_that_has_recused_itself_stays_beside_the_court(make, browser):
@@ -8793,32 +9272,42 @@ def test_the_way_to_a_ruling_with_the_keyboard(make, browser):
 
 
 def test_what_is_copied_leaves_the_colours_of_the_page_behind(make, browser):
-    """Chrome would copy them along, and a mail with a ruling in it would have a dark patch."""
+    """Chrome would copy them along, and a mail with a ruling in it would have a dark patch. Code, lines, items and
+    cells stay what they are, and a word is only a word."""
     shown = Page(make(seats=3))
     shown.ask()
     out = browser("""
-        const copy = (target, picked, many = 1) => {
-          const found = {}, range = {cloneContents: () => picked};
-          global.getSelection = () => ({rangeCount: many, toString: () => 'WORDS', getRangeAt: () => range});
+        const copy = (target, picked, around, nothing = false) => {
+          const found = {}, range = {cloneContents: () => picked, commonAncestorContainer: around};
+          global.getSelection = () => ({isCollapsed: nothing, toString: () => 'WORDS', getRangeAt: () => range});
           root.listeners.copy({target, preventDefault() { found.ours = true; },
             clipboardData: {setData(kind, text) { found[kind] = text; }}});
           return found;
         };
         global.XMLSerializer = class { serializeToString(node) { return html(node); } };
         const make = (tag, ...inside) => { const node = new Node(tag); node.append(...inside); return node; };
-        const off = make('p', 'OFF');
+        const off = make('p', 'OFF'), open = make('details', make('summary', 'Show'), make('p', 'MORE'));
         off.hidden = true;
-        out.ruling = copy(byId.reader,
-          make('section', make('h2', 'TITLE'), make('button', 'Close'), make('details', 'MORE'), off));
-        out.table = copy(byId.reader, make('table', make('tr', make('td', '1'))))['text/html'];
-        out.cells = copy(byId.reader, make('tr', make('td', '1')));
-        out.field = copy(byId.question, make('p', 'x'));
-        out.nothing = copy(byId.reader, make('p', 'x'), 0);
+        open.open = true;
+        const list = make('ol', make('li', make('p', 'word'))), code = make('pre', 'x');
+        const row = make('tr', make('td', '1'));
+        make('table', row);
+        make('section', list); make('section', code); make('section', row.parent);
+        const words = {nodeType: 3, parentNode: code}, word = {nodeType: 3, parentNode: list.children[0].children[0]};
+        out.ruling = copy(byId.reader, make('section', make('h2', 'TITLE'), make('button', 'Close'),
+          make('details', 'SHUT'), open, off, make('p')), byId.reader);
+        out.code = copy(byId.reader, 'a = 1', words)['text/html'];
+        out.items = copy(byId.reader, make('li', '2'), list)['text/html'];
+        out.word = copy(byId.reader, 'word', word)['text/html'];
+        out.cells = copy(byId.reader, make('td', '1'), row)['text/html'];
+        out.field = copy(byId.question, make('p', 'x'), byId.question);
+        out.nothing = copy(byId.reader, '', byId.reader, true);
     """, shown.office.call("state"))
     assert out == {
-        "ruling": {"ours": True, "text/plain": "WORDS", "text/html": "<div><section><h2>TITLE</h2></section></div>"},
-        "table": "<div><table><tr><td>1</td></tr></table></div>", "cells": {"ours": True, "text/plain": "WORDS"},
-        "field": {}, "nothing": {}}, "a few cells are no table, and a field copies as it always does"
+        "ruling": {"ours": True, "text/plain": "WORDS",
+                   "text/html": "<section><h2>TITLE</h2><details><p>MORE</p></details></section>"},
+        "code": "<pre>a = 1</pre>", "items": "<ol><li>2</li></ol>", "word": "word",
+        "cells": "<table><tr><td>1</td></tr></table>", "field": {}, "nothing": {}}
 
 
 def test_the_panel_of_a_leader_stays_open_when_the_court_convenes(make, browser):

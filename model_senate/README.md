@@ -187,8 +187,9 @@ one connection open (in LangChain, with `async with client.session("senate") as 
 
 ## What happens to a question
 
-1. **Docket.** The Speaker rewords the question neutrally and sets two or three criteria.
-2. **Blind proposals.** Every senator answers on its own. An answer is a bill.
+1. **Docket.** The Speaker rewords the question neutrally and sets two or three criteria. The ruling comes with both, so
+   that you can check them.
+2. **Blind proposals.** Every senator answers on its own. An answer is a bill. The page shows them when all are in.
 3. **Roll call.** The bills lose their authors' names and get random labels. Each senator ranks its best three, and may
    challenge a bill that contains a specific error. Nobody can vote for their own bill: such a ballot goes back once and
    is then dropped.
