@@ -15,7 +15,6 @@ can still pass a bill, and the Court decides when it cannot.
 from __future__ import annotations
 
 import contextlib
-import itertools
 import json
 import logging
 import queue
@@ -511,12 +510,13 @@ class Session:
             self.strikes.setdefault(host, set()).add(model_id)
 
     def voices(self, desk: Desk) -> Iterator[Seat]:
-        """Who may speak for this desk, in order: whoever did so last, then the bench, then its senator once more."""
+        """Who may speak for this desk, in order: whoever did so last, then the bench, then its senator once more. That
+        also goes for a host that seems to be down, because one broken line can end many calls at the same moment."""
         if desk.answered:
             yield desk.voice
         while stand_in := self.bench.promote(desk.senator, self.unfit()):
             yield stand_in
-        if desk.recallable and host_of(desk.senator.model_id) not in self.unfit() and self.bench.recall(desk.senator):
+        if desk.recallable and host_of(desk.senator.model_id) not in self.closed and self.bench.recall(desk.senator):
             yield desk.senator
 
     def hear(self, desk: Desk, ask: Callable[[Seat], T]) -> T | None:
@@ -526,14 +526,17 @@ class Session:
         halfway, no one else is tried in this round.
         """
         desk.recallable, desk.state = not desk.gone, "working"
-        halves = 0
+        halves, failed = 0, set()
         for seat in self.voices(desk):
             if host_of(seat.model_id) in self.closed:
                 continue
             try:
                 answer = ask(seat)
             except ProviderError as exc:
-                self.warn(f"{seat.model_id} did not answer: {exc}")
+                # The user expects this voice. That a stand-in or a second try fails as well is no news.
+                expected = seat in (desk.senator, desk.voice) and seat not in failed or exc.kind == "account"
+                (self.warn if expected else self.progress)(f"{seat.model_id} did not answer: {exc}")
+                failed.add(seat)
                 self.let_down(seat.model_id, exc)
                 halves += {"silent": 1, "timeout": 2}.get(exc.kind, 0)
                 desk.asked |= exc.kind not in ("account", "capped")
@@ -662,10 +665,10 @@ class Session:
         drafts = self.together([partial(draft, desk) for desk in self.desks])
         self.note_silence()
         filed = [(desk, text) for desk, text in zip(self.desks, drafts, strict=True) if text]
-        # The asker may have a Bill 1, too.
-        taken = {int(number) for number in SPELLING.findall(brief) if len(number) < 5}
-        free = [*itertools.islice((number for number in itertools.count(1) if number not in taken), len(filed))]
-        numbers = self.chamber.rng.sample(free, len(free))
+        # The asker may have a Bill 1, too, or bills 1 to 3. Then the labels go on after the highest number in sight.
+        known = re.findall(r"\d+", brief) if SPELLING.search(brief) else ()
+        first = 1 + max((int(number) for number in known if len(number) < 5), default=0)
+        numbers = self.chamber.rng.sample(range(first, first + len(filed)), len(filed))
         for (desk, text), number in zip(filed, numbers, strict=True):
             desk.bill = Bill(f"Bill_{number}", desk.voice.model_id, text)
 
@@ -763,7 +766,7 @@ class Session:
         def senator() -> Opinion | None:
             while True:
                 with lock:
-                    seat = next((seat for seat in next_in_line if host_of(seat.model_id) not in self.unfit()), None)
+                    seat = next((seat for seat in next_in_line if host_of(seat.model_id) not in self.closed), None)
                     if seat is None:
                         return None
                     self.sitting += (seat.model_id,)
@@ -804,10 +807,9 @@ class Session:
         minority = [opinion.opinion for opinion in opinions if opinion.vote != enacted]
         notes = [charge(ballot) for ballot in ballots if ballot.challenged]
         notes += [ballot.dissent_note for ballot in ballots if ballot.dissent_note]
-        # What only names bills that lost is no objection to the ruling, and the Speaker does not even see those bills.
-        notes = [text for text in notes if not (named := LABEL.findall(text)) or enacted in named]
-
         labels = {desk.bill.label for desk in self.desks if desk.bill}
+        # What only names bills that lost is no objection to the ruling, and the Speaker does not even see those bills.
+        notes = [text for text in notes if not (named := labels.intersection(LABEL.findall(text))) or enacted in named]
 
         def plain(text: str) -> str:
             """The reader has not seen the labels."""
@@ -958,7 +960,7 @@ class Chamber:
             "earlier_sessions": [{name: value for name, value in session.items() if name not in (
                 "ruling", "dissent", "decision", "warnings", "written_by", "floor_vote")} for session in earlier],
             "last_midterms": asdict(last) if last else None,
-            "midterms_due": self.ledger.midterms_due(quarter),
+            "midterms_due": self.ledger.midterms_due(quarter) and not self.whip.absent(),
             "next_quarter": stamp(quarter.next_start()),
             "ledger": self.ledger.path,
         }

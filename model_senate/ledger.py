@@ -278,6 +278,7 @@ class Ledger:
 
     def __init__(self, path: str | Path, *, dry_run: bool = False):
         self.path = str(path)
+        self.dry_run = dry_run
         self._lock = threading.RLock()
         try:
             if self.path != ":memory:":
@@ -452,6 +453,25 @@ class Ledger:
         with self._transaction() as db:
             db.execute("UPDATE spending SET dollars = ?, settled = 1 WHERE id = ?", (dollars, reservation))
 
+    def correct(self, host: str, since: float, until: float, charged: float, counts: bool) -> tuple[bool, bool]:
+        """Settle the calls between these two times whose cost has remained unknown. The host says what it has
+        ``charged`` since then for all calls, so theirs is at most what the settled ones leave of it. This takes proof
+        that the host's figure ``counts`` the senate's calls: it has to cover the settled ones, now or at an earlier
+        look. Returns whether there is that proof, and whether no call since then is unsettled or later than ``until``.
+        """
+        with self._transaction() as db:
+            known, booked = db.execute(
+                "SELECT total(dollars * settled), total(dollars * (1 - settled)) FROM spending "
+                "WHERE host = ? AND called_at >= ? AND called_at < ?", (host, since, until)).fetchone()
+            counts = known * 0.9 <= charged and (counts or known > 0)
+            if counts and booked:
+                db.execute("UPDATE spending SET dollars = dollars * ?, settled = 1 "
+                           "WHERE host = ? AND called_at >= ? AND called_at < ? AND NOT settled",
+                           (min(1.0, max(0.0, charged - known) / booked), host, since, until))
+            left = db.execute("SELECT 1 FROM spending WHERE host = ? AND called_at >= ? "
+                              "AND (called_at >= ? OR NOT settled) LIMIT 1", (host, since, until)).fetchone()
+        return counts, left is None
+
     def spent(self, host: str, now: float) -> float:
         """What this host's calls cost in the last ``SPENDING_DAYS`` days, with every open reservation. A call that
         seems to lie in the future counts too: the clock was set back."""
@@ -558,6 +578,10 @@ class Ledger:
         return {senator for row in self._rows("SELECT convened_at, record FROM sessions")
                 for senator in json.loads(row["record"]).get("senators", ())
                 if row["convened_at"] >= since.get(senator, "")}
+
+    def have_answered(self) -> set[str]:
+        """The models that have filed a bill or voted in any session."""
+        return {row[0] for row in self._rows("SELECT author FROM bills UNION SELECT senator FROM ballots")}
 
     @contextlib.contextmanager
     def in_session(self, question: str, now: datetime) -> Iterator[None]:

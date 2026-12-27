@@ -196,15 +196,19 @@ class Host:
         return misfit(self.KEY, self._key)
 
     def refusal(self) -> str:
-        """Why the host does not take the key, as far as it says so without a model call. Empty if the key may work."""
+        """Why the host cannot be used now, as far as it says so without a model call, or has said so in the latest
+        session. Empty if it may work."""
         try:
             self._present_key()
         except ProviderError as exc:
-            return str(exc) if exc.kind == "account" else ""
-        return ""
+            if exc.kind == "account":
+                return str(exc)
+        closed = self._closed
+        return str(closed) if closed and closed.status != 429 else ""  # too many calls do not matter for long
 
     def _present_key(self) -> Any:
-        """Make a request that costs nothing and fails with a wrong key, if the host has one."""
+        """Make a request that costs nothing and fails with a wrong key, if the host has one. Raises a ProviderError of
+        the kind "account" if no call can be made now."""
 
     def models(self, describe: Callable[[str], Mapping[str, Any] | None]) -> list[dict[str, Any]]:
         """What the host offers, as entries in the form of OpenRouter's catalogue."""
@@ -297,7 +301,9 @@ class Host:
             raise ProviderError("silent" if patience < seconds else "timeout",
                                 f"no answer within {patience:g} s") from None
         except (OSError, http.client.HTTPException) as exc:
-            raise ProviderError("down", f"{self.title} cannot be reached: {one_line(exc)}") from exc
+            hint = (". On a Mac, double-click Install Certificates.command in Python's folder in Applications"
+                    if "CERTIFICATE_VERIFY_FAILED" in str(exc) else "")
+            raise ProviderError("down", f"{self.title} cannot be reached: {one_line(exc)}{hint}") from exc
         try:
             body = self._parse(raw)
         except (ValueError, RecursionError):
@@ -346,20 +352,21 @@ class OpenRouter(Host):
             pass
         return None
 
-    def _present_key(self) -> int | None:
+    def _present_key(self) -> int:
+        """How many requests are left for today."""
         charged_at, _, why = self._pacer.ledger.note(self.CHARGED).partition(" ")
         if why and self._pacer.now() - float(charged_at) < 3600:  # or every question would be charged once more
             raise ProviderError("account", why)
-        return self.requests_left()
-
-    def open(self, calls: int) -> str:
-        super().open(calls)
-        limit = self._config.openrouter_daily_requests
-        left, granted = limit - self._pacer.requests_today(), self._present_key()
+        granted, left = self.requests_left(), self._config.openrouter_daily_requests - self._pacer.requests_today()
         if granted is not None:
             left = min(left, granted)
         if left <= 0:
             raise ProviderError("account", "today's OpenRouter requests are used up. The count restarts at 00:00 UTC")
+        return left
+
+    def open(self, calls: int) -> str:
+        super().open(calls)
+        left = self._present_key()
         if left < calls:
             return f"Only {left} OpenRouter requests are left for today, and a session needs at least {calls}."
         return ""
@@ -748,8 +755,8 @@ class Gemini(Leader):
             except ProviderError as second:
                 raise ProviderError(second.kind, f"agy: {exc}; google.colab.ai: {second}") from second
             return Reply(text, model, f"Gemini answers with Colab's own {model} and not with {self._model}, because "
-                                      f"agy gave no answer: {exc}. If it is only signed out, run agy login in Colab's "
-                                      "terminal.")
+                                      f"agy gave no answer: {exc}. If it is only signed out, open Colab's Terminal and "
+                                      "run: agy login --no-browser")
 
     def _antigravity(self, system: str, user: str) -> str:
         size = len(user.encode("utf-8", "replace"))
@@ -874,8 +881,11 @@ class ClaudeCode:
         if code or result.get("is_error") or not result:
             status = result.get("api_error_status")
             known = result.get("api_error") in ("no_credential", "usage_limit_reached") or status in (401, 403)
-            raise ProviderError("account" if known else "busy", one_line(
-                text or errors.strip().rpartition("\n")[2] or f"exit code {code}"))
+            told = one_line(text or errors.strip().rpartition("\n")[2] or f"exit code {code}")
+            if status == 401:  # "claude auth status" does not notice that a login has expired
+                told += (f". Make a new {self.TOKEN} with: claude setup-token" if os.environ.get(self.TOKEN) else
+                         ". Sign in again with: claude auth login")
+            raise ProviderError("account" if known else "busy", told)
         if not author or not text:
             raise ProviderError("unusable", "the reply was empty")
         notes = [f"Claude answers with {author} and not with {model}."] if model not in author else []
@@ -976,7 +986,8 @@ class Claude(Leader):
         reasons = [route.missing() for route in self._routes]
         if "" not in reasons:
             return ". Or: ".join(reasons)
-        return "ready, through ANTHROPIC_API_KEY, which is billed" if reasons[0] else "ready"
+        billed = isinstance(self._routes[reasons.index("")], ClaudeAPI)
+        return "ready, through ANTHROPIC_API_KEY, which is billed" if billed else "ready"
 
     def complete(self, system: str, user: str, *, court: bool = False) -> Reply:
         why, failure = "", None  # why the login gave no answer, and what to raise if the key gives none either

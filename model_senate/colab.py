@@ -8,6 +8,7 @@ Drive.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import logging
 import os
@@ -39,6 +40,7 @@ class ColabSetup(Setup):
     """What each part needs in Colab."""
 
     PARTS = {**Setup.PARTS,
+             "Claude": "Anthropic's leader, on your Claude plan.",
              "Gemini": "Google's leader. It works at once with the Gemini that comes with Colab. For the one of your "
                        "Google AI plan, open Colab's Terminal (at the bottom) and run: agy login --no-browser"}
     ADVICE = {
@@ -67,18 +69,28 @@ class ColabSetup(Setup):
         return self.ADVICE.get(name) or super().advice(name, state)
 
     def refresh(self) -> None:
-        """Take the user's keys from Colab's Secrets. One that has changed there replaces the one in use."""
+        """Take the rules from Google Drive, and the user's keys from Colab's Secrets. A key that has changed there
+        replaces the one in use, and one that this notebook may not read any more is given up."""
         from google.colab import userdata
+        if _connected:
+            take_rules()
         for name in self.SECRETS:
             try:
                 value = (userdata.get(name) or "").strip()
             except userdata.TimeoutException:  # Colab may still be asking the user. A second request would ask again
                 raise SenateError(f"Colab wants to know whether this notebook may read {name}. Choose Grant access, "
                                   "then press Look again under Set up.") from None
-            except Exception:  # there is no such secret, or this notebook may not read it
+            except (userdata.SecretNotFoundError, userdata.NotebookAccessError):
+                value = ""
+            except Exception:  # Colab has a problem, which says nothing about the secret
                 continue
-            if value and value != self.given.get(name):
+            last = self.given.get(name, "")
+            if value and value != last:
                 self.given[name] = os.environ[name] = value
+            elif last and not value:
+                del self.given[name]
+                if os.environ.get(name) == last:  # or it was entered on the page
+                    del os.environ[name]
 
     def wanted(self) -> list[str]:
         return ["Claude"] if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") and not shutil.which("claude") else []
@@ -109,15 +121,34 @@ class ColabSetup(Setup):
         self._log(name).unlink()
 
 
-# -------------------------------------------------------------------- the ledger in Google Drive
+# -------------------------------------------------------------------- the ledger and the rules in Google Drive
 
 
 def connect_drive(wanted: bool) -> bool:
-    """Whether the user's Google Drive can be used. Colab asks the user before it connects it."""
-    if wanted and not KEPT.parent.is_dir():
+    """Whether the user's Google Drive can be used. Colab asks the user before it connects it. If the program behind
+    the folder has died, that is no folder for ``os.path``, but an error for ``Path``. Mounting it again repairs it."""
+    if wanted and not os.path.isdir(KEPT.parent):
         from google.colab import drive
         drive.mount(str(DRIVE))
-    return KEPT.parent.is_dir()
+    return os.path.isdir(KEPT.parent)
+
+
+def take_rules() -> None:
+    """Use the constitution that lies beside the ledger in Google Drive. It is copied, because with a link the usual
+    rules would come back, or no question could be asked, as soon as Drive fails. One of this machine's own stays."""
+    rules = Path(DEFAULT_CONSTITUTION_PATH).expanduser()
+    mark = Path(f"{rules}.from-drive")
+    with contextlib.suppress(OSError):  # then the last copy counts
+        if rules.exists() and not mark.exists():
+            return
+        if (KEPT / "constitution.json").exists():
+            rules.parent.mkdir(parents=True, exist_ok=True)
+            mark.touch()
+            shutil.copyfile(KEPT / "constitution.json", f"{rules}.new")
+            os.replace(f"{rules}.new", rules)
+        elif KEPT.is_dir():  # the user has taken it away
+            rules.unlink(missing_ok=True)
+            mark.unlink(missing_ok=True)
 
 
 def note_of(work: Path | str) -> Path:
@@ -168,10 +199,12 @@ def restore(work: Path) -> str:
             try:
                 if ledger.has_sat():
                     deliver(ledger, name := aside())
-                    told = f"The ledger from your Google Drive is open. What was recorded here before is in {name}."
+                    told = ("The ledger from your Google Drive is open. What was recorded here before is beside it, in "
+                            f"{name}. To open that one instead, rename it to senate.db and run the cell again.")
             finally:
                 ledger.close()
-        os.replace(found, work)
+        with contextlib.closing(Ledger(found)) as ledger:  # through SQLite, because a thread of the page that was here
+            ledger.copy_to(work)  # before can still have the old one open
         note_of(work).write_text(mark)
     finally:
         found.unlink(missing_ok=True)
@@ -187,7 +220,8 @@ def save(ledger: Ledger) -> None:
                 os.replace(KEPT / "senate.db", KEPT / (name := aside()))
             note_of(ledger.path).write_text(deliver(ledger, "senate.db"))
         except OSError as exc:
-            raise SenateError(f"The ledger could not be copied to your Google Drive: {exc}") from exc
+            raise SenateError(f"The ledger could not be copied to your Google Drive: {exc}. Tick "
+                              "remember_in_google_drive above and run the cell again.") from exc
     if name:
         raise SenateError("The ledger in your Google Drive came from somewhere else, such as a second Colab session. "
                           f"Nothing is lost: it is now called {name} there, and senate.db is the one of this page. To "
@@ -197,8 +231,18 @@ def save(ledger: Ledger) -> None:
 # -------------------------------------------------------------------- the page
 
 
+def write_log() -> None:
+    """With a handler of its own, because Colab can have one for all logs already."""
+    file = Path(LOG).expanduser()
+    file.parent.mkdir(exist_ok=True)
+    handler = logging.FileHandler(file, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+    logging.getLogger("model_senate").addHandler(handler)
+
+
 def start(keep_in_drive: bool = False) -> None:
-    """Show the page below the cell. Another run of the cell shows the same senate again."""
+    """Show the page below the cell. Another run of the cell shows the same senate, but looks at everything again: the
+    user has perhaps corrected a secret or a rule, or connected Drive once more."""
     global office, _connected
     from google.colab import output
     from IPython.display import HTML as Html
@@ -209,41 +253,45 @@ def start(keep_in_drive: bool = False) -> None:
         connected = connect_drive(keep_in_drive)
     except Exception as exc:  # the user has refused, or Google does not answer
         told = f"Google Drive is not connected: {one_line(exc)}. Run the cell again to try once more."
-    rules = Path(DEFAULT_CONSTITUTION_PATH).expanduser()
-    if connected and not os.path.lexists(rules):  # so that a constitution in the folder counts, whenever it comes
-        rules.parent.mkdir(parents=True, exist_ok=True)
-        rules.symlink_to(KEPT / "constitution.json")
+    if connected:
+        take_rules()
     try:
         config = load_constitution()
     except SenateError:  # the page says what is wrong with it
         config = ConstitutionConfig()
     work = resolve_db_path(config)
 
-    news = connected and (not _connected or replaced(work))
+    try:
+        news = connected and (not _connected or replaced(work))
+    except OSError:  # Drive has just failed, which the next copy will report
+        news = False
     if news and office and office.sitting and not office.sitting.done.is_set():
         told = "The senate is in session. When it has ruled, run the cell again to use your Google Drive."
-    elif office is None or news:
-        if office and office.chamber:
-            office.chamber.ledger.close()
-        try:
-            told = restore(work) if news else told
-        except (OSError, SenateError) as exc:
-            told, connected = (f"The file model_senate/senate.db in your Google Drive cannot be used, so this session "
-                               f"goes on without it: {one_line(exc)}"), False
-        log = Path(LOG).expanduser()
-        log.parent.mkdir(exist_ok=True)
-        logging.basicConfig(filename=log)
-        office, _connected = open_office(argparse.Namespace(**DEFAULTS), ColabSetup(), after=keep), connected
+    else:
+        if office is None:
+            write_log()
+        if office is None or news:
+            if office and office.chamber:
+                office.chamber.ledger.close()
+            try:
+                told = restore(work) if news else told
+            except (OSError, SenateError) as exc:
+                told, connected = (f"The file model_senate/senate.db in your Google Drive cannot be used, so this "
+                                   f"session goes on without it: {one_line(exc)}"), False
+            setup = office.setup if office else ColabSetup()  # a login that has begun goes on
+            office, _connected = open_office(argparse.Namespace(**DEFAULTS), setup, after=keep), connected
         office.look()
     if told:
         office.message = told
-    office.caution = "" if _connected else ("Colab forgets this senate when the session ends. To keep it, tick "
-                                            "remember_in_google_drive above and run the cell again.")
+    office.caution = "" if _connected else (
+        "Colab forgets this senate when the session ends. To keep what you do here, tick remember_in_google_drive "
+        "above and run the cell again, best before your first question: if your Drive already holds a senate, that one "
+        "opens, and this one is saved beside it.")
     output.register_callback(CALLBACK, lambda *args: JSON(office.call(*args)))
     page = HTML.read_text("utf-8")
     display(Html(page[page.index("<!-- page begins -->"):page.index("<!-- page ends -->")]))
 
 
-def keep() -> None:
-    if _connected and office and office.chamber:
-        save(office.chamber.ledger)
+def keep(ledger: Ledger) -> None:
+    if _connected:
+        save(ledger)

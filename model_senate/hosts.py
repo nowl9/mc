@@ -10,6 +10,7 @@ returns the entry of the same model in OpenRouter's catalogue, or None. The mode
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -188,7 +189,12 @@ class Vercel(Host):
     COVERED = re.compile(r'"copyString":"([^"]+)"(?:(?!"copyString").)*?"availableToFreeTier":(true|false)', re.DOTALL)
     PROVIDERS = 2  # how many of a model's providers may take a call: one can be down
     CRUMBS = 0.02  # US dollars that may be too little for a single call
-    SPENT_NOTE = "vercel refused at"  # when Vercel last said that the credit is used up
+    LAG = 600  # seconds after which Vercel's own count holds every call that has ended
+
+    # Notes in the ledger
+    SPENT = "vercel refused at"  # when Vercel last said that the credit is used up
+    BOUGHT = "vercel key with bought credit"  # the fingerprint of the key whose account has held more than the free one
+    METER = "vercel's own count"  # the key's fingerprint, the time, the figure, and whether it holds the senate's calls
 
     def __init__(self, *args: Any, **options: Any):
         super().__init__(*args, **options)
@@ -234,48 +240,68 @@ class Vercel(Host):
 
     def _balance(self) -> float | None:
         """What the account holds in US dollars, or None if Vercel does not say. A wrong key fails here, and so does an
-        account whose credit was bought."""
+        account that has ever held more than the free credit. Whoever buys credit gets none for free any more, so what
+        is left there is bought, however little it is."""
+        ledger, balance = self._pacer.ledger, None
+        mark = hashlib.sha256(self._key.encode()).hexdigest()[:16]
         try:
-            balance = float(self._request("GET", "/credits")["balance"])
+            credit = self._request("GET", "/credits")
+            balance = float(credit["balance"])
+            self._read_meter(mark, float(credit["total_used"]))
         except ProviderError as exc:
             if exc.kind == "account":
                 raise
-            return None
         except (KeyError, TypeError, ValueError):
-            return None
-        if balance > VERCEL_CREDIT and not self._config.allow_bought_credit:
-            raise ProviderError("account", f"the Vercel account holds ${balance:.2f}, but the free credit is never "
-                                           f"more than ${VERCEL_CREDIT:g}. So these calls would cost bought credit. "
-                                           "Use the key of an account without it, or allow it by the rule "
-                                           "allow_bought_credit")
+            pass
+        if balance is not None and balance > VERCEL_CREDIT:
+            ledger.take_note(self.BOUGHT, mark)
+        if ledger.note(self.BOUGHT) == mark and not self._config.allow_bought_credit:
+            raise ProviderError("account", f"the Vercel account has held more than ${VERCEL_CREDIT:g}, which the free "
+                                           "credit never is. So these calls would cost bought credit. Use the key of "
+                                           "an account without it, or allow it by the rule allow_bought_credit")
         return balance
 
-    def _present_key(self) -> None:
-        self._balance()
+    def _read_meter(self, mark: str, used: float) -> None:
+        """Vercel also says what the account has used in all. That settles the calls whose cost has remained unknown,
+        such as those that failed. The latest calls have to wait, because Vercel may count them a little later."""
+        if not math.isfinite(used):
+            return
+        ledger, now = self._pacer.ledger, self._pacer.now()
+        key, since, before, counts = json.loads(ledger.note(self.METER) or '["", 0, 0, false]')
+        if key != mark or used < before:  # another key can be another account's, with a figure of its own
+            ledger.take_note(self.METER, json.dumps([mark, now, used, False]))
+            return
+        ended = now - self._config.senator_timeout_seconds - self.LAG
+        counts, done = ledger.correct(self.name, since, ended, used - before, counts)
+        ledger.take_note(self.METER, json.dumps([mark, now, used, counts] if done else [mark, since, before, counts]))
+
+    def _present_key(self) -> float:
+        """How far the spending of the last ``SPENDING_DAYS`` days may go now."""
+        cap, balance, spent = self._config.vercel_cap_dollars, self._balance(), self._spent()
+        if spent >= cap:
+            raise ProviderError("account", self._capped(cap))
+        if balance is None:
+            return cap
+        if balance > self.CRUMBS:
+            return min(cap, spent + balance)
+        if self._pacer.now() - float(self._pacer.ledger.note(self.SPENT) or 0) < 24 * 3600:
+            # The credit of a new month may only appear after a call, so one is made each day in spite of the balance.
+            raise ProviderError("account", f"Vercel's free credit is used up: the balance is ${balance:.2f}")
+        return cap
 
     def open(self, calls: int) -> str:
         super().open(calls)
         self._offers.clear()
-        cap, spent = self._config.vercel_cap_dollars, self._spent()
-        self._limit, balance = cap, self._balance()
-        if spent >= cap:
-            raise ProviderError("account", self._capped())
-        if balance is None:
-            return ""
-        if balance > self.CRUMBS:
-            self._limit = min(cap, spent + balance)
-        elif self._pacer.now() - float(self._pacer.ledger.note(self.SPENT_NOTE) or 0) < 24 * 3600:
-            # The credit of a new month may only appear after a call, so one is made each day in spite of the balance.
-            raise ProviderError("account", f"Vercel's free credit is used up: the balance is ${balance:.2f}")
+        self._limit = self._present_key()
         return ""
 
     def usage(self) -> str:
         return f"${self._spent():.2f} of ${self._config.vercel_cap_dollars:.2f} used in {SPENDING_DAYS} days"
 
-    def _capped(self) -> str:
-        if self._limit < self._config.vercel_cap_dollars:
+    def _capped(self, limit: float) -> str:
+        if limit < self._config.vercel_cap_dollars:
             return "Vercel's free credit is nearly used up"
-        return (f"the hard cap of ${self._limit:.2f} for {SPENDING_DAYS} days is reached: ${self._spent():.2f} are "
+        return (f"the hard cap of ${limit:.2f} for {SPENDING_DAYS} days is reached: ${self._spent():.2f} are "
                 "spent or reserved")
 
     @staticmethod
@@ -329,13 +355,13 @@ class Vercel(Host):
 
     def _chat(self, card: ModelCard, payload: Mapping[str, Any]) -> str:
         """Book the most that the call can cost, make it, and then book what it did cost. If that remains unknown, as
-        after a broken connection, the first booking stays."""
+        after a broken connection, the first booking stays until Vercel's own count corrects it."""
         offer, ledger = self._offer(card), self._pacer.ledger
         size = 100 + sum(20 + len(message["content"].encode()) for message in payload["messages"])  # a token has at
         most = size * offer.prompt + payload["max_tokens"] * offer.completion + offer.call  # least one byte
         reservation = ledger.reserve(self.name, card.model_id, most, self._pacer.now(), self._limit)
         if reservation is None:  # other calls may cost less, or give back most of what is reserved for them
-            raise ProviderError("capped", f"{self._capped()}, and this call could cost ${most:.3f}")
+            raise ProviderError("capped", f"{self._capped(self._limit)}, and this call could cost ${most:.3f}")
         try:
             body = self._request("POST", "/chat/completions", payload, seconds=self._config.senator_timeout_seconds)
         except ProviderError as exc:
@@ -378,10 +404,13 @@ class Vercel(Host):
         if kind == "customer_verification_required":
             return ProviderError("account", f"Vercel gives its credit only to accounts with a payment card: {text}")
         if status == 402:
-            self._pacer.ledger.take_note(self.SPENT_NOTE, repr(self._pacer.now()))
+            self._pacer.ledger.take_note(self.SPENT, repr(self._pacer.now()))
             return ProviderError("account", f"Vercel's free credit is used up: {text}")
-        if status == 403 and (kind == "no_providers_available" or "free tier" in text.lower()) or status == 404:
-            return ProviderError("gone", text)  # this model, while others can go on
+        if status == 404:
+            return ProviderError("gone", text)
+        if status == 429 or status == 403 and (kind == "no_providers_available" or "free tier" in text.lower()):
+            # This model, and often for an hour only. Vercel's own text advises to buy credit, which ends the free one.
+            return ProviderError("busy", f"Vercel does not serve it to this account at the moment (HTTP {status})")
         if status in (401, 403):
             return ProviderError("account", f"Vercel rejected {self.KEY}: {text}")
         if status in (400, 413, 422):

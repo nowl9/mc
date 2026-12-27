@@ -74,7 +74,7 @@ html[theme=dark] .ms {
 .ms .clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
 .ms .time { height: 6px; margin: 10px 0 4px; border-radius: 99px; background: color-mix(in srgb, currentColor 18%, transparent); overflow: hidden; }
 .ms .time i { display: block; height: 100%; border-radius: 99px; background: currentColor; }
-.ms .veto { margin-top: 10px; } .ms .veto input { background: var(--sheet); }
+.ms .veto, .ms .veto + form { margin-top: 10px; } .ms .veto input, .ms .veto + form input { background: var(--sheet); }
 @container ms (max-width: 819.9px) { .ms .desk:not(.waiting) { order: 1; } }
 @container ms (min-width: 820px) { .ms .front { grid-template-columns: minmax(0, 1fr) 340px; } .ms .desk { grid-area: 1 / 2; } }
 
@@ -95,7 +95,8 @@ html[theme=dark] .ms {
 
 /* what models write */
 .ms .text { max-width: 70ch; }
-.ms .text > * { margin: 0 0 12px; } .ms .text > :last-child { margin-bottom: 0; }
+.ms .text > * { margin: 0 0 12px; } .ms .text > :last-child { margin-bottom: 0; } .ms .text p { white-space: pre-line; }
+.ms .text > hr { margin: 18px 0; border: 0; border-top: 1px solid var(--line); }
 .ms .text h4 { margin-top: 18px; font-size: 16px; font-weight: 650; } .ms .text > h4:first-child { margin-top: 0; }
 .ms .text pre { padding: 12px 14px; background: var(--soft); border-radius: 10px; overflow-x: auto; }
 .ms .dissent .text pre { background: var(--sheet); }
@@ -191,7 +192,7 @@ html[theme=dark] .ms {
     <div class="seats" id="ms-seats"></div>
   </div>
   <div class="bench"><div><h2>Supreme Court</h2><p class="small dim" id="ms-court-text"></p></div><div class="seats" id="ms-justices"></div></div>
-  <section class="person" id="ms-person" aria-live="polite" hidden></section>
+  <section class="person" id="ms-person" aria-label="The chosen model" hidden></section>
 </section>
 
 <details class="block" id="ms-more" hidden><summary><b>Bench, rankings and midterms</b></summary><div id="ms-elections"></div></details>
@@ -219,36 +220,42 @@ const el = (tag, options, ...children) => {
 };
 const button = (title, onclick, options) => el('button', {type: 'button', onclick, ...options}, title);
 
-/* The little Markdown that models use: headings, lists, tables, code, bold and italics. */
+/* The little Markdown that models use: headings, lists, tables, code, rules, bold and italics. */
 const inline = source => source.split(/(\*\*[^*\n]+\*\*|`+[^`\n]+`+|\*[^*\s](?:[^*\n]*[^*\s])?\*)/).map(part =>
   /^\*\*.+\*\*$/.test(part) ? el('b', null, part.slice(2, -2)) : /^`.+`$/.test(part) ? el('code', null, part.replace(/^`+|`+$/g, ''))
   : /^\*[^*].*\*$/.test(part) ? el('i', null, part.slice(1, -1)) : part);
-const ITEM = /^\s*([-*+]|\d+[.)])\s+/, cells = line => line.trim().replace(/^\||\|$/g, '').split('|').map(cell => inline(cell.trim()));
+const RULE = /^\s*([-*_])(\s*\1){2,}\s*$/, ITEM = /^\s*([-*+]|\d+[.)])\s+/;
+/* A tab is as wide as four spaces. Below an item, only so much is cut off as belongs to the list, because in code a tab can have a meaning. */
+const depth = line => [...line.match(/^\s*/)[0]].reduce((sum, space) => sum + (space === '\t' ? 4 : 1), 0);
+const outdent = (line, width) => { for (; width > 0 && /^\s/.test(line); line = line.slice(1)) width -= line[0] === '\t' ? 4 : 1; return line; };
+const cells = line => line.trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/).map(cell => inline(cell.trim().replace(/\\\|/g, '|')));
+const ruled = line => /^[\s|:-]+$/.test(line || '') && line.includes('-');  // the line below the head of a table
 const text = (source, level = 0) => {
   const box = el('div', {class: 'text'}), lines = String(source || '').split('\n');
-  let at = 0;
+  let at = 0, ahead = 0;
   const take = test => { const found = []; while (at < lines.length && test(lines[at])) found.push(lines[at++]); return found; };
+  const next = () => { for (ahead = Math.max(at, ahead); ahead < lines.length && !lines[ahead].trim();) ahead++; return depth(lines[ahead] || ''); };
   while (at < lines.length) {
     const line = lines[at];
     if (!line.trim()) at++;
     else if (/^\s*```[^`]*$/.test(line)) { at++; box.append(el('pre', null, take(each => !/^\s*```\s*$/.test(each)).join('\n'))); at++; }
+    else if (RULE.test(line)) { at++; box.append(el('hr')); }
     else if (/^#{1,6}\s/.test(line)) { at++; box.append(el('h4', null, inline(line.replace(/^#+\s+/, '')))); }
-    else if (/^\s*\|/.test(line)) {
-      const [head, ...rows] = take(each => /^\s*\|/.test(each));
+    else if (/^\s*\|/.test(line) && ruled(lines[at + 1])) {
+      const [head, , ...rows] = take(each => /^\s*\|/.test(each));
       box.append(el('div', {class: 'wide'}, el('table', null, el('tr', null, cells(head).map(cell => el('th', null, cell))),
-        rows.filter(row => !/^[\s|:-]+$/.test(row)).map(row => el('tr', null, cells(row).map(cell => el('td', null, cell)))))));
+        rows.map(row => el('tr', null, cells(row).map(cell => el('td', null, cell)))))));
     }
     else if (ITEM.test(line) && level < 9) {  // what is indented below an item belongs to it: a list, code or more text
       const numbered = each => /^\s*\d/.test(each), list = numbered(line) ? el('ol', {start: parseInt(line, 10)}) : el('ul');
-      const depth = each => each.search(/\S|$/), next = () => depth(lines.slice(at).find(each => each.trim()) || '');
       do {
         const item = [lines[at++].replace(ITEM, '')], inset = next();
-        while (next() > depth(line) + 1) item.push(lines[at++].replace(RegExp(`^\\s{0,${inset}}`), ''));
+        while (next() > depth(line) + 1) item.push(outdent(lines[at++], inset));
         list.append(el('li', null, ...text(item.join('\n'), level + 1).childNodes));
       } while (at < lines.length && ITEM.test(lines[at]) && depth(lines[at]) >= depth(line) && numbered(lines[at]) === numbered(line));
       box.append(list);
     }
-    else box.append(el('p', null, inline([lines[at++], ...take(each => each.trim() && !ITEM.test(each) && !/^\s*(```[^`]*$|\||#{1,6}\s)/.test(each))].join('\n'))));
+    else box.append(el('p', null, inline([lines[at++], ...take(each => each.trim() && !ITEM.test(each) && !RULE.test(each) && !/^\s*(```[^`]*$|\||#{1,6}\s)/.test(each))].join('\n'))));
   }
   return box;
 };
@@ -265,18 +272,29 @@ const mark = lab => {
 };
 const disc = lab => el('span', {class: 'disc', 'aria-hidden': 'true'}, mark(lab));
 
-/* Draw only what has changed, so that nothing jumps under the reader's hand, and nothing typed is lost. */
+/* Put a new node in the place of an old one. What the reader has unfolded or typed there stays, and so does the caret. */
+const exchange = (old, fresh) => {
+  const active = document.activeElement || {}, caret = [active.selectionStart, active.selectionEnd];
+  old.replaceWith(fresh);
+  if (old === active) fresh.focus({preventScroll: true});
+  for (const tag of ['details', 'summary', 'button', 'input']) [...old.querySelectorAll(tag)].forEach((was, at) => {
+    const is = fresh.querySelectorAll(tag)[at];
+    if (!is) return;
+    if (tag === 'details') is.open = was.open;
+    if (tag === 'input' && !was.dataset.draft) is.value = was.value;  // the reason for a veto is in the drafts
+    if (was === active) { is.focus({preventScroll: true}); if (tag === 'input') is.setSelectionRange(...caret); }
+  });
+};
+/* Draw only what has changed, so that nothing jumps under the reader's hand. */
 const draw = (box, items, make) => {
   const had = new Map([...box.children].map(node => [node.dataset.key, node]));
   items.forEach((item, place) => {
     const key = String(item.key), print = JSON.stringify(item);
     let node = had.get(key);
     if (!node || node.dataset.print !== print) {
-      const fresh = make(item), active = document.activeElement;
-      const focused = !node || !node.contains(active) ? null : node === active ? fresh : active.dataset.draft && fresh.querySelector('[data-draft]');
+      const fresh = make(item);
       fresh.dataset.key = key; fresh.dataset.print = print;
-      if (node) node.replaceWith(fresh);
-      if (focused) focused.focus({preventScroll: true});
+      if (node) exchange(node, fresh);
       node = fresh;
     }
     if (box.children[place] !== node) box.insertBefore(node, box.children[place] || null);
@@ -298,16 +316,17 @@ const call = async (...args) => {
 };
 let view = null, version = '', seconds = 0, now = 0, heard = 0, timer = 0, failures = 0, calls = 0, answered = 0;
 let settingUp = null, chosen = '', reading;  // the reader's choices. reading: undefined is the latest ruling, null is none
-let asked = null;  // the question and the facts that wait for a ruling
-const drafts = {};  // bill -> the reason for a veto, as far as it is typed
+let asked = null;  // the question that waits for a ruling
+const drafts = {};  // bill -> the reason for a veto, as far as it is typed. The demo's bills are numbered from 1 as well
 const underway = new Set();
 const take = reply => {
   version = reply.version; seconds = reply.seconds; now = Date.parse(reply.now) || Date.now(); heard = Date.now(); failures = 0;
   if (reply.view) {  // what the reader types in or reads stays where it is, whatever comes or goes above it
-    const place = node => node.getBoundingClientRect(), at = [document.activeElement, $('person')].find(node =>
-      node !== document.body && place(node).height && place(node).bottom > 0 && place(node).top < innerHeight), before = at && place(at).top;
+    const place = node => node === document.body ? {} : node.getBoundingClientRect(), active = document.activeElement;
+    const at = [active, $('person')].find(node => place(node).height && place(node).bottom > 0 && place(node).top < innerHeight), before = at && place(at).top;
     view = reply.view; render(); tick();
-    const moved = at && at.isConnected ? place(at).top - before : 0;
+    const same = at === active && !active.isConnected ? document.activeElement : at;  // a card that is drawn again hands the focus on
+    const moved = same && place(same).height ? place(same).top - before : 0;
     if (Math.abs(moved) > 1) scrollBy(0, moved);
   }
   tick();
@@ -318,10 +337,11 @@ const talk = async (...args) => {  // an answer that has been overtaken by a lat
 };
 const poll = async () => {
   clearTimeout(timer);
-  const slow = setTimeout(() => { $('when').textContent = 'Waiting for Python. Is another cell still running?'; version = ''; }, 4000);
+  let late = false;
+  const slow = setTimeout(() => { $('when').textContent = 'Waiting for Python. Is another cell still running?'; late = true; }, 4000);
   try { await talk('state', version); }
   catch (error) { console.error(error); if (++failures > 4) lost(error); }
-  finally { clearTimeout(slow); }
+  finally { clearTimeout(slow); if (late) version = ''; }  // so that the next answer brings the whole view, and this text goes away
   timer = setTimeout(poll, !view || view.in_session || view.busy ? 900 : 4000);
 };
 const act = async (...args) => {
@@ -384,10 +404,11 @@ const render = () => {
 
   const open = view.rulings.filter(ruling => ruling.veto_until);
   desk(open);
-  $('ask').disabled = view.in_session || !usable;
+  $('ask').disabled = view.in_session || !usable && !hosts.some(row => row.state);  // a host that has a key and refuses may be ready the next time
   $('ask').textContent = view.in_session ? 'In session' : 'Ask the senate';
-  if (asked && !view.in_session && view.latest && view.latest.ruling && view.latest.question === asked[0]) {
-    for (const [place, name] of ['question', 'context'].entries()) if ($(name).value === asked[place]) $(name).value = '';
+  if (asked && !view.in_session && view.latest && view.latest.ruling && view.latest.question === asked) {
+    if ($('question').value === asked) $('question').value = '';
+    if ($('context').value) $('context').closest('details').open = true;  // the next question may need the facts as well. If not, the reader sees them
     asked = null;
   }
   $('now').textContent = view.in_session ? (view.session && view.session.now || view.stage)
@@ -419,7 +440,7 @@ const need = row => {
 
 const moving = ({notebook}) => el('div', null,
   el('ol', {class: 'steps', style: 'margin:12px 0;max-width:70ch'},
-    el('li', null, 'To take your rulings and the merit of the models along, save ', el('a', {href: `/${PASSWORD}/senate.db`, download: 'senate.db'}, 'senate.db'), '. Make a folder called ', el('code', null, 'model_senate'), ' in ', link('your Google Drive', 'https://drive.google.com/drive/my-drive'), ', and put the file there.'),
+    el('li', null, 'To take your rulings and the merit of the models along, save ', el('a', {href: `/${PASSWORD}/senate.db`, download: 'senate.db'}, 'senate.db'), '. Make a folder called ', el('code', null, 'model_senate'), ' in ', link('your Google Drive', 'https://drive.google.com/drive/my-drive'), ', and put the file there under this name. If you have a ', el('code', null, 'constitution.json'), ', put it next to it, or the usual rules count there.'),
     el('li', null, link('Open the notebook', notebook), ', tick ', el('code', null, 'remember_in_google_drive'), ' and press the play button.'),
     el('li', null, 'Enter your keys on the page that appears, or save them in Colab’s Secrets under the same names.')),
   el('p', {class: 'small dim'}, 'Without the first step, the senate starts anew there. What you do in Colab does not come back here by itself.'));
@@ -427,11 +448,11 @@ const moving = ({notebook}) => el('div', null,
 /* ---- rulings, and the desk of the Executive */
 const STATUS = {pending: 'Waits for you', signed: 'Signed', vetoed: 'Vetoed', unrecorded: 'Not on record', null: 'No ruling'};
 const veto = (bill, title) => {
-  const draft = drafts[bill.bill_id], reason = el('input', {placeholder: 'Why? The senate keeps your reason.', 'aria-label': 'Your reason', 'data-draft': 'yes',
-    value: draft, oninput: () => { drafts[bill.bill_id] = reason.value; }});
+  const mine = (view.demo ? 'demo ' : '') + bill.bill_id, draft = drafts[mine], reason = el('input', {placeholder: 'Why? It stays on record.', 'aria-label': 'Your reason', 'data-draft': 'yes',
+    value: draft, oninput: () => { drafts[mine] = reason.value; }});
   const form = el('form', {hidden: draft === undefined, class: 'bar', onsubmit: event => { event.preventDefault(); if (reason.value.trim()) act('veto', bill.bill_id, reason.value); else reason.focus(); }},
-    reason, el('button', {class: 'main'}, 'Veto this ruling'));
-  const opener = button(title, () => { drafts[bill.bill_id] ??= ''; opener.hidden = true; form.hidden = false; reason.focus(); }, {hidden: draft !== undefined});
+    reason, el('button', {class: 'main'}, 'Veto this ruling'), button('Cancel', () => { delete drafts[mine]; reason.value = ''; form.hidden = true; opener.hidden = false; opener.focus(); }));
+  const opener = button(title, () => { drafts[mine] ??= ''; opener.hidden = true; form.hidden = false; reason.focus(); }, {hidden: draft !== undefined});
   return [opener, form];
 };
 const desk = open => {
@@ -439,21 +460,23 @@ const desk = open => {
   $('desk').classList.toggle('waiting', open.length > 0);
   $('count').hidden = !open.length; $('count').textContent = open.length;
   if (!colab) document.title = (open.length ? `(${open.length}) ` : '') + 'Model Senate';
-  draw($('bills'), open.map(({bill_id, id, question, author, veto_until}) => ({key: bill_id, bill_id, id, question, by: `The answer of ${author.name}, ${author.lab}`, veto_until})), bill => {
+  draw($('bills'), open.map(({bill_id, id, question, author, veto_until}) => ({key: bill_id, bill_id, id, question, demo: view.demo, by: `The answer of ${author.name}, ${author.lab}`, veto_until})), bill => {
     const [opener, form] = veto(bill, 'Veto');
     return el('div', {class: 'bill', 'data-until': bill.veto_until}, el('h3', {class: 'clamp', title: bill.question}, bill.question),
       el('p', {class: 'small'}, bill.by),
       el('div', {class: 'time'}, el('i')), el('p', {class: 'small left'}),
       el('div', {class: 'bar veto'}, button('Read', () => read(bill.id)), opener), form);
   });
-  const signs = view.question_signs ? ', or when you ask your next question' : '';
-  $('desk-text').textContent = open.length ? `Without a veto ${open.length === 1 ? 'it becomes' : 'they become'} final when the time is up${signs}.`
-    : `Nothing waits for your decision. Every ruling lands here first, and you have ${count(view.veto_hours, 'hour', 'hours')} to veto it.`;
+  const signs = place => view.question_signs ? `, or ${place} you ask your next question` : '';
+  $('desk-text').textContent = open.length ? `Without a veto ${open.length === 1 ? 'it becomes' : 'they become'} final when the time is up${signs('when')}.`
+    : `Nothing waits for your decision. Every ruling lands here first, and you have ${count(view.veto_hours, 'hour', 'hours')} to veto it${signs('until')}.`;
 };
 const read = id => {
   reading = id;
   reader();
   tick();
+  const title = $('reader').querySelector('h2');
+  if (title) { title.tabIndex = -1; title.focus({preventScroll: true}); }  // the keyboard and a screen reader go on from there
   show($('reader'), 'start');
 };
 const reader = () => {
@@ -461,7 +484,9 @@ const reader = () => {
   const latest = view.latest && {status: view.latest.ruling ? 'unrecorded' : null, ...kept, ...view.latest};
   const ruling = reading === undefined ? latest : reading === null ? null : latest && kept && kept.id === reading ? latest : view.rulings.find(each => each.id === reading);
   $('reader').hidden = !ruling;
-  draw($('reader'), ruling ? [{...ruling, author: ruling.author && `${ruling.author.name} from ${ruling.author.lab}`, key: ruling.id || 'latest'}] : [], page);
+  draw($('reader'), ruling ? [{...ruling, demo: view.demo, author: ruling.author && `${ruling.author.name} from ${ruling.author.lab}`, key: ruling.id || 'latest'}] : [], page);
+  const title = $('reader').querySelector('h2'), whole = $('reader').querySelector('.whole');
+  if (whole) whole.hidden = !whole.open && title.scrollHeight <= title.clientHeight + 2;  // the title shows it all
 };
 const page = ruling => {
   const votes = [...ruling.votes].sort((one, two) => two.points - one.points), most = Math.max(1, ...votes.map(seat => seat.points));
@@ -477,7 +502,7 @@ const page = ruling => {
   return el('div', ruling.veto_until ? {'data-until': ruling.veto_until} : null,
     el('div', {class: 'row'}, el('span', {class: 'pill left ' + ruling.status}, STATUS[ruling.status]), button('Close', () => { reading = null; reader(); })),
     el('h2', {class: 'title clamp', title: ruling.question}, ruling.question),
-    /.{90}|\n/.test(ruling.question) && el('details', {class: 'small', style: 'margin-bottom:8px'}, el('summary', null, 'The whole question'), el('p', {style: 'white-space:pre-wrap;margin-top:6px;max-width:70ch'}, ruling.question)),
+    el('details', {class: 'small whole', style: 'margin-bottom:8px'}, el('summary', null, 'The whole question'), el('p', {style: 'white-space:pre-wrap;margin-top:6px;max-width:70ch'}, ruling.question)),
     el('p', {class: 'dim'}, ruling.author && `The answer is by ${ruling.author}. `,
       ruling.author && ruling.speaker && ruling.speaker !== 'none' && `${ruling.speaker} wrote it up` + (ruling.written_by ? ` (${ruling.written_by}). ` : '. '), ruling.convened_at && when(ruling.convened_at) + '.'),
     el('div', {class: asides.length ? 'columns' : 'block'},
@@ -515,7 +540,7 @@ const chamber = () => {
     : view.leaders.filter(leader => leader !== speaker).map(leader => lead(leader, 'court'));
   people = [...speaker ? [lead(speaker, 'speaker')] : [], ...senators, ...justices];
   $('chamber').hidden = !people.length;
-  if (!people.some(person => person.key === chosen)) chosen = '';
+  if (!people.some(person => person.key === chosen)) chosen = people.some(person => person.key === 'justice ' + chosen) ? 'justice ' + chosen : '';
   const seats = kind => people.filter(person => person.chamber === kind).map(person => ({...person, open: person.key === chosen}));
   draw($('dais'), seats('speaker'), seat); draw($('seats'), seats('senate'), seat); draw($('justices'), seats('court'), seat);
   $('seats').hidden = !senators.length;
@@ -523,7 +548,8 @@ const chamber = () => {
   const here = STAGES.findIndex(([name]) => name === stage);
   $('way').hidden = !session;
   $('way').replaceChildren(...STAGES.map(([name, title], place) => name === 'court' && over && !sits ? null
-    : el('li', {class: stage === 'done' || place < here ? 'past' : place === here ? 'here' : ''}, title)).filter(Boolean));
+    : el('li', {class: stage === 'done' || place < here ? 'past' : place === here ? 'here' : ''}, name === 'ruling' && stage === 'done' && view.latest && view.latest.ruling
+      ? el('a', {href: '#ms-reader', onclick: event => { event.preventDefault(); read(undefined); }}, 'Read the ruling') : title)).filter(Boolean));
   $('court-text').textContent = sits ? `${sits.why} It chooses between ${sits.reviewed.join(' and ')}.` + (sits.recused.length ? ` Recused as authors: ${sits.recused.join(', ')}.` : '')
     : over ? senators.some(seat => seat.won) ? 'Not needed this time. One answer won the floor, and nobody challenged it.' : 'There was nothing to decide.'
     : 'Convenes if no answer wins 60% of the vote, or if a senator finds an error in one. The three senators with the most merit then join these two leaders.';
@@ -563,7 +589,7 @@ const person = () => {
       : each.kind === 'senator' ? [upper(each.cost), each.merit ? `merit ${each.merit > 0 ? '+' : ''}${each.merit}` : 'no merit yet', each.rankings].filter(Boolean).join(', ') : each.leader ? 'Leader' : 'Senator';
     return el('div', null,
       el('div', {class: 'row'}, el('div', {class: `who of-${each.chamber}`}, disc(each.lab), el('div', null, el('h2', null, each.name), el('p', {class: 'small dim'}, each.lab, each.id && [' · ', el('code', null, each.id)]))),
-        button('Close', () => { chosen = ''; chamber(); })),
+        button('Close', () => { const key = chosen; chosen = ''; chamber(); [...document.querySelectorAll('.ms .seat')].find(node => node.dataset.key === key)?.focus(); })),
       facts && el('p', {class: 'small', style: 'margin-top:12px'}, linked(facts)),
       each.stands_in && el('p', {class: 'small', style: 'margin-top:6px'}, `It stands in for ${each.stands_in}, which did not answer.`),
       each.kind === 'leader' && each.did.length > 0 && el('p', {style: 'margin-top:12px'}, `It ${each.did.join(' and ')}.`),
@@ -575,24 +601,30 @@ const person = () => {
   });
 };
 
-const roll = cards => el('div', {class: 'wide'}, el('table', null, el('tr', null, ['Model', 'Lab', 'Host', 'Rankings'].map(title => el('th', null, title))),
-  cards.map(card => el('tr', null, [card.name, card.lab, upper(card.cost), card.rankings].map(cell => el('td', null, cell))))));
+const roll = rows => el('div', {class: 'wide'}, el('table', null, el('tr', null, ['Model', 'Lab', 'Host', 'Rankings'].map(title => el('th', null, title))),
+  rows.map(row => el('tr', null, row.map(cell => el('td', null, cell))))));
 const elections = () => {
   const {senate} = view;
   $('more').hidden = !senate;
-  if (senate) draw($('elections'), [{key: 'elections', senate, next: view.next_quarter, due: view.midterms_due, held: view.midterms_held, busy: !!view.busy || view.in_session}], ({busy, next, due, held}) => el('div', null,
+  if (!senate) return;
+  const {next_quarter: next, midterms_due: due, midterms_held: held} = view, title = held ? 'Hold them once more' : 'Hold the midterms now';
+  const {candidates, rankings, warnings} = senate, bench = senate.bench.map(card => [card.name, card.lab, upper(card.cost), card.rankings]);
+  draw($('elections'), [{key: 'elections', next, due, held, candidates, rankings, warnings, bench}], () => el('div', null,
     el('p', {style: 'margin:12px 0;max-width:70ch'}, 'In the midterms, the two senators with the least merit lose their seats to the best models on the bench. The rankings and the model lists are read again, so that new models move up, and a lab’s seat passes to its better new model. '
       + (due ? 'This quarter’s are due: your next question holds them.' : (held ? `This quarter’s were held on ${when(held)}. ` : '') + `They come with the first question after ${when(next)}.`)),
-    button(held ? 'Hold them once more' : 'Hold the midterms now', ({target, detail}) => {
+    button(title, ({target, detail}) => {
       if (detail > 1) return;  // a double click is no confirmation
-      if (target.dataset.sure) { act('midterms', !!held); show($('notices'), 'nearest'); } else { target.dataset.sure = 'yes'; target.textContent = 'Yes, hold them now'; }
-    }, {disabled: busy}),
+      const sure = target.dataset.sure;
+      target.dataset.sure = sure ? '' : 'yes'; target.textContent = sure ? title : 'Yes, hold them now';
+      if (sure) { act('midterms', !!held); show($('when').parentNode, 'nearest'); }  // which tells how far they are. The result appears below it
+    }),
     el('h3', {class: 'block'}, 'On the bench, in the order in which they are called'),
-    senate.bench.length ? roll(senate.bench.slice(0, 10)) : el('p', null, 'Nobody.'),
-    senate.bench.length > 10 && el('details', {class: 'small', style: 'margin-top:10px'}, el('summary', null, `Show the other ${senate.bench.length - 10}`), roll(senate.bench.slice(10))),
-    senate.rankings.length > 0 && [el('h3', {class: 'block'}, 'Where the order comes from'), el('ul', {class: 'small', style: 'padding-left:1.2em'}, senate.rankings.map(each =>
-      el('li', null, el('b', null, each.name), ` knows ${each.knows} of the ${senate.candidates} models that could sit. Read on ${when(each.read_at)}. `, el('span', {class: 'dim'}, linked(each.credit)))))],
-    senate.warnings.map(each => el('p', {class: 'notice'}, linked(each)))));
+    bench.length ? roll(bench.slice(0, 10)) : el('p', null, 'Nobody.'),
+    bench.length > 10 && el('details', {class: 'small', style: 'margin-top:10px'}, el('summary', null, `Show the other ${bench.length - 10}`), roll(bench.slice(10))),
+    rankings.length > 0 && [el('h3', {class: 'block'}, 'Where the order comes from'), el('ul', {class: 'small', style: 'padding-left:1.2em'}, rankings.map(each =>
+      el('li', null, el('b', null, each.name), ` knows ${each.knows} of the ${candidates} models that could sit. Read on ${when(each.read_at)}. `, el('span', {class: 'dim'}, linked(each.credit)))))],
+    warnings.map(each => el('p', {class: 'notice'}, linked(each)))));
+  $('elections').querySelector('button').disabled = !!view.busy || view.in_session;  // without drawing the lists again
 };
 
 /* ---- what the reader does */
@@ -600,7 +632,7 @@ $('form').addEventListener('submit', event => {
   event.preventDefault();
   if ($('ask').disabled) return;  // Ctrl+Enter gets here all the same
   if (!$('question').value.trim()) { $('question').focus(); return; }
-  asked = [$('question').value, $('context').value];
+  asked = $('question').value;
   $('ask').disabled = true; version = '';  // until the next answer is drawn, so that a double click asks once
   reading = undefined; chosen = '';
   act('ask', Date.now() + '-' + Math.random(), $('question').value, $('context').value);

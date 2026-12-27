@@ -24,50 +24,57 @@ Colab forgets everything when a session ends. To go on where you stopped:
 
 - Tick `remember_in_google_drive`, press **Copy to Drive** at the top, and open that copy from then on. The senate keeps
   its rulings and merit points in the folder `model_senate` in your Drive. A `constitution.json` in that folder
-  [changes the rules](#change-the-rules).
+  [changes the rules](#change-the-rules) when you next press the play button, or **Look again** under **Set up**.
 - Save your keys in Colab's Secrets (the key icon on the left) under the names that the page shows, and allow the copy
   to read them.
 
 Google still asks for your Drive in every new session, and ChatGPT for a new code.
 
 **To move a senate from your computer to Colab,** open **Move to Google Colab** at the bottom of its page. Three steps
-take its rulings and merit points along.
+take its rulings and merit points along. If you have changed the rules, your `constitution.json` has to come along, too.
 
 ## Open it on your own computer
 
-It needs Python 3.12 or newer on Linux, macOS or WSL:
+It needs Python 3.12 or newer on Linux, macOS or WSL. `python3 --version` tells which one you have. A Mac's own is
+older, so get one from <https://www.python.org/downloads/>, and finish its installer with a double click on
+`Install Certificates.command`. Without that, no host can be reached.
 
 ```bash
 git clone https://github.com/nowl9/mc && cd mc
-python3 -m model_senate.page            # opens the page in your browser
-python3 -m model_senate.page --dry-run  # a demo: scripted models, no key, no cost
+python3 -m model_senate.page
 ```
+
+This opens the page in your browser. For a demo with scripted models, without a key and at no cost, add `--dry-run`. Run
+every command below in the folder `mc`, too.
 
 The page needs no further packages. It shows what is still missing and how to get it, and only this computer can reach
 it. **Your desk** lists every ruling that you can still veto, also those that you asked for on the command line or from
 an LLM app.
 
 For the MCP server, and for Claude with an API key, install two packages. Do so in a virtual environment, because the
-Python that comes with the system often accepts none:
+Python that comes with the system often accepts none. On Ubuntu, `sudo apt install python3-venv` comes first.
 
 ```bash
-python3 -m venv ~/senate-venv     # on Ubuntu, "sudo apt install python3-venv" comes first
-. ~/senate-venv/bin/activate      # again in every new terminal
+python3 -m venv ~/senate-venv
+. ~/senate-venv/bin/activate
 pip install -r model_senate/requirements.txt
 ```
 
+The second line is needed again in every new terminal.
+
 ## What it needs
 
-The senators come from three hosts. **One key is enough**, and each further one brings more and better models:
+The senators come from three hosts. **One key is enough:** OpenRouter alone has free models from about six labs. Each
+further key brings more and better ones, for up to twelve seats.
 
 | Host | Key | What it costs |
 | --- | --- | --- |
 | OpenRouter's free models | `OPENROUTER_API_KEY` from <https://openrouter.ai/settings/keys> | Nothing |
 | NVIDIA's free endpoints | `NVIDIA_API_KEY` from <https://build.nvidia.com/settings/api-keys> | Nothing, for tests only |
-| Vercel's AI Gateway | `AI_GATEWAY_API_KEY` from <https://vercel.com/dashboard/ai-gateway/api-keys> | The free credit of $5 a month, and nothing beyond it |
+| Vercel's AI Gateway | `AI_GATEWAY_API_KEY` from <https://vercel.com/dashboard/ai-gateway/api-keys> | The free credit of $5 a month, and at most $5 in 31 days |
 
 You can enter a key on the page, which then uses it until the program ends. To have it everywhere, add a line such as
-`export OPENROUTER_API_KEY=...` to `~/.profile` (on a Mac, `~/.zprofile`) and open a new terminal.
+`export OPENROUTER_API_KEY=...` to `~/.bashrc` (on a Mac, `~/.zshrc`) and open a new terminal.
 
 The leaders use your own plans. They are optional: if one is not set up, the next one takes the Speaker's chair, and the
 Supreme Court sits without it.
@@ -88,10 +95,12 @@ The page and `python3 -m model_senate.cli status` show what is ready.
   often overloaded there. The senate then prefers others, and gives up on a model that stays silent for two minutes.
 - **Vercel** wants a payment card on file before it grants the credit. The senate books the most that a call can cost
   before it makes the call, and stops at $5 in any 31 days. The rule `vercel_cap_dollars` can lower that limit, and
-  nothing can raise it. The senate counts in its own ledger, so a new ledger starts a new count, as in a Colab session
-  without your Drive. Vercel's own balance ends the free credit then, and if the account holds more than that credit,
-  the senate makes no calls. For a second lock, give the key a budget of $5 a month at Vercel. Leave auto-reload off,
-  and never buy credits there, because that ends the free ones.
+  nothing can raise it. A call that fails stays booked until Vercel's own count shows what it did cost. The senate
+  counts in its own ledger, so a new ledger starts a new count, as in a Colab session without your Drive. Vercel's own
+  balance ends the free credit then. For a second lock, give the key a budget of $5 a month at Vercel.
+- **Never buy credits at Vercel,** and leave auto-reload off, because that ends the free ones. Use an account that has
+  never bought any. The senate stops using one that it has seen with more than $5, but a smaller rest of bought credit
+  looks like the free one and is spent.
 - **Claude** answers through Claude Code on your plan. If that is not set up or gives no answer, and there is a key,
   then the key is used and billed, and the ruling says so. The rule `claude_route` can be `login` or `api` to allow only
   one of the two. In Colab, a key among your Secrets is not used.
@@ -101,13 +110,17 @@ The page and `python3 -m model_senate.cli status` show what is ready.
 ## Use it on the command line
 
 ```bash
-export OPENROUTER_API_KEY=...           # or NVIDIA_API_KEY, or AI_GATEWAY_API_KEY, or several of them
+export OPENROUTER_API_KEY=...
 python3 -m model_senate.cli ask "Which of these two designs should we build?" --context-file designs.md
 python3 -m model_senate.cli veto 12 "It ignores the budget"
-python3 -m model_senate.cli status      # merit, open bills, latest sessions, what is ready
-python3 -m model_senate.cli roster      # who is seated, who is on the bench, and who may not sit
-python3 -m model_senate.cli midterms    # replace the two senators with the least merit now
+python3 -m model_senate.cli status
+python3 -m model_senate.cli roster
+python3 -m model_senate.cli midterms
 ```
+
+Instead of the first key, or next to it, you can set `NVIDIA_API_KEY` and `AI_GATEWAY_API_KEY`. `status` shows merit,
+open bills, the latest sessions and what is ready, `roster` who is seated, who is on the bench and who may not sit.
+`midterms` replaces the two senators with the least merit now.
 
 `--json` prints any result as JSON. A session takes a few minutes, because calls to OpenRouter start 3.5 seconds apart.
 With `--dry-run` before the command, every model is scripted, and `--scenario` shows a `consensus`, a `challenge` or a
@@ -218,11 +231,13 @@ two. METR has added no models since May 2026, so for now it knows none of the ca
 
 **Midterms** come with the first question of a quarter, or when you ask for them. The model lists and the rankings are
 read again. The two senators with the least merit lose their seats to the best models on the bench, and if a lab has a
-clearly better new model, that one takes over the lab's seat. It starts without merit, like every new senator.
+clearly better new model, that one takes over the lab's seat. It starts without merit, like every new senator. The other
+way round, a lab's weaker model only replaces a senator whose merit is below zero.
 `python3 -m model_senate.cli roster` shows the places of every candidate, and why a model may not sit.
 
-**A new key** brings its host's models in at once: only merit protects a seat from them. If a program lacks the key of a
-host whose models hold seats, others sit in for them there, and the senate itself stays as it is.
+**A new key** brings its host's models in at once: only merit protects a seat from them, or a ruling that you can still
+veto. If a program lacks the key of a host whose models have taken part, others sit in for them there, and the senate
+itself stays as it is.
 
 ## Change the rules
 
@@ -245,8 +260,8 @@ you want to change. [`config.py`](config.py) lists them all; a misspelt one is a
 
 `"allow_micro_budget_seats": true` also seats `tencent/hy4-flash` (about $0.09 per million tokens) from your OpenRouter
 credits. It is off by default, and then no request to OpenRouter can go to a paid model. `max_cost_per_1m_tokens` is its
-price cap. `"allow_bought_credit": true` lets the senate use a Vercel account that holds more than the free credit, up
-to the same limit of $5.
+price cap. `"allow_bought_credit": true` lets the senate use a Vercel account that has held more than the free credit,
+up to the same limit of $5.
 
 ## Where the specification left room
 
@@ -264,8 +279,11 @@ to the same limit of $5.
 - **Recusal covers the authors of both bills under review** as well as the author of the challenged bill.
 - **A tie in the Court** leaves the bill that led on the floor.
 - **A family never gets two seats**, so a senator can survive the midterms if no bench model may legally replace it.
-- **Midterms do not judge a senator that has not been in a session yet**, because there is nothing to judge it by.
-  One that loses its seat sits out for the rest of the quarter.
+- **Only negative merit makes room for a lab's weaker model.** Otherwise the midterms would trade the best models for
+  the second best. With OpenRouter's key alone, where the bench holds no other labs, few senators lose their seats.
+- **Midterms do not judge a senator that has not been in a session yet**, because there is nothing to judge it by. As
+  long as one of these newcomers has less merit, a senator is not among those with the least.
+- **Whoever loses a seat for lack of merit** sits out for the rest of the quarter.
 - **The price caps apply to the average** of a model's input and output price.
 - **Quarters are in UTC**, and the first midterms come in the quarter after the senate first sat.
 
@@ -280,7 +298,8 @@ to the same limit of $5.
 - Questions, their context, bills, ballots and rulings are kept in `~/.local/share/model_senate/senate.db`, which only
   you can read. To start over, quit the apps that use the senate and delete the file. `--db` or `MODEL_SENATE_DB` puts
   it elsewhere. In Colab, the file is on Google's machine, and in your Drive if you wish.
-- Keys are never written to a file. One that you enter on the page is used until the program ends.
+- Keys are never written to a file. One that you enter on the page is used until the program ends. The ledger keeps a
+  fingerprint of Vercel's key, which does not give the key away.
 - The page's address holds its password, and other users of the same machine may see it in the list of processes. If
   that matters, start the page with `--no-browser` and open the address yourself.
 - The leaders run through coding agents. They start in an empty folder, without your API keys and with their tools

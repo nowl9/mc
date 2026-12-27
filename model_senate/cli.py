@@ -119,8 +119,9 @@ def midterms_text(held: Mapping[str, Any] | None) -> str:
         return "This quarter's midterms were already held."
     told = "".join(f"\n{warning}" for warning in held.get("warnings", ()))
     if not held["swaps"]:
-        return (f"Midterms of {held['quarter']}: every senator keeps its seat. A senator can only lose it to a model "
-                "from the bench whose family has no other seat, and not if it joined after the latest session.") + told
+        return (f"Midterms of {held['quarter']}: every senator keeps its seat. A senator only loses it to a model from "
+                "a lab without a seat or to a better one from its own lab, and not while a newcomer has less "
+                "merit.") + told
     reasons = {"merit": "least merit", "succession": "its lab has a better one"}
     rows = [("lost its seat", "merit", "why", "gained it", "its rankings"),
             *((swap["unseated"], swap["score"], reasons[swap["why"]], swap["seated"], swap["standing"])

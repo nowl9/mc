@@ -29,7 +29,7 @@ from .chamber import LABEL, Chamber, Desk, Session, Sitting
 from .cli import DEFAULTS, midterms_text, open_chamber, price, roster_json, shared_options
 from .config import LEADER_TITLES, LEADERS, SenateError, load_constitution
 from .hosts import CLASSES
-from .ledger import Score, stamp
+from .ledger import Ledger, Score, stamp
 from .providers import die_with_children
 from .scout import CREDITS
 from .whip import CREDIT, Roster, host_of
@@ -167,21 +167,24 @@ class Setup:
     PARTS = {
         "OpenRouter": "Free models from many labs. This key alone is enough to start.",
         "NVIDIA": "More free models, meant for testing. NVIDIA may use what you write and forbids personal data.",
-        "Vercel": "More models on a free credit of $5 a month. The senate stops before that is used up, and does not "
-                  "touch credit that you have bought. Vercel wants a payment card on file, so leave auto-reload off.",
+        "Vercel": "More models on a free credit of $5 a month. The senate uses no more than that in 31 days. Use an "
+                  "account that has never bought credit, because a rest of that looks like the free one. Vercel wants "
+                  "a payment card on file, so leave auto-reload off.",
         "ChatGPT": "OpenAI's leader, on your ChatGPT plan.",
-        "Claude": "Anthropic's leader, on your Claude plan.",
+        "Claude": "Anthropic's leader, on your Claude plan or an API key.",
         "Gemini": "Google's leader, on your Google AI plan.",
     }
     KEYS = {host.title: (host.KEY, host.KEYS_AT) for host in CLASSES.values()}
     KEEPING = ("A key that you enter here is used until this program ends. To keep it, add a line such as "
-               "export OPENROUTER_API_KEY=... to the file ~/.profile, or ~/.zprofile on a Mac.")
+               "export OPENROUTER_API_KEY=... to the file ~/.bashrc, or ~/.zshrc on a Mac. Then start this program "
+               "from a new terminal.")
     LOG = "The window in which this program runs says more."
     CONNECTS: frozenset[str] = frozenset()  # the parts that a button can set up
     NOTEBOOK = "https://colab.research.google.com/github/nowl9/mc/blob/main/model_senate/senate.ipynb"
 
     def __init__(self) -> None:
         self.connecting: set[str] = set()
+        self.office: Any = None  # the latest one, which hears when something is connected
 
     def rows(self, states: Mapping[str, str]) -> list[dict[str, Any]]:
         rows = []
@@ -228,11 +231,12 @@ class Office:
     LOOKING = "Looking up the models, and what is ready to use"
 
     def __init__(self, live: Callable[[], Chamber], demo: Callable[[], Chamber], setup: Setup | None = None,
-                 after: Callable[[], None] = lambda: None, rules: Callable[[], Any] = lambda: None):
+                 after: Callable[[Ledger], None] = lambda ledger: None, rules: Callable[[], Any] = lambda: None):
         self._open = {False: live, True: demo}
         self._rules = rules  # reads the constitution
         self.setup = setup or Setup()
-        self._after = after  # called when the ledger has changed
+        self.setup.office = self
+        self._after = after  # called with the ledger when it may have changed, but not with a demo's
         self._lock = threading.RLock()
         self.is_demo = False
         self.chamber: Chamber | None = None
@@ -248,6 +252,7 @@ class Office:
         self.message = ""
         self.caution = ""  # what the user should know all the time
         self.status: dict[str, Any] | None = None
+        self.scores: dict[str, Score] = {}  # of every model on record, whether it has a seat or not
         self.roster: Roster | None = None
         self.models: dict[str, str] = {}  # leader -> the model that it will probably answer with
         self.rulings: list[dict[str, Any]] = []  # from the ledger, newest first
@@ -309,7 +314,7 @@ class Office:
                 raise SenateError(missing)
             self._ticket, self._earlier, self.problem, self.message = ticket, chamber.session, "", ""
             self.sitting = Sitting(lambda: chamber, question, context)
-            threading.Thread(target=self._conclude, args=(self.sitting,), daemon=True).start()
+            threading.Thread(target=self._conclude, args=(self.sitting, chamber.ledger), daemon=True).start()
 
     def veto(self, bill_id: int, reason: str) -> None:
         """At once: while it waited for a look at the model lists, the next question could sign the ruling."""
@@ -335,7 +340,7 @@ class Office:
         with self._lock:
             if self._deliberating():
                 raise SenateError("The senate is still in session.")
-            self.is_demo, self.sitting = bool(on), None
+            self.is_demo, self.sitting, self._stale = bool(on), None, True  # or a question could reach the other one
         self._work(self.LOOKING, lambda: None, reopen=True)
 
     def use_key(self, name: str, value: str) -> None:
@@ -366,12 +371,13 @@ class Office:
             try:
                 self.setup.connect(name)
             except SenateError as exc:
-                self.problem = f"{name} is not connected: {exc}"
+                self.setup.office.problem = f"{name} is not connected: {exc}"
             except Exception as exc:
                 log.exception("connecting failed")
-                self.problem = f"{name} is not connected: unexpected {type(exc).__name__}. {self.setup.LOG}"
+                self.setup.office.problem = (f"{name} is not connected: unexpected {type(exc).__name__}. "
+                                             f"{self.setup.LOG}")
             else:
-                self._work(self.LOOKING, lambda: None, reopen=True)
+                self.setup.office._work(self.LOOKING, lambda: None, reopen=True, clicked=False)
             finally:
                 self.setup.connecting.discard(name)
 
@@ -411,10 +417,12 @@ class Office:
         session = chamber.session if chamber and self.sitting else None
         return None if session is self._earlier else session
 
-    def _work(self, doing: str, work: Callable[[], None], *, reopen: bool = False) -> None:
-        """Do something in a thread, after what is being done already, and look how the senate stands afterwards."""
+    def _work(self, doing: str, work: Callable[[], None], *, reopen: bool = False, clicked: bool = True) -> None:
+        """Do something in a thread, after what is being done already, and look how the senate stands afterwards. If
+        the user has not ``clicked`` anything, what the page tells them stays there."""
         with self._lock:
-            self.problem = self.message = ""
+            if clicked:
+                self.problem = self.message = ""
             self._jobs.append((doing, work, reopen))
             if len(self._jobs) == 1:
                 self.busy = doing
@@ -444,26 +452,34 @@ class Office:
             self.problem = f"Unexpected {type(exc).__name__}. {self.setup.LOG}"
 
     def _survey(self) -> None:
-        chamber = self._chamber()
-        status = chamber.status(ask=True)
+        """This takes seconds, in which the user can go to the demo or back. Then the page shows nothing of this one."""
+        chamber, models = self._chamber(), {}
+        status, scores = chamber.status(ask=True), chamber.ledger.scores()
         for name in LEADERS:
-            self.models[LEADER_TITLES[name]] = ""
             if status["leaders"][LEADER_TITLES[name]].startswith("ready"):
                 with contextlib.suppress(Exception):  # it is only a name
-                    self.models[LEADER_TITLES[name]] = chamber.leaders[name].model()
-        self.status = status  # shown at once: the model lists can take a while
+                    models[LEADER_TITLES[name]] = chamber.leaders[name].model()
         try:
-            self.roster = chamber.roster()
-            self.status = {**chamber.status(), "hosts": status["hosts"]}
+            if chamber is self.chamber:  # shown at once, because the model lists can take a while
+                self.status, self.scores, self.models = status, scores, models
+            roster = chamber.roster()
+            status = {**chamber.status(), "hosts": status["hosts"]}
+            if chamber is self.chamber:
+                self.roster, self.status = roster, status
         finally:
-            if not self.is_demo:
-                self._after()
+            self._save(chamber.ledger)
 
-    def _conclude(self, sitting: Sitting) -> None:
-        """Bring the page up to date when a session has ended."""
+    def _save(self, ledger: Ledger) -> None:
+        if not ledger.dry_run:
+            self._after(ledger)
+
+    def _conclude(self, sitting: Sitting, ledger: Ledger) -> None:
+        """Bring the page up to date when a session has ended. The ruling is saved first, because a look at everything
+        takes seconds, in which the user can go to the demo, or Colab can end."""
         sitting.done.wait()
         if sitting.error:
             self.problem = sitting.error
+        self._attempt(lambda: self._save(ledger))
         if self._stale:
             self._attempt(self._reopen)
         self._attempt(self._survey)
@@ -473,9 +489,9 @@ class Office:
     def view(self, chamber: Chamber | None, now: datetime | None) -> dict[str, Any]:
         # Each is looked up once, because a thread can change it, and ``busy`` first: when it is empty, the rest is
         # final.
-        busy, status, roster, sitting = self.busy, self.status, self.roster, self.sitting
+        busy, status, scores, roster, sitting = self.busy, self.status, self.scores, self.roster, self.sitting
         session, deliberating = self._session(chamber), sitting is not None and not sitting.done.is_set()
-        who = Directory(roster, {row["senator"]: Score(**row) for row in status["senators"]} if status else {})
+        who = Directory(roster, scores)
         setup = self.setup.rows({**status["hosts"], **status["leaders"]} if status else {})
         leaders = [row for row in setup if row["name"] in LABS]
         plainer = {f"{row['name']} is absent: {status['leaders'][row['name']]}":
@@ -544,7 +560,7 @@ class Office:
 
 
 def open_office(options: argparse.Namespace, setup: Setup | None = None,
-                after: Callable[[], None] = lambda: None) -> Office:
+                after: Callable[[Ledger], None] = lambda ledger: None) -> Office:
     """The office of the senate that these options describe. A demo has a ledger of its own."""
     def opened(dry_run: bool) -> Chamber:
         changes = {} if dry_run == options.dry_run else {"dry_run": dry_run, "scenario": None, "db": None}
