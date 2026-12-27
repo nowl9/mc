@@ -77,7 +77,7 @@ CREATE TABLE sessions (
     decided_by  TEXT NOT NULL,
     ruling      TEXT NOT NULL,
     dissent     TEXT NOT NULL,
-    record      TEXT NOT NULL               -- docket, senators, tally, Court opinions, warnings and so on, as JSON
+    record      TEXT NOT NULL               -- docket, senators, tally, Court opinions, recusals and so on, as JSON
 );
 
 CREATE TABLE bills (
@@ -617,6 +617,7 @@ class Ledger:
             tally = record.get("tally") or {"order": ()}
             author = dict(map(tuple, self._rows("SELECT label, author FROM bills WHERE session_id = ?", (row["id"],))))
             return {**session, "decision": record.get("decision", ""), "warnings": record.get("warnings", []),
+                    "recusals": record.get("recusals", []),
                     "written_by": (record.get("written_by") or {}).get("model"),
                     "floor_vote": [{"author": author[label], "first_choices": tally["first_choices"][label],
                                     "points": tally["points"][label]} for label in tally["order"]]}

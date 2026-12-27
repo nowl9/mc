@@ -52,6 +52,7 @@ class ProviderError(SenateError):
     * ``silent``: not a sign of life for minutes, though there would still be time.
     * ``gone``: the endpoint was withdrawn, or the account's privacy settings exclude it.
     * ``refused``: the model or its host will not take this request.
+    * ``recused``: safeguards do not allow this question, or would have another model answer it.
     * ``unusable``: the reply was empty or cut off.
     * ``account``: nothing on this account will work until the user acts, or until tomorrow.
 
@@ -88,6 +89,23 @@ def clean(text: str) -> str:
 def one_line(text: Any, limit: int = 300) -> str:
     text = " ".join(clean(str(text)).split())
     return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+# How hosts and commands say that safeguards have stopped a request
+SAFEGUARDS = re.compile(r"\bflagged\b|\bsafeguards?\b|\bmoderation\b|content safety|content[ _-](filter|(\w+ )?polic)|"
+                        r"(usage|safety|misalignment|cyber|bio) polic", re.IGNORECASE)
+
+
+def flagged(why: Any = None) -> ProviderError:
+    """The model's safeguards have stopped the question. ``why`` is a category such as "cyber", or a message."""
+    why = one_line(why or "")
+    why = why.replace("_", " ") if why.isidentifier() else why
+    return ProviderError("recused", "its safeguards flagged this question" + (f": {why}" if why else ""))
+
+
+def failed(told: str) -> ProviderError:
+    """A leader gave no answer, for the reason that its command or its API has ``told``."""
+    return flagged(told) if SAFEGUARDS.search(told) else ProviderError("busy", told)
 
 
 def misfit(name: str, key: str) -> str:
@@ -251,7 +269,9 @@ class Host:
                     self._pacer.hold(exc.resume_at)  # after the last try too, because it holds for every call
                 elif exc.kind == "refused" and payload.keys() & self.OPTIONAL:
                     for name in self.OPTIONAL:  # a host can reject what its catalogue lists, such as JSON mode
-                        payload.pop(name, None)
+                        payload.pop(name, None)  # NVIDIA then blames its safety screening, too
+                elif exc.kind == "refused" and SAFEGUARDS.search(str(exc)):
+                    raise ProviderError("recused", f"the safeguards of its host flagged this question: {exc}") from exc
                 else:
                     raise
                 if last_try:
@@ -281,8 +301,10 @@ class Host:
         if isinstance(content, list):
             content = "".join(part.get("text") or "" for part in content)
         finish = str(choice.get("finish_reason")).replace("-", "_")
-        if finish == "content_filter":
-            raise ProviderError("refused", "the model's host blocked the reply")
+        if finish == "content_filter":  # what came before that is not the whole answer
+            declined = one_line(choice["message"].get("refusal") or "", 200)
+            raise ProviderError("recused", f"\u201c{declined}\u201d" if declined else
+                                "the safeguards of its host stopped the answer")
         if finish == "length":
             raise ProviderError("unusable", f"the reply was cut off at {payload['max_tokens']} tokens")
         text = without_thoughts(content).strip()
@@ -429,6 +451,8 @@ class OpenRouter(Host):
 
         if code in (401, 402) and not limit and (meta.get("provider_name") or meta.get("provider_code")):
             return ProviderError("busy", f"the model's host rejected the call: {text}")  # so the account is fine
+        if meta.get("error_type") in ("content_policy_violation", "refusal") or code == 403 and meta.get("reasons"):
+            return ProviderError("recused", f"the safeguards of its host flagged this question: {text}")
         if code == 401:
             return ProviderError("account", f"OpenRouter rejected OPENROUTER_API_KEY: {text}")
         if code == 402 and limit != "openrouter_in_flight_budget":
@@ -576,6 +600,7 @@ class ChatGPT(Leader):
                     "hooks", "multi_agent", "sleep_tool", "tool_suggest", "browser_use", "computer_use",
                     "unbounded_connection_retries")
     UNNAMED = "Codex's default model"
+    REROUTED = re.compile(r"model rerouted: \S+ -> (\S+)")  # what Codex says if OpenAI has another model answer
     # Without the first switch the model can read any file, and without the second a dead network never returns.
     ESSENTIAL = frozenset({"shell_tool", "unbounded_connection_retries"})
     SETTINGS = ('approval_policy="never"', 'web_search="disabled"', "agents.enabled=false",
@@ -613,7 +638,7 @@ class ChatGPT(Leader):
             try:
                 return Reply(self._exec(prompt, effort, model), model or self.UNNAMED)
             except ProviderError as exc:
-                if self._model or not model or "model" not in str(exc).lower():
+                if exc.kind == "recused" or self._model or not model or "model" not in str(exc).lower():
                     raise
                 return Reply(self._exec(prompt, effort, ""), self.UNNAMED)  # the list offers more than the plan
 
@@ -635,9 +660,12 @@ class ChatGPT(Leader):
                     *(["--model", model] if model else []), *self._switches(),
                     *(part for setting in settings for part in ("-c", setting)), "-"]
             code, output, errors = run(argv, seconds=self._seconds, stdin=prompt, cwd=room)
-        answer, failure = self._read(output)
+        answer, failure, other = self._read(output)
+        if other:
+            raise ProviderError("recused", f"OpenAI's safeguards would have {other} answer this question instead. See "
+                                           "https://chatgpt.com/cyber")
         if code:
-            raise ProviderError("busy", one_line(failure or errors.strip().rpartition("\n")[2] or f"exit code {code}"))
+            raise failed(one_line(failure or errors.strip().rpartition("\n")[2] or f"exit code {code}"))
         if not answer.strip():
             raise ProviderError("unusable", "the reply was empty")
         return answer.strip()
@@ -661,10 +689,11 @@ class ChatGPT(Leader):
             return []
         return [f'cli_auth_credentials_store="{store}"'] if store in ("keyring", "auto") else []
 
-    @staticmethod
-    def _read(output: str) -> tuple[str, str]:
-        """The answer and the last error in Codex's event stream."""
-        finals, newest, failure = [], "", ""
+    @classmethod
+    def _read(cls, output: str) -> tuple[str, str, str]:
+        """From Codex's event stream: the answer, the last error, and the model that OpenAI has put in the place of the
+        one that was asked."""
+        finals, newest, failure, other = [], "", "", ""
         for line in output.split("\n"):
             try:
                 event = json.loads(line)
@@ -677,11 +706,14 @@ class ChatGPT(Leader):
                 newest = item.get("text") or ""
                 if item.get("phase") == "final_answer":  # some models send the answer in parts
                     finals.append(newest)
+            elif item.get("type") == "error":
+                found = cls.REROUTED.search(str(item.get("message")))
+                other = found[1] if found else other
             elif event.get("type") == "turn.failed":
                 failure = (event.get("error") or {}).get("message") or failure
             elif event.get("type") == "error":  # also sent for a retry that later succeeds
                 failure = event.get("message") or failure
-        return "\n\n".join(finals) or newest, failure
+        return "\n\n".join(finals) or newest, failure, other
 
 
 # -------------------------------------------------------------------- Gemini
@@ -748,7 +780,7 @@ class Gemini(Leader):
         try:
             return Reply(self._antigravity(system, user), self._model)
         except ProviderError as exc:
-            if not self._in_colab():
+            if exc.kind == "recused" or not self._in_colab():  # Colab's own model is a smaller one
                 raise
             try:
                 text, model = self._colab(system, user)
@@ -780,8 +812,8 @@ class Gemini(Leader):
             reply = {}
         text = str(reply.get("response") or "").strip()
         if code or reply.get("status") != "SUCCESS":
-            raise ProviderError("busy", one_line(causes[-1] if causes else reply.get("error") or errors.strip()
-                                                 or f"exit code {code}"))
+            told = one_line(causes[-1] if causes else reply.get("error") or errors.strip() or f"exit code {code}")
+            raise flagged() if SAFEGUARDS.search(told) else ProviderError("busy", told)  # agy does not say why
         if not text:  # this is how agy reports a tool call that was denied
             raise ProviderError("unusable", "the reply was empty")
         return text
@@ -819,7 +851,7 @@ class ClaudeCode:
     SWITCHES = {
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         "CLAUDE_CODE_DISABLE_ATTACHMENTS": "1",  # or "@path" in a text would send that file along
-        "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK": "1",  # no other model may answer instead, as with the next one
+        "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK": "1",  # no smaller model may answer instead, as with the next one
         "CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK": "1",
         "CLAUDE_CODE_DISABLE_ULTRATHINK": "1",  # or that word in a text would change the effort
         "CLAUDE_CODE_MAX_RETRIES": "2",  # ten can take minutes
@@ -874,9 +906,12 @@ class ClaudeCode:
             code, output, errors = run(argv, seconds=self._config.leader_timeout_seconds, stdin=f"\n{user}",
                                        cwd=str(desk), extra={**self._extra(), "TMPDIR": room,
                                                              "CLAUDE_CODE_TMPDIR": room})
-        start, result, limits, author = self._read(output)
+        start, result, limits, author, declined = self._read(output)
         if start.get("apiKeySource", "none") != "none":
             raise ProviderError("account", "Claude Code used an API key instead of the plan, so its answer is not used")
+        # After a first stop, Claude Code asks again and has the model leave out what was flagged ("safety_stops").
+        if declined or result.get("stop_reason") == "refusal" or result.get("safety_stops"):
+            raise flagged(declined.get("api_refusal_category"))
         text = str(result.get("result") or "").strip()
         if code or result.get("is_error") or not result:
             status = result.get("api_error_status")
@@ -885,7 +920,7 @@ class ClaudeCode:
             if status == 401:  # "claude auth status" does not notice that a login has expired
                 told += (f". Make a new {self.TOKEN} with: claude setup-token" if os.environ.get(self.TOKEN) else
                          ". Sign in again with: claude auth login")
-            raise ProviderError("account" if known else "busy", told)
+            raise ProviderError("account", told) if known else failed(told)
         if not author or not text:
             raise ProviderError("unusable", "the reply was empty")
         notes = [f"Claude answers with {author} and not with {model}."] if model not in author else []
@@ -894,9 +929,10 @@ class ClaudeCode:
         return Reply(text, author, " ".join(notes))
 
     @staticmethod
-    def _read(output: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str]:
-        """From Claude Code's event stream: the start, the result, the plan's limits and the model that answered."""
-        start, result, limits, author = {}, {}, {}, ""
+    def _read(output: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str, dict[str, Any]]:
+        """From Claude Code's event stream: the start, the result, the plan's limits, the model that answered, and the
+        event that says that safeguards have stopped it, whether another model has answered then or not."""
+        start, result, limits, author, declined = {}, {}, {}, "", {}
         for line in output.split("\n"):
             try:
                 event = json.loads(line)
@@ -907,6 +943,8 @@ class ClaudeCode:
             kind = event.get("type")
             if kind == "system" and event.get("subtype") == "init":
                 start = event
+            elif kind == "system" and str(event.get("subtype")).startswith("model_refusal"):
+                declined = event
             elif kind == "rate_limit_event":
                 limits = event.get("rate_limit_info") or {}
             elif kind == "assistant":
@@ -914,11 +952,15 @@ class ClaudeCode:
                 author = named if named and named != "<synthetic>" else author  # which stands for an error text
             elif kind == "result":
                 result = event
-        return start, result, limits, author
+        return start, result, limits, author, declined
 
 
 class ClaudeAPI:
-    """Claude through the Anthropic API. The key's account is billed for every token."""
+    """Claude through the Anthropic API. The key's account is billed for every token.
+
+    The API offers to have a smaller model answer a question that Claude's safeguards stop (``fallbacks``). The senate
+    does not ask for that: Claude recuses itself instead.
+    """
 
     API = "https://api.anthropic.com"
 
@@ -963,7 +1005,10 @@ class ClaudeAPI:
         except TimeoutError:
             raise ProviderError("timeout", f"no answer within {seconds:g} s") from None
         except Exception as exc:  # not only anthropic.APIError: errors of its HTTP library come through as they are
-            raise ProviderError("busy", one_line(str(exc).replace(self._key, "[key]"))) from exc
+            raise failed(one_line(str(exc).replace(self._key, "[key]"))) from exc
+        if message.stop_reason == "refusal":
+            details = getattr(message, "stop_details", None)
+            raise flagged(details.get("category") if isinstance(details, dict) else getattr(details, "category", None))
         text = "".join(block.text for block in message.content if block.type == "text").strip()
         if message.stop_reason not in ("end_turn", "stop_sequence") or not text:
             raise ProviderError("unusable", f"the reply is not complete (stop reason: {message.stop_reason})")
@@ -998,6 +1043,8 @@ class Claude(Leader):
             try:
                 reply = route.complete(system, user, court=court)
             except ProviderError as exc:
+                if exc.kind == "recused":  # it is the same model on every route
+                    raise
                 failure = ProviderError(exc.kind, f"{why}. With ANTHROPIC_API_KEY: {exc}") if why else exc
                 why = why or str(exc)
                 continue

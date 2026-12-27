@@ -94,6 +94,9 @@ def ask_text(result: Mapping[str, Any], command: Sequence[str]) -> str:
                             *((model_id, "(recused)") for model_id in court["recused"])]))
     if result["written_by"]:
         parts.append(f"The Speaker who wrote this up is {result['speaker']} ({result['written_by']}).")
+    if result["recusals"]:
+        parts.append("Recused from this question\n"
+                     + bullets([f"{recusal['who']}: {recusal['why']}" for recusal in result["recusals"]]))
     if result["midterms"]:
         parts.append(midterms_text(result["midterms"]))
     if result["bill_id"]:

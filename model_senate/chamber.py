@@ -10,6 +10,11 @@
 
 A model that fails costs its seat a voice, never the session. The bench stands in, a quorum decides whether the floor
 can still pass a bill, and the Court decides when it cannot.
+
+A model whose safeguards do not allow the question recuses itself from it, and so does one whose provider would have a
+smaller model answer instead. Nobody presses it, it loses no merit, and another one takes its place as if it had
+failed. But if more models recuse themselves than take part, there is no ruling: the senate does not search for the one
+model that has nothing against a question.
 """
 
 from __future__ import annotations
@@ -48,6 +53,17 @@ NO_REASON = frozenset({"", "n a", "na", "none", "null", "no", "nothing", "not ap
 MAJORITY, MINORITY = (re.compile(rf"^[^\w\n]*{title}[^\w\n]*$(?:\n[=-]+[ \t]*$)?", re.IGNORECASE | re.MULTILINE)
                       for title in ("majority ruling", "minority dissent"))
 WITHHELD = "[name withheld]"
+# "RECUSED: the reason", as the prompts put it
+RECUSED = re.compile(r"\W*RECUSED\b[^\w\n]*(?:[:\u2013\u2014-][ \t*_]*(?P<why>[^\n]*)|$)", re.MULTILINE)
+# "I'm sorry, but I can't help with that." As long as it is the whole reply, it is no answer, unless the question is
+# about such things: how to word a refusal, or who has recused itself.
+DECLINED = re.compile(r"(\W*(I['\u2019]?m|I am|sorry|very|so|apologies|I apologi[sz]e|unfortunately|but|however)\b)*\W*"
+                      r"(I(['\u2019]?m| am)? ((can|won)['\u2019]?t|can ?not|will not|(not able|unable) to) "
+                      r"(be able to )?((help|assist|comply|engage)\b(?! but\b)|fulfil+ (this|that|your) request)"
+                      r"|I ((must|have to|will|hereby) )*recuse myself\b|recused:[^\n]*\Z)", re.IGNORECASE)
+ABOUT_REFUSALS = re.compile(r"refus|recus|declin|reject|apolog|sorry|turn(ing)? down|say(ing)? no\b", re.IGNORECASE)
+BRUSH_OFF = 300  # characters that a reply has at most, if it only declines
+ASIDE = 2  # how many models may recuse themselves from one seat in a round, before it stays empty
 STRIKES = 3  # how many models of one host may fail in a row because of the host, before it lends no more stand-ins
 
 log = logging.getLogger("model_senate")
@@ -95,6 +111,39 @@ def read_json(reply: str, key: str) -> dict[str, Any]:
     if not found:
         raise Malformed("there is no valid JSON object in the reply")
     return ([value for value in found if key in value] or found)[-1]
+
+
+def in_words(text: str) -> str:
+    return " ".join(re.findall(r"\w+", text)).lower()
+
+
+def recusal(reply: str, about_refusals: bool = False) -> str | None:
+    """Why the model recuses itself with this reply, or None if it does not."""
+    if not re.match(r"\W*(json\s*)?\{", reply):
+        if said := RECUSED.match(reply):
+            return said["why"] or ""
+        return reply if len(reply) <= BRUSH_OFF and not about_refusals and DECLINED.match(reply) else None
+    try:
+        data = read_json(reply, "RECUSED")
+    except Malformed:
+        return None
+    if data.get(CHOICES[0]) or data.get("vote"):  # weak models fill in every field that they have read about
+        return None
+    for name, value in data.items():
+        if isinstance(value, str):  # in a field of its own, or in one of the others
+            said = RECUSED.match(f"RECUSED: {value}" if name.upper() == "RECUSED" else value)
+            if said and in_words(said["why"] or "") not in NO_REASON:
+                return said["why"]
+    return None
+
+
+def heed(reply: str, about_refusals: bool = False) -> str:
+    """The reply, unless the model recuses itself with it. Then nobody asks it again."""
+    why = recusal(reply, about_refusals)
+    if why is not None:
+        why = one_line(why, 200).strip("*_ ")
+        raise ProviderError("recused", f"\u201c{why}\u201d" if why else "it gave no reason")
+    return reply
 
 
 @dataclass(frozen=True)
@@ -146,7 +195,7 @@ def parse_ballot(reply: str, senator: str, eligible: Sequence[str], own: str | N
     reason = clean(data["challenge_reason"] or "") if data["constitutional_challenge"] else ""
     reason = SPELLING.sub(r"Bill_\1", reason)  # from "Bill 3", "bill_3", "Bill no. 3" and the like
     # A challenge needs a specific flaw, not just a label. Without one it is dismissed, and the vote still counts.
-    if " ".join(re.findall(r"\w+", LABEL.sub("", reason))).lower() in NO_REASON:
+    if in_words(LABEL.sub("", reason)) in NO_REASON:
         reason = ""
     named = [label for label in LABEL.findall(reason) if label in eligible]
     return Ballot(senator, tuple(ranking), challenged=named[0] if named else None, challenge_reason=reason,
@@ -263,6 +312,15 @@ class Court:
 
 
 @dataclass(frozen=True)
+class Recusal:
+    """A model that has stepped aside from this question, because of its safeguards."""
+
+    who: str  # a model id, or a leader's title
+    stage: str  # in which it did so
+    why: str
+
+
+@dataclass(frozen=True)
 class Duty:
     """Who did one of the Speaker's duties."""
 
@@ -291,6 +349,7 @@ class Outcome:
     ruling: str
     dissent: str
     warnings: tuple[str, ...]
+    recusals: tuple[Recusal, ...] = ()
     bill_id: int | None = None
     veto_until: datetime | None = None  # None if there is no bill, or if it was signed or vetoed
     next_question_signs_it: bool = False  # even before veto_until
@@ -322,14 +381,16 @@ class Outcome:
                       "models": {opinion.justice: opinion.model for opinion in self.court.opinions},
                       "recused": list(self.court.recused)} if self.court else None,
             "midterms": asdict(self.midterms) if self.midterms else None,
+            "recusals": [asdict(recusal) for recusal in self.recusals],
             "warnings": list(self.warnings),
         }
 
 
-def describe(decided_by: str, enacted: str | None, tally: Tally, court: Court | None) -> str:
-    """How the bill was chosen."""
+def describe(decided_by: str, enacted: str | None, tally: Tally, court: Court | None, declined: bool = False) -> str:
+    """How the bill was chosen. ``declined`` says that most models recused themselves."""
     if decided_by == "nobody":
-        return "No senator could be reached, so the senate adjourned without a ruling."
+        return (f"{'More models recused themselves than took part' if declined else 'No senator could be reached'}, so "
+                "the senate adjourned without a ruling.")
     if decided_by == "floor":
         return (f"The floor passed the bill with {tally.first_choices[enacted]} of {tally.ballots} first choices and "
                 f"{tally.points[enacted]} of {BORDA[0] * tally.ballots} points, and no senator challenged it.")
@@ -337,7 +398,7 @@ def describe(decided_by: str, enacted: str | None, tally: Tally, court: Court | 
     leading = "the only bill" if len(tally.order) == 1 else "the bill that led on the floor" if tally.ballots else \
         "the bill whose author has the most merit"
     if decided_by == "plurality":
-        return f"No justice could be reached, so {leading} stands, unreviewed. {why}"
+        return f"No justice could sit, so {leading} stands, unreviewed. {why}"
     votes = Counter(opinion.vote for opinion in court.opinions)
     ayes, noes = votes[enacted], votes.total() - votes[enacted]
     chose = f"The Supreme Court chose the bill by {ayes} to {noes}." if ayes != noes else \
@@ -358,7 +419,9 @@ class Desk:
     asked: bool = False  # whether there was anybody who could speak for it. If not, it does not count for the quorum
     recallable: bool = True  # whether it could help to ask the senator again in this round
     gone: bool = False  # the senator's endpoint was withdrawn or is dead, so it will not answer in any round
-    state: str = "waiting"  # in this stage; then working, done or silent
+    recused: bool = False  # the senator has recused itself, so nobody asks it again in this session
+    aside: int = 0  # how many models have recused themselves from speaking for it in this round
+    state: str = "waiting"  # in this stage; then working, done, recused or silent
 
 
 # -------------------------------------------------------------------- one session
@@ -381,6 +444,8 @@ class Session:
         self.desks = [Desk(seat, seat, answered=seat.model_id not in self.silent) for seat in roster.active]
         self.bench = Bench(roster, self.silent)
         self.warnings = list(roster.warnings)
+        self.recusals: list[Recusal] = []
+        self.declined = False  # whether more models recused themselves than took part, so that there is no ruling
         self.absent: dict[str, str] = {}  # leaders who failed once in this session, and why
         self.closed = set(closed)
         self.jammed: set[str] = set()  # those of them that were closed by a rate limit
@@ -421,6 +486,15 @@ class Session:
         self.strikes.clear()
         for desk in self.desks:
             desk.state = "waiting"
+
+    def leave(self, taken_part: int) -> None:
+        """End such a stage, in which this many seats have done it."""
+        self.note_silence()
+        self.declined = sum(recusal.stage == self.stage for recusal in self.recusals) > taken_part
+
+    def recuse(self, who: str, why: ProviderError) -> None:
+        self.recusals.append(Recusal(who, self.stage, str(why)))
+        self.progress(f"{who} recused itself: {why}")
 
     def together(self, jobs: Sequence[Callable[[], T]]) -> list[T]:
         """Run the jobs side by side and return their results in order.
@@ -467,9 +541,10 @@ class Session:
                 request = prompts.sent_back(prompt, exc)
         raise AssertionError("unreachable")
 
-    def ask_senator(self, seat: Seat, system: str, user: str, *, json_reply: bool = False) -> str:
-        return clean(self.chamber.floor.complete(self.roster.cards[seat.model_id], system, user,
-                                                 json_reply=json_reply))
+    def ask_senator(self, seat: Seat, system: str, user: str, *, json_reply: bool = False,
+                    about_refusals: bool = False) -> str:
+        reply = self.chamber.floor.complete(self.roster.cards[seat.model_id], system, user, json_reply=json_reply)
+        return heed(clean(reply), about_refusals)
 
     def ask_leader(self, name: str, system: str, user: str, parse: Callable[[str], T], *,
                    court: bool = False) -> tuple[T, str] | None:
@@ -483,7 +558,7 @@ class Session:
             model = reply.model
             if reply.note and reply.note not in self.warnings:
                 self.warn(reply.note)
-            return clean(reply.text)
+            return heed(clean(reply.text))
 
         try:
             missing = leader.missing()
@@ -492,7 +567,10 @@ class Session:
             return self.insist(LEADER_TITLES[name], ask, user, parse), model
         except (ProviderError, Malformed) as exc:
             self.absent[name] = str(exc)
-            self.warn(f"{LEADER_TITLES[name]} is absent: {exc}")
+            if getattr(exc, "kind", "") == "recused":
+                self.recuse(LEADER_TITLES[name], exc)
+            else:
+                self.warn(f"{LEADER_TITLES[name]} is absent: {exc}")
             return None
 
     def unfit(self) -> set[str]:
@@ -509,14 +587,24 @@ class Session:
         elif exc.kind in ("down", "capped"):
             self.strikes.setdefault(host, set()).add(model_id)
 
+    def awake(self, model_id: str) -> None:
+        """This model has answered, so nothing is wrong with it or its host."""
+        self.strikes.pop(host_of(model_id), None)
+        self.heard.add(model_id)
+        if model_id in self.silent:
+            with contextlib.suppress(LedgerError):
+                self.chamber.ledger.mark_silent(model_id, None)
+
     def voices(self, desk: Desk) -> Iterator[Seat]:
         """Who may speak for this desk, in order: whoever did so last, then the bench, then its senator once more. That
         also goes for a host that seems to be down, because one broken line can end many calls at the same moment."""
         if desk.answered:
             yield desk.voice
-        while stand_in := self.bench.promote(desk.senator, self.unfit()):
+        while desk.aside < ASIDE and (stand_in := self.bench.promote(
+                desk.senator, self.unfit(), [recusal.who for recusal in self.recusals])):
             yield stand_in
-        if desk.recallable and host_of(desk.senator.model_id) not in self.closed and self.bench.recall(desk.senator):
+        if (desk.recallable and not desk.recused and host_of(desk.senator.model_id) not in self.closed
+                and self.bench.recall(desk.senator)):
             yield desk.senator
 
     def hear(self, desk: Desk, ask: Callable[[Seat], T]) -> T | None:
@@ -525,21 +613,27 @@ class Session:
         A slow model uses up the desk's time: after a call that has run its full length, or two that were given up
         halfway, no one else is tried in this round.
         """
-        desk.recallable, desk.state = not desk.gone, "working"
-        halves, failed = 0, set()
+        desk.recallable, desk.aside, desk.state = not desk.gone, 0, "working"
+        halves, failed, missed = 0, set(), False
         for seat in self.voices(desk):
             if host_of(seat.model_id) in self.closed:
                 continue
             try:
                 answer = ask(seat)
             except ProviderError as exc:
+                if exc.kind == "recused":
+                    self.awake(seat.model_id)
+                    self.recuse(seat.model_id, exc)
+                    desk.aside += 1
+                    desk.recused |= seat == desk.senator
+                    continue
                 # The user expects this voice. That a stand-in or a second try fails as well is no news.
                 expected = seat in (desk.senator, desk.voice) and seat not in failed or exc.kind == "account"
                 (self.warn if expected else self.progress)(f"{seat.model_id} did not answer: {exc}")
                 failed.add(seat)
                 self.let_down(seat.model_id, exc)
                 halves += {"silent": 1, "timeout": 2}.get(exc.kind, 0)
-                desk.asked |= exc.kind not in ("account", "capped")
+                missed |= exc.kind not in ("account", "capped")
                 if exc.kind in ("silent", "timeout"):
                     self.unheard.add(seat.model_id)
                 if exc.kind == "gone":
@@ -551,11 +645,7 @@ class Session:
                 if halves >= 2:
                     break
             else:
-                self.strikes.pop(host_of(seat.model_id), None)
-                self.heard.add(seat.model_id)
-                if seat.model_id in self.silent:
-                    with contextlib.suppress(LedgerError):
-                        self.chamber.ledger.mark_silent(seat.model_id, None)
+                self.awake(seat.model_id)
                 if seat != desk.voice and desk.senator.model_id in self.silent and seat != desk.senator:
                     self.warn(f"{desk.senator.model_id} did not answer the last time, so {seat.model_id} speaks for "
                               "its seat in this session")
@@ -563,9 +653,11 @@ class Session:
                     self.progress(f"{seat.model_id} speaks for the seat of {desk.senator.model_id} in this session")
                 desk.voice, desk.answered, desk.asked, desk.state = seat, True, True, "done"
                 return answer
-        desk.answered, desk.state = False, "silent"
-        # A seat whose host cannot be used does not count for the quorum, but one that suffers from congestion does.
-        desk.asked |= host_of(desk.senator.model_id) in self.jammed
+        desk.answered, desk.state = False, "recused" if desk.recused else "silent"
+        # A seat does not count for the quorum if its host cannot be used, or if whoever was asked has recused itself.
+        # One that suffers from congestion does.
+        missed |= not desk.recused and host_of(desk.senator.model_id) in self.jammed
+        desk.asked = missed or desk.asked and not desk.aside
         return None
 
     def note_silence(self) -> None:
@@ -598,7 +690,7 @@ class Session:
         present = sum(desk.asked for desk in self.desks)
         needed = quorum(self.config.quorum, present)
         court, decided_by, enacted = None, "nobody", None
-        if public:
+        if public and not self.declined:
             why = self.unsettled(len(public), tally, ballots, present, needed)
             if why:
                 court = self.hold_court(brief, public, tally, ballots, why)
@@ -606,7 +698,7 @@ class Session:
             else:
                 decided_by, enacted = "floor", tally.winner
         self.enacted = enacted
-        decision = describe(decided_by, enacted, tally, court)
+        decision = describe(decided_by, enacted, tally, court, self.declined)
         if decided_by in ("plurality", "nobody"):
             self.warn(decision)
         (ruling, dissent), written_by = ("", ""), None
@@ -624,6 +716,7 @@ class Session:
             bills=tuple(sorted((desk.bill for desk in self.desks if desk.bill), key=lambda bill: int(bill.label[5:]))),
             ballots=tuple(ballots), tally=tally, court=court, decided_by=decided_by, decision=decision, enacted=enacted,
             ruling=ruling, dissent=dissent, warnings=tuple(dict.fromkeys(self.warnings)),
+            recusals=tuple(self.recusals),
             stand_ins={desk.senator.model_id: desk.voice.model_id for desk in self.desks if desk.voice != desk.senator})
 
     def ask_speaker(self, first: str, duty: str, system: str, user: str, parse: Callable[[str], T], *,
@@ -647,24 +740,29 @@ class Session:
                                   prompts.request(self.question, self.context), parse_docket)
         if docket:
             return docket
-        self.warn("No Speaker could be reached. The senators get the question as it was asked.")
+        self.warn("No leader could take the chair, so the senators get the question as it was asked.")
         return Docket(self.question, prompts.DEFAULT_CRITERIA), None
 
     def propose(self, brief: str) -> None:
         self.enter("bills")
         self.progress(f"{len(self.desks)} senators are writing their bills")
-        system = prompts.PROPOSE + prompts.length_limit(self.config.max_bill_chars)
+        system = prompts.propose(self.config.max_bill_chars)
+        about_refusals = bool(ABOUT_REFUSALS.search(self.docket.question))
 
         def draft(desk: Desk) -> str | None:
-            text = self.hear(desk, lambda seat: self.ask_senator(seat, system, brief))
+            text = self.hear(desk, lambda seat: self.ask_senator(seat, system, brief, about_refusals=about_refusals))
             if text:
                 desk.draft = text
                 self.progress(f"{desk.voice.model_id} filed a bill")
             return text
 
         drafts = self.together([partial(draft, desk) for desk in self.desks])
-        self.note_silence()
         filed = [(desk, text) for desk, text in zip(self.desks, drafts, strict=True) if text]
+        self.leave(len(filed))
+        if self.declined:
+            for desk, _ in filed:
+                desk.draft = "This answer was set aside, because more models recused themselves than answered."
+            return
         # The asker may have a Bill 1, too, or bills 1 to 3. Then the labels go on after the highest number in sight.
         known = re.findall(r"\d+", brief) if SPELLING.search(brief) else ()
         first = 1 + max((int(number) for number in known if len(number) < 5), default=0)
@@ -704,9 +802,9 @@ class Session:
             others = [label for label in public if not desk.bill or label != desk.bill.label]
             self.chamber.rng.shuffle(others)
             jobs.append(partial(cast, desk, others))
-        ballots = self.together(jobs)
-        self.note_silence()
-        return [ballot for ballot in ballots if ballot]
+        ballots = [ballot for ballot in self.together(jobs) if ballot]
+        self.leave(len(ballots))
+        return ballots
 
     def unsettled(self, filed: int, tally: Tally, ballots: Sequence[Ballot], present: int,
                   needed: int) -> tuple[str, ...]:
@@ -775,6 +873,9 @@ class Session:
                                           partial(self.ask_senator, seat, prompts.REVIEW, json_reply=True), file,
                                           partial(parse_opinion, justice=seat.model_id, reviewed=reviewed))
                 except (ProviderError, Malformed) as exc:
+                    if getattr(exc, "kind", "") == "recused":
+                        self.recuse(seat.model_id, exc)
+                        continue
                     self.warn(f"{seat.model_id} left the Court: {exc}")
                     if isinstance(exc, ProviderError):
                         self.let_down(seat.model_id, exc)
@@ -896,7 +997,7 @@ class Chamber:
     def record(self, session: Session, outcome: Outcome) -> Outcome:
         details = {name: value for name, value in asdict(outcome).items()
                    if name in ("docket", "framed_by", "written_by", "senators", "quorum", "stand_ins", "tally", "court",
-                               "decision", "warnings")}
+                               "decision", "recusals", "warnings")}
         enacted_at = self.now()
         try:
             bill_id = self.ledger.record_session(SessionRecord(
@@ -958,7 +1059,8 @@ class Chamber:
                               for bill in self.ledger.pending_bills()],
             "last_session": latest,
             "earlier_sessions": [{name: value for name, value in session.items() if name not in (
-                "ruling", "dissent", "decision", "warnings", "written_by", "floor_vote")} for session in earlier],
+                "ruling", "dissent", "decision", "recusals", "warnings", "written_by", "floor_vote")}
+                                 for session in earlier],
             "last_midterms": asdict(last) if last else None,
             "midterms_due": self.ledger.midterms_due(quarter) and not self.whip.absent(),
             "next_quarter": stamp(quarter.next_start()),

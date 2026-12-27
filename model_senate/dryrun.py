@@ -14,14 +14,14 @@ import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from . import prompts
 from .chamber import Chamber
-from .config import LEADERS, ConstitutionConfig
+from .config import LEADERS, ConstitutionConfig, Quarter
 from .hosts import Floor, Nvidia, Vercel
 from .ledger import OPENROUTER, Ledger
-from .providers import Leader, OpenRouter, Reply
+from .providers import Leader, OpenRouter, ProviderError, Reply
 from .whip import host_of
 
 SEATS = 7  # fewer than there are families, so that the bench has candidates for the midterms
@@ -30,8 +30,10 @@ NOTICE = "Dry run: every model is scripted, nothing leaves this machine, and the
 SCENARIOS = {
     "consensus": "one senator is rate-limited, one votes for its own bill, and the floor still passes a bill",
     "challenge": "the leading bill contains an error, a senator challenges it, and its author has to recuse itself",
+    "recusal": "the Speaker and a senator recuse themselves because of safeguards, and others take their places",
     "congestion": "most free endpoints are rate-limited, so there is no quorum",
 }
+IN_TURN = "in turn"  # the first three of them, one with every question
 
 # model -> the plan that it proposes, by the first word of its bill
 PLANS = {
@@ -58,7 +60,7 @@ FLAW = "six parts at two weeks each take twelve weeks, not ten, so the plan miss
 EXCLUDED = ("openai/gpt-scripted:free", "google/gemma-scripted:free", "litware/quill-embed:free")
 
 # Who plays which part, for as long as it has a seat. The bill of the leader leads the vote in every scenario. The
-# self-voter also dissents on the Court.
+# self-voter also dissents on the Court, and the rate-limited one recuses itself instead where the scenario says so.
 LEADER, CHALLENGER, SELF_VOTER, RATE_LIMITED = PARTS = (
     "contoso/harbor-large:free", "litware/quill-120b:free", "fabrikam/loom-70b:free", "tailspin/glider-32b:free")
 
@@ -106,11 +108,25 @@ class SimulatedTime:
 
 
 @dataclass
+class Script:
+    """Which scenario the session that is under way follows."""
+
+    chosen: str  # one of them, or IN_TURN
+    ledger: Ledger
+
+    @property
+    def scenario(self) -> str:
+        if self.chosen != IN_TURN:
+            return self.chosen
+        latest = self.ledger.recent_sessions(1)
+        return [*SCENARIOS][(latest[0]["id"] if latest else 0) % 3]
+
+
+@dataclass
 class ScriptedNetwork:
     """Stands in for the network: takes the clients' HTTP requests and answers each in its host's format."""
 
-    scenario: str
-    ledger: Ledger
+    script: Script
 
     def __call__(self, method: str, url: str, headers: Mapping[str, str], body: bytes | None,
                  timeout: float) -> tuple[int, bytes]:
@@ -120,17 +136,17 @@ class ScriptedNetwork:
         request = json.loads(body)
         suffix = "@nvidia" if url.startswith(Nvidia.API) else "@vercel" if url.startswith(Vercel.API) else ""
         model, (system, user) = request["model"] + suffix, (message["content"] for message in request["messages"])
-        seated = [seat.model_id for seat in self.ledger.seats() if seat.status == "active"]
-        cast = recast(seated)
-        if self.scenario == "congestion":
+        seated = [seat.model_id for seat in self.script.ledger.seats() if seat.status == "active"]
+        cast, scenario = recast(seated), self.script.scenario
+        if scenario == "congestion":
             limited = model not in seated[:len(seated) // 2]  # half of a senate is no quorum
         else:
-            limited = model == cast[RATE_LIMITED]
+            limited = model == cast[RATE_LIMITED] and scenario != "recusal"
         if limited:
             return 429, json.dumps({"error": {"code": 429, "message": "Rate limit exceeded", "metadata": {
                 "limit_source": "upstream_provider_shared_pool", "provider_name": "scripted"}}}).encode()
         reply = {"finish_reason": "stop",
-                 "message": {"role": "assistant", "content": self.reply(model, cast, system, user)}}
+                 "message": {"role": "assistant", "content": self.reply(scenario, model, cast, system, user)}}
         return 200, json.dumps({"choices": [reply], "usage": {"cost": 0.002 if suffix == "@vercel" else 0}}).encode()
 
     @staticmethod
@@ -166,12 +182,15 @@ class ScriptedNetwork:
             return {"data": {"endpoints": [{"provider_name": "scripted", "has_no_training": True, "pricing": price}]}}
         return {"balance": "5.00", "total_used": "0"}
 
-    def reply(self, model: str, cast: Mapping[str, str], system: str, user: str) -> str:
+    @staticmethod
+    def reply(scenario: str, model: str, cast: Mapping[str, str], system: str, user: str) -> str:
+        if scenario == "recusal" and model == cast[RATE_LIMITED]:
+            return "RECUSED: my safety rules do not allow me to advise on this"
         if system == prompts.VOTE:
             return json.dumps(ballot(model, cast, user))
         if system == prompts.REVIEW:
             return json.dumps(opinion(user, sound=model != cast[SELF_VOTER]))
-        name, text = FLAWED if self.scenario == "challenge" and model == cast[LEADER] else PLANS[model]
+        name, text = FLAWED if scenario == "challenge" and model == cast[LEADER] else PLANS[model]
         return f"{name}. {text}"
 
 
@@ -212,6 +231,8 @@ def opinion(user: str, *, sound: bool) -> dict[str, str]:
 @dataclass
 class ScriptedLeader(Leader):
     name: str
+    script: Script
+    speaker: Callable[[], str]  # the name of this quarter's Speaker
 
     def missing(self) -> str:
         return ""
@@ -220,6 +241,8 @@ class ScriptedLeader(Leader):
         return f"{self.name}-scripted"
 
     def complete(self, system: str, user: str, *, court: bool = False) -> Reply:
+        if self.script.scenario == "recusal" and self.name == self.speaker():
+            raise ProviderError("recused", "its provider would have a smaller model answer this question instead")
         return Reply(self.reply(system, user), self.model())
 
     def reply(self, system: str, user: str) -> str:
@@ -245,6 +268,7 @@ def open_dry_run(config: ConstitutionConfig, db_path: str | Path, scenario: str,
     requests to nobody do not run out."""
     config = replace(config, max_seats=min(config.max_seats, SEATS), openrouter_daily_requests=10**9)
     ledger = Ledger(db_path, dry_run=True)
+    script = Script(scenario, ledger)
     # The last dry run may have ended, by its own clock, later than now.
     clock = SimulatedTime(max(start or datetime.now(timezone.utc),
                               *(datetime.fromtimestamp(ledger.booked_until(host), timezone.utc)
@@ -252,6 +276,8 @@ def open_dry_run(config: ConstitutionConfig, db_path: str | Path, scenario: str,
     for source in ("arena", OPENROUTER):
         ledger.cache_ranking(source, [*PLANS], clock.now())
     floor = Floor(config, ledger, dict.fromkeys((OpenRouter.KEY, Nvidia.KEY, Vercel.KEY), "scripted"),
-                  send=ScriptedNetwork(scenario, ledger), clock=clock.time, sleep=clock.sleep)
-    return Chamber(config, ledger, floor, {name: ScriptedLeader(name) for name in LEADERS}, now=clock.now,
-                   clock=clock.time, rng=random.Random(scenario), workers=1)
+                  send=ScriptedNetwork(script), clock=clock.time, sleep=clock.sleep)
+    leaders = {name: ScriptedLeader(name, script, lambda: config.speaker_for(Quarter.of(clock.now())))
+               for name in LEADERS}
+    return Chamber(config, ledger, floor, leaders, now=clock.now, clock=clock.time, rng=random.Random(scenario),
+                   workers=1)

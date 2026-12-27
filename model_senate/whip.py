@@ -332,17 +332,18 @@ class Bench:
     def _others(self, senator: Seat) -> set[str]:
         return {org for model_id, org in self._voices.items() if model_id != senator.model_id}
 
-    def promote(self, senator: Seat, closed: Collection[str] = ()) -> Seat | None:
+    def promote(self, senator: Seat, closed: Collection[str] = (), recused: Collection[str] = ()) -> Seat | None:
         """The next stand-in for this senator's seat that leaves one voice per family, or None. The same model at
         another host comes first, unless it will probably not answer there. Hosts that are ``closed`` have no
-        stand-ins."""
+        stand-ins, and models that have ``recused`` themselves are not asked at another host either."""
         def twin(seat: Seat) -> bool:
             return key(seat.model_id) == key(senator.model_id) and seat.model_id not in self._doubtful
 
         with self._lock:
-            others = self._others(senator)
+            others, declined = self._others(senator), {*map(key, recused)}
             for stand_in in sorted(self._waiting, key=twin, reverse=True):
-                if stand_in.org not in others and host_of(stand_in.model_id) not in closed:
+                if (stand_in.org not in others and host_of(stand_in.model_id) not in closed
+                        and key(stand_in.model_id) not in declined):
                     self._waiting.remove(stand_in)
                     self._voices[senator.model_id] = stand_in.org
                     return stand_in

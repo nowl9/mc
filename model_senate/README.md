@@ -123,8 +123,8 @@ open bills, the latest sessions and what is ready, `roster` who is seated, who i
 `midterms` replaces the two senators with the least merit now.
 
 `--json` prints any result as JSON. A session takes a few minutes, because calls to OpenRouter start 3.5 seconds apart.
-With `--dry-run` before the command, every model is scripted, and `--scenario` shows a `consensus`, a `challenge` or a
-`congestion`:
+With `--dry-run` before the command, every model is scripted, and `--scenario` shows a `consensus`, a `challenge`, a
+`recusal` or a `congestion`:
 
 ```bash
 python3 -m model_senate.cli --dry-run ask "Should we rebuild it or repair it?" --scenario challenge
@@ -201,6 +201,13 @@ If a senator does not answer, a model from the bench stands in for it during tha
 holds no other seat. Otherwise the senator is asked once more. The bench also speaks for a senator that has been silent
 within the last day, and the ruling says so.
 
+**Models can recuse themselves.** If a model's safeguards do not allow a question, it steps aside instead of giving half
+an answer. So does a leader if its provider would have a smaller model answer in its place. Nobody presses it, and it
+loses no merit. The bench speaks for a senator's seat, the next leader takes the Speaker's chair, and the next in merit
+sits on the Court. The ruling names every model that recused itself, with the reason. If more models recuse themselves
+from the answers or from the vote than take part, there is no ruling: the senate does not search for the one model that
+has nothing against a question.
+
 **You are the Executive.** A ruling is signed after 24 hours, or when the next question is asked. Until then you can
 veto it, which settles the merit of everyone involved:
 
@@ -268,7 +275,8 @@ up to the same limit of $5.
 - **Three hosts, the rankings, the succession of a lab's better model and the seats for a new host's models** are
   additions. They decide which models sit. How the senate works is as specified.
 - **The quorum counts the seats that can be asked.** Those of a host that cannot be used at all do not count, for
-  example when Vercel's credit is used up and the bench has nobody. A seat that is only rate-limited does.
+  example when Vercel's credit is used up and the bench has nobody. Nor does a seat whose models have all recused
+  themselves. A seat that is only rate-limited does.
 - **Only the question is reworded.** The context goes to the models as it is, so that no evidence is lost. Keep your
   own opinion out of it.
 - **A YEA on a vetoed bill costs 2 points**, as the text says. The score formula has no term for it, so it got one.
@@ -277,6 +285,9 @@ up to the same limit of $5.
 - **A challenge is only rewarded if it was aimed at the bill that is vetoed**, and it needs a reason. One without a
   reason is ignored, and the vote still counts.
 - **Recusal covers the authors of both bills under review** as well as the author of the challenged bill.
+- **Recusal because of safeguards** is an addition. It rests on what a model says, or its provider. Claude could pass
+  such a question on to a smaller model, and the senate switches that off. Codex tells when OpenAI has another model
+  answer instead of ChatGPT, and that answer is not used. What a provider does without a word, the senate cannot see.
 - **A tie in the Court** leaves the bill that led on the floor.
 - **A family never gets two seats**, so a senator can survive the midterms if no bench model may legally replace it.
 - **Only negative merit makes room for a lab's weaker model.** Otherwise the midterms would trade the best models for

@@ -28,6 +28,7 @@ from typing import Any, Callable, Mapping, Sequence
 from .chamber import LABEL, Chamber, Desk, Session, Sitting
 from .cli import DEFAULTS, midterms_text, open_chamber, price, roster_json, shared_options
 from .config import LEADER_TITLES, LEADERS, SenateError, load_constitution
+from .dryrun import IN_TURN
 from .hosts import CLASSES
 from .ledger import Ledger, Score, stamp
 from .providers import die_with_children
@@ -88,6 +89,10 @@ class Directory:
     def votes(self, rows: Sequence[Mapping[str, Any]], winner: str | None) -> list[dict[str, Any]]:
         return [{"name": self.face(row["author"])["name"], "points": row["points"],
                  "first_choices": row["first_choices"], "won": row["author"] == winner} for row in rows]
+
+    def recused(self, rows: Sequence[Mapping[str, str]]) -> list[dict[str, str]]:
+        return [{"name": row["who"] if row["who"] in LABS else self.face(row["who"])["name"],
+                 "why": self.spell_out(row["why"])} for row in rows]
 
     def told(self, texts: Sequence[str], decision: str, plainer: Mapping[str, str]) -> list[str]:
         """What the user was told about a ruling. The decision has a place of its own on the page."""
@@ -152,6 +157,7 @@ def scene(session: Session, who: Directory) -> dict[str, Any]:
         "framed_by": asdict(session.framed_by) if session.framed_by else None,
         "written_by": asdict(session.written_by) if session.written_by else None,
         "absent": {LEADER_TITLES[leader]: why for leader, why in session.absent.items()},
+        "recused": {recusal.who: recusal.why for recusal in [*session.recusals]},
         "seats": [*map(seat, session.desks)],
         "court": {"why": " ".join(court.why), "reviewed": [*map(name, court.reviewed)],
                   "recused": [who.face(model_id)["name"] for model_id in court.recused],
@@ -525,6 +531,7 @@ class Office:
             votes = who.votes(session.pop("floor_vote"), session["author"])
             return {**session, "votes": votes, "veto_until": until,
                     "author": who.face(session["author"]) if session["author"] else None,
+                    "recusals": who.recused(session["recusals"]),
                     "warnings": who.told(session["warnings"], session["decision"], plainer),
                     "status": "signed" if session["status"] == "pending" and not until else session["status"]}
 
@@ -545,6 +552,7 @@ class Office:
                 "question": sitting.asked[0], "author": who.face(result["author"]) if result["author"] else None,
                 "votes": who.votes(result["floor_vote"], result["author"]),
                 "midterms": midterms_in_words(result["midterms"], who) if result["midterms"] else "",
+                "recusals": who.recused(result["recusals"]),
                 "warnings": who.told(result["warnings"], result["decision"], plainer)}
 
     @staticmethod
@@ -563,8 +571,12 @@ def open_office(options: argparse.Namespace, setup: Setup | None = None,
                 after: Callable[[Ledger], None] = lambda ledger: None) -> Office:
     """The office of the senate that these options describe. A demo has a ledger of its own."""
     def opened(dry_run: bool) -> Chamber:
-        changes = {} if dry_run == options.dry_run else {"dry_run": dry_run, "scenario": None, "db": None}
-        return open_chamber(argparse.Namespace(**{**vars(options), **changes}), pace=DEMO_PACE if dry_run else 0)
+        chosen = argparse.Namespace(**vars(options))
+        if dry_run != options.dry_run:
+            chosen.dry_run, chosen.scenario, chosen.db = dry_run, None, None
+        if dry_run:
+            chosen.scenario = chosen.scenario or IN_TURN
+        return open_chamber(chosen, pace=DEMO_PACE if dry_run else 0)
 
     office = Office(lambda: opened(False), lambda: opened(True), setup, after,
                     lambda: load_constitution(options.constitution))
@@ -608,7 +620,8 @@ def serve(office: Office, port: int = 0) -> tuple[ThreadingHTTPServer, str]:
                 except SenateError as exc:
                     self._reply(503, str(exc), "text/plain")
             else:
-                self._reply(404, "Open the address that the program has printed.", "text/plain")
+                self._reply(404, '<meta name="color-scheme" content="dark">Open the address that the program has '
+                                 "printed.", "text/html")
 
         def do_POST(self) -> None:
             body = self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 20_000_000))

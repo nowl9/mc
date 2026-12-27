@@ -102,7 +102,8 @@ def build_server(senate: Callable[[], Chamber], wait_seconds: float = WAIT_SECON
         If the status is "in session", the ruling is not ready yet: call senate_status to get it. The ruling carries a
         bill_id. It stands unless the human user vetoes it, so tell them the id along with the ruling. By default the
         next question signs it, so let them see it before you ask another one. Until then the same question gets the
-        same ruling.
+        same ruling. ``recusals`` names the models that stepped aside because of their safeguards. If most do, there is
+        no ruling: do not reword the question to get around that.
         """
         nonlocal latest
         asked = (question, context)
