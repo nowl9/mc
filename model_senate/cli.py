@@ -84,8 +84,10 @@ def ask_text(result: Mapping[str, Any], command: Sequence[str]) -> str:
     if result["ruling"]:
         parts += [f"MAJORITY RULING\n\n{result['ruling']}", f"MINORITY DISSENT\n\n{result['dissent']}"]
     if framed := result["framed_by"]:
+        too = " The senators saw your own words, too, because a leader recused itself." if (
+            result["docket"]["own_words"]) else ""
         parts.append(f"THE QUESTION AS THE SENATE GOT IT\n\n{result['docket']['question']}\n\n"
-                     f"Worded by {framed['leader']} ({framed['model']}). The answers were judged on\n"
+                     f"Worded by {framed['leader']} ({framed['model']}).{too} The answers were judged on\n"
                      f"{bullets(result['docket']['criteria'])}")
     parts.append(f"HOW IT WAS DECIDED\n\n{result['decision']}")
     if result["floor_vote"]:

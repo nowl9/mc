@@ -38,7 +38,7 @@ from .config import LEADER_TITLES, LEADERS, ConstitutionConfig, Quarter, SenateE
 from .ledger import Ballot, Bill, Ledger, LedgerError, Midterms, Score, Seat, SessionRecord, Veto, stamp
 from .providers import ProviderError, Reply, clean, one_line
 from .replies import (
-    LABEL, Docket, Malformed, Opinion, about_refusals, declines, heed, parse_ballot, parse_docket, parse_opinion,
+    ALONE, LABEL, Docket, Malformed, Opinion, about_refusals, declines, heed, parse_ballot, parse_docket, parse_opinion,
     relabel, split_ruling)
 from .scout import Get, key
 from .whip import ROUNDING, SEATED_HOSTS, Bench, Host, ModelCard, Roster, Whip, host_of, merit_order, quorum
@@ -224,7 +224,7 @@ class Outcome:
             "author": self.author,
             "veto_until": stamp(self.veto_until) if self.veto_until else None,
             "next_question_signs_it": self.next_question_signs_it,
-            "docket": {"question": self.docket.question, "criteria": [*self.docket.criteria]},
+            "docket": {**asdict(self.docket), "criteria": [*self.docket.criteria]},
             "framed_by": asdict(self.framed_by) if self.framed_by else None,
             "speaker": self.speaker,
             "written_by": self.written_by.model if self.written_by else None,
@@ -552,7 +552,8 @@ class Session:
         docket, framed_by = self.frame()
         self.docket, self.framed_by = docket, framed_by
         self.about |= about_refusals(docket.question)
-        brief = prompts.docket(docket.question, docket.criteria, self.context)
+        brief = prompts.docket(docket.question, docket.criteria, self.context,
+                               self.question if docket.own_words else "")
         self.propose(brief)
         # In the order of merit, which decides between bills that tie.
         public = {desk.bill.label: self.published(desk, brief) for desk in self.leaderboard() if desk.bill}
@@ -613,7 +614,9 @@ class Session:
                                   prompts.request(self.question, self.context),
                                   partial(parse_docket, about=self.about or declines(self.question)))
         if docket:
-            return docket
+            framed, duty = docket
+            # Neutral words can hide what another leader has recused itself for, such as whom an answer would harm.
+            return replace(framed, own_words=any(recusal.stage == "docket" for recusal in self.recusals)), duty
         self.warn("No leader could take the chair, so the senators get the question as it was asked.")
         return Docket(self.question, prompts.DEFAULT_CRITERIA), None
 
@@ -795,7 +798,7 @@ class Session:
 
         def plain(text: str) -> str:
             """The reader has not seen the labels."""
-            text = relabel(text, labels)
+            text = ALONE.sub(lambda title: "" if title[1] in labels else title[0], relabel(text, labels))
 
             def words(match: re.Match) -> str:
                 if match[0] not in labels:  # it is the asker's own

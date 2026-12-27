@@ -495,7 +495,7 @@ const page = ruling => {
   const asides = [
     ruling.decision && el('div', null, el('h3', null, 'How it was decided'), el('p', {class: 'small'}, ruling.decision),
       ruling.framed_by && el('details', {class: 'small', style: 'margin-top:8px'}, el('summary', null, 'The question as the senate got it'), el('p', {style: 'white-space:pre-wrap;margin-top:6px'}, lines(ruling.docket.question)),
-        el('p', {class: 'dim', style: 'margin-top:8px'}, `Worded by ${ruling.framed_by.leader} (${ruling.framed_by.model}). The answers were judged on:`), el('ul', {style: 'padding-left:1.2em'}, ruling.docket.criteria.map(each => el('li', null, each))))),
+        el('p', {class: 'dim', style: 'margin-top:8px'}, `Worded by ${ruling.framed_by.leader} (${ruling.framed_by.model}).${ruling.docket.own_words ? ' The senators saw your own words, too, because a leader recused itself.' : ''} The answers were judged on:`), el('ul', {style: 'padding-left:1.2em'}, ruling.docket.criteria.map(each => el('li', null, each))))),
     votes.length > 1 && el('div', null, el('h3', null, 'The floor vote'), el('p', {class: 'small dim'}, 'Points: 3 for a first choice, 2 for a second, 1 for a third'),
       el('div', {class: 'votes'}, votes.map(seat => [el('span', null, (seat.won ? '★ ' : '') + seat.name), ' ', el('b', null, seat.points),
         el('div', {class: 'track' + (seat.won ? ' won' : ''), title: `${seat.name}: ${count(seat.points, 'point', 'points')}, ${count(seat.first_choices, 'first choice', 'first choices')}`}, el('i', {style: `width:${100 * seat.points / most}%`}))]))),

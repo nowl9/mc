@@ -188,7 +188,8 @@ one connection open (in LangChain, with `async with client.session("senate") as 
 ## What happens to a question
 
 1. **Docket.** The Speaker rewords the question neutrally and sets two or three criteria. The ruling comes with both, so
-   that you can check them.
+   that you can check them. If a leader recuses itself from this, the next one does it, and the senators see your own
+   words, too. Otherwise, neutral words could hide what is wrong with a question.
 2. **Blind proposals.** Every senator answers on its own. An answer is a bill. The page shows them when all are in.
 3. **Roll call.** The bills lose their authors' names and get random labels. Each senator ranks its best three, and may
    challenge a bill that contains a specific error. Nobody can vote for their own bill: such a ballot goes back once and
@@ -284,6 +285,7 @@ up to the same limit of $5.
   own opinion out of it.
 - **The labels are `Bill_1` to `Bill_N`,** unless the question or an answer speaks of bills itself. Then they have
   higher numbers, so that nobody takes a law or an invoice for an answer.
+- **Senators are asked for an answer, not for a bill.** Small models that were asked for a bill wrote laws.
 - **A YEA on a vetoed bill costs 2 points**, as the text says. The score formula has no term for it, so it got one.
 - **NAY** means that a senator could have ranked the bill and left it off its ballot. A second or third choice is
   neither YEA nor NAY.
@@ -308,8 +310,9 @@ up to the same limit of $5.
 ## What leaves your machine
 
 - Your question and context go to the Speaker. The framed question and the context go to every senator, whose hosts may
-  store them and train on them, and in a Supreme Court case to the other two leaders as well. Leave out secrets and
-  personal data. On Vercel, the senate uses providers that promise not to train on prompts, if a model has any.
+  store them and train on them, and in a Supreme Court case to the other two leaders as well. If a leader recuses itself
+  from the framing, your own words go with them. Leave out secrets and personal data. On Vercel, the senate uses
+  providers that promise not to train on prompts, if a model has any.
 - Google lets people read prompts to Colab's AI and to `agy`. Vercel's terms allow it to train on what a free account
   sends until you opt out in the team settings.
 - The model lists and rankings come from the hosts, huggingface.co and metr.org. These requests say nothing about you.

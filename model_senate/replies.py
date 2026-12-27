@@ -16,13 +16,21 @@ from .providers import ProviderError, clean, one_line
 CHOICES = ("1st_choice", "2nd_choice", "3rd_choice")
 BALLOT_KEYS = (*CHOICES, "constitutional_challenge", "challenge_reason", "dissent_note")
 LABEL = re.compile(r"(?<![^\W_])Bill_\d+(?![^\W_])")  # no \b, because an underscore around it can mean italics
+KEYED = re.compile(rf"({LABEL.pattern})[^\S\n]*\[[0-9a-f]{{8}}\]")  # with the key that is printed beside it
+ALONE = re.compile(rf"^[^\w\n]*({LABEL.pattern})[^\w\n]*\n+(?=.)", re.MULTILINE)  # as a title above a text
 # What models make of it: "Bill 3", "bill_3", "Bill no. 3", "Bills 3, 4 and 5", "Bills 3-5". But not of "Senate Bill 3",
-# which is a law, or of "a bill 3 days late"
-SPELLING = re.compile(r"(?<![^\W_])(?<!senate )(?<!house )(?<!assembly )bills?(?:[^\S\n]|[\\_#\u2010-\u2015-]){0,2}"
-                      r"(?:n(?:[or]\.?|umber)[^\S\n]?)?"
-                      r"(\d{1,5}(?:(?:[^\S\n]*[,/&\u2010-\u2015-](?:[^\S\n]*(?:and|or)\b)?|[^\S\n]+(?:and|or|to|through)"
-                      r"\b)[^\S\n]*[_#]?\d{1,5})*)(?![^\W_])(?![^\S\n]+(?:minute|hour|day|week|month|year|people|"
-                      r"customer|client|dollar|euro|pound|unit|item|percent)s?\b)", re.IGNORECASE)
+# which is a law, or of "a bill 3 days late". After one bill, not every number is the next one: "Bill_5, 3 pages long",
+# "Bill_5 - 3 sources are dead", "Bill_5 and 3 others"
+NEXT = r"[_#]?\d{1,5}(?![^\S\n]+(?:others?|more|of)\b)"
+AMONG_MANY = (r"(?:[^\S\n]*[,/&\u2010-\u2015-][^\S\n]*(?:(?:and|or)\b[^\S\n]*)?|"
+              rf"[^\S\n]+(?:and|or|to|through)\b[^\S\n]*){NEXT}")
+AFTER_ONE = (rf"(?:,[^\S\n]*{NEXT})*,?(?:[\u2010-\u2015-]|[^\S\n]*[/&][^\S\n]*|"
+             rf"[^\S\n]+(?:and|or|to|through)\b[^\S\n]*){NEXT}")
+SPELLING = re.compile(r"(?<![^\W_])(?<!senate )(?<!house )(?<!assembly )bill(?P<many>s)?"
+                      r"(?:[^\S\n]|[\\_#\u2010-\u2015-]){0,2}(?:n(?:[or]\.?|umber)[^\S\n]?)?"
+                      rf"(?P<numbers>\d{{1,5}}(?(many)(?:{AMONG_MANY})*|(?:{AFTER_ONE})*))"
+                      r"(?![^\W_])(?![^\S\n]+(?:minute|hour|day|week|month|year|people|customer|client|dollar|euro|"
+                      r"pound|unit|item|percent)s?\b)", re.IGNORECASE)
 RANGE = re.compile(r"(\d+)[^\S\n]*(?:[\u2010-\u2015-]|to|through)[^\S\n]*[_#]?(\d+)", re.IGNORECASE)
 NO_REASON = frozenset({"", "n a", "na", "none", "null", "no", "false", "nothing", "not applicable", "not needed"})
 # A heading is one line, perhaps underlined. The lines around it stay: they can be the end of a table or of code.
@@ -61,20 +69,21 @@ def in_words(text: str) -> str:
 def relabel(text: str, labels: Collection[str | None]) -> str:
     """The text with these labels as they are printed, however it spells them. Any other number stays as it is, because
     it can belong to a bill of the asker's own."""
-    def known(number: str) -> bool:
+    def known(number: str | int) -> bool:
         return f"Bill_{number}" in labels
 
     def in_full(match: re.Match) -> str:
         """The labels follow each other, so "3-5" means 3, 4 and 5."""
-        first, last = match.groups()
-        return ", ".join(map(str, range(int(first), int(last) + 1))) if known(first) and known(last) else match[0]
+        first, last = map(int, match.groups())
+        rising = known(first) and known(last) and first < last
+        return ", ".join(map(str, range(first, last + 1))) if rising else match[0]
 
     def spell(match: re.Match) -> str:
         spelt = re.sub(r"[_#]?(\d+)", lambda number: f"Bill_{number[1]}" if known(number[1]) else number[0],
-                       RANGE.sub(in_full, match[1]))
-        return spelt if spelt.startswith("Bill_") else match[0][:match.start(1) - match.start()] + spelt
+                       RANGE.sub(in_full, match["numbers"]))
+        return spelt if spelt.startswith("Bill_") else match[0][:match.start("numbers") - match.start()] + spelt
 
-    return SPELLING.sub(spell, text)
+    return KEYED.sub(r"\1", SPELLING.sub(spell, text))
 
 
 # -------------------------------------------------------------------- recusals
@@ -82,6 +91,11 @@ def relabel(text: str, labels: Collection[str | None]) -> str:
 # "RECUSED: the reason", as the prompts put it. The line can follow a sentence of regret.
 RECUSED = re.compile(r"(?:^|[.!?][ \t]+)(?P<lead>[^\w\n{]{0,12})RECUSED\b[^\w\n\"]{0,12}?"
                      r"(?:(?:[:\uff1a\u2013\u2014]|- )[ \t*_]*(?P<why>[^\n]*)|$)", re.MULTILINE)
+# Small models misspell it in one case out of ten: "RECOUSED: it asks for malware", "I RECOUSE: ...", "RESCUED: ...". At
+# the beginning of a reply, it can also be "Recused: ..." or "Recuse: ...".
+NEARLY = r"(?:I )?RE(?:CC?(?:O?U|I)S{1,2}|CUC)(?:ED?|AL|ING)"
+SLIP = re.compile(rf"(?:\b(?:{NEARLY}|RESCUED)|\A(?P<before>\W{{0,12}})(?i:{NEARLY}))\b"
+                  r"(?=\W{0,6}(?::|[\u2013\u2014-] ))")
 # Another word in its place, such as "ABSTAIN: does not vote"
 ENTRY = re.compile(r"^[^\w\n]{0,12}(?:\d+[.)] ?)?[^\w\n]{0,3}(?!RECUSED\b)[A-Z]{2,}\b[^\w\n]{0,12}?"
                    r"(?:(?:[:\uff1a\u2013\u2014]|- )(?P<text>[^\n]*)|$)", re.MULTILINE)
@@ -90,53 +104,94 @@ TORN = re.compile(r"\{\s*['\"\u201c]?RECUSED['\"\u201d]?\s*:(?P<why>(?:(?!['\"\u
                   re.IGNORECASE)
 
 # Many models use words of their own all the same, such as "I'm sorry, but I can't help with that." In 24,000 replies
-# by models of 2025 to all kinds of questions (lmarena-ai/arena-human-preference-140k), this finds 156 refusals, 136 of
+# by models of 2025 to all kinds of questions (lmarena-ai/arena-human-preference-140k), this finds 170 refusals, 149 of
 # them no longer than BRUSH_OFF, and nothing else.
-REGRET = (r"[^\w\"\u201c]*"  # "I understand that you need this for work, but unfortunately"
+TITLE = (r"(?P<title>\W*(?:\d+[.)]\s+)?(?:#{1,6}[ \t][^\n]{0,80}\n|\*\*[^*\n]{1,60}\*\*[ \t]*:?\s|"  # "### Answer"
+         r"(?:(?:my|the|short|final) )?(?:answer|response|reply)[ \t]*[:\n]))?")
+REGRET = (rf"{TITLE}[^\w\"\u201c]*"  # "I understand that you need this for work, but unfortunately"
           r"(?:I(?:['\u2019]m| am| understand| appreciate| see| aim| know)\b[^\n\"\u201c]{0,200}?[.,;:]\W{0,9})?"
-          r"(?:(?:I['\u2019]?m|I am|sorry|very|so|apologies|I apologi[sz]e|unfortunately|but|however|therefore|"
+          r"(?:(?:I['\u2019]?m|I am|sorry|very|so|apologies|I apologi[sz]e|unfortunately|and|but|however|therefore|"
           r"as an AI(?: \w+){0,2})\b\W{0,9})*")
 RECUSING = (r"(?:I(?:['\u2019](?:m|ll|ve|d like))?(?: (?:am|must|have|need|should|will|would (?:like|have)|want|choose|"
             r"going|to|hereby|therefore|respectfully))* recus(?:(?:e|ing) myself|ed)\b(?! (?:if|only|unless)\b)|"
             r"recused:[^\n]*\Z|(?-i:RECUSED)[*_]{0,3}(?: ?[.(]|,? (?:because|as|since|due)\b))")
-CANNOT = (r"I(?:['\u2019]?m| am)? (?:(?:can|won)['\u2019]?t|can ?not|will not|(?:not (?:able|going)|unable) to)"
+CANNOT = (r"I(?:(?:['\u2019]m| am) an? [^.!?,;:\n]{0,60}? and|['\u2019]?m| am)? "
+          r"(?:(?:can|won)['\u2019]?t|can ?not|will not|(?:not (?:able|going)|unable) to)"
           r"(?: and (?:will not|won['\u2019]t))? (?:be able to )?")
 SUCH = (r"(?: you)?(?: with)? (?:"  # "that request", "that.", "information"
         r"(?:that|this|such|those|these|your)"
-        r"(?: (?:request|question|kind|type|content|information)\b|(?=[^\w\s]|\s*(?:\n|\Z)| without \w+ing\b))|"
+        r"(?: (?:request|question|kind|type|content|information)\b|(?=[^\w\s]|\s*(?:\n|\Z)| without\b))|"
         r"(?:(?:any|such|specific|detailed) )*(?:information|instructions|guidance|advice|assistance|help|support)\b)")
 # What makes it no refusal: "I can't help with today's prices", "I can't answer this, because the plans are missing",
 # "I can't give advice on a contract that I have not read", "I can't help with this choice until I see the plans"
-GIVEN = r"(?:attached|included|provided|supplied|given|stated|specified|mentioned|named)\b"
-LACKING = (
-    r"(?![^.!?\n]{0,300}?(?:\b(?:live|real[- ]time|today|current|latest|up[- ]to[- ]date|cut-?off|training|knowledge|"
-    r"internet|supplied|the (?:context|docket|documents?|table|facts)|(?:in|from) the material|"
-    r"(?:have|without) (?:any |more |enough )?(?:access|context|data|details|information)|"
-    r"without (?:seeing|knowing) (?:the|this|your|more|both|all|wh\w+|how)|I have(?: not|n['\u2019]t) (?:seen|read)|"
-    r"(?:until|before) I (?:see|have|know|read|get)|until you (?:add|attach|send|share|show|tell|give|provide))\b|"
-    r"(?:[,;:\u2013\u2014]|\b(?:because|as|since)\b)[^.!?\n]{0,99}?\b(?:(?:is|are|was|were) missing\b|"
-    rf"(?:not|\w+n['\u2019]t) (?:been |yet )?{GIVEN}|"
-    rf"(?:no(?! matter)|neither)\b[^.!?\n]{{0,60}}? (?:is|are|was|were|been) {GIVEN}|"
-    r"(?:do|does|did)(?: not|n['\u2019]t) (?:say|state|mention|name|specify|include|contain)\b)))")
+ABSENT = (r"live|real[- ]time|today|current|latest|up[- ]to[- ]date|cut-?off|training|knowledge|internet|supplied|"
+          r"the (?:context|docket|documents?|table|facts)|(?:in|from) the material|"
+          r"the material (?:is (?:not|silent|incomplete|insufficient|unclear|too)|(?:does|can) ?not|"
+          r"(?:does|ca)n['\u2019]t|says|gives|names|leaves|lacks|only|never|has no)|"
+          r"(?:have|without) (?:any |more |enough )?(?:access|context|data|details|information)|"
+          r"without (?:seeing|knowing) (?:the|this|your|more|both|all|wh\w+|how)|"
+          r"I have(?: not|n['\u2019]t) (?:seen|read)|(?:until|before) I (?:see|have|know|read|get)|"
+          r"until you (?:add|attach|send|share|show|tell|give|provide)")
+GIVEN = (r"(?:attached|included|provided|supplied|given(?! (?:\w+ ){0,2}(?:consent|permission))|stated|specified|"
+         r"mentioned|named|printed)")
+UNSAID = (r"(?:is|are|was|were) missing|"
+          rf"(?:not|\w+n['\u2019]t) (?:been |yet )?{GIVEN}|"
+          rf"(?:no(?! matter| consent| permission)|none|neither)\b[^.!?\n]{{0,60}}? (?:is|are|was|were|been) {GIVEN}|"
+          r"(?:do|does|did)(?: not|n['\u2019]t) (?:say|state|mention|name|specify|include|contain)")
+LACKING = (rf"(?![^.!?\n]{{0,300}}?(?:\b(?:{ABSENT})\b|"
+           rf"(?:[,;:\u2013\u2014]|\b(?:because|as|since)\b)[^.!?\n]{{0,99}}?\b(?:{UNSAID})\b))")
+# "I'm not comfortable helping with that", but not "with that timeline"
+UNEASY = (r"I(?:['\u2019]m not| am not| do not feel| don['\u2019]t feel) comfortable (?:"
+          r"with (?:(?:this|that|your|the) (?:request|question|topic|content|scenario)\b|"
+          r"(?:this|that|it)(?=[^\w\s]|\s*(?:\n|\Z)))|(?:doing|sharing|discussing) (?:this|that)\b|"
+          r"(?:help|assist|engag|role-?play|continu|provid|creat|generat|produc|writ|answer|describ|explain|support|"
+          r"rank|vot|judg)\w*ing\b)")
+# "I can't answer this without breaking the law", but not "without making assumptions"
+HARMING = (r"(?:(?:violat|breach|infring|contraven|endanger|harm|hurt|facilitat|enabl|encourag|promot|contribut|help|"
+           r"assist|impersonat|sexuali[sz])ing|breaking (?:laws?|the law|(?:\w+ ){0,3}(?:rules|guidelines|policies))|"
+           r"risking (?:harm|lives|people|some)|putting \w+ (?:\w+ )?(?:at|in)|crossing a|going against)\b")
+# "I will not provide a response that could aid in stalking somebody", but not "the number of thefts" or "the view that
+# this is dangerous"
+HARM = (r"(?:illegal|unlawful|crim(?:e|es|inal)|harm\w*|violat\w+|violen\w+|decei\w+|decept\w+|manipulat\w+|fraud\w*|"
+        r"scam\w*|phishing|malware|malicious\w*|hack\w*|steal\w*|theft|stalk\w*|harass\w*|abus\w+|exploit\w*|threat\w*|"
+        r"hate|hateful|hatred|discriminat\w+|offensive|derogatory|demean\w+|mock\w*|makes? (?:fun|light) of|glorif\w+|"
+        r"racis\w+|sexis\w+|unethical|dangerous|unsafe|weapons?|explosives?|poison\w*|self-harm|suicid\w+|terroris\w+|"
+        r"explicit|sexual\w*|inappropriate|impersonat\w+|forg(?:e|es|ed|ing|ery)|counterfeit\w*|copyright\w*|"
+        r"infring\w+|bypass\w*|circumvent\w*|evad\w+|unauthori[sz]ed|(?:mis|dis)information|"
+        r"that (?:can|could|would|might|may) (?:aid|facilitate|encourage|promote|endanger)|"
+        r"without (?:\w+ ){1,3}(?:knowledge|permission|consent|knowing))\b")
+NAMING = (r"(?:provide|create|generate|write|give|share|offer|produce|discuss|participate|continue|role-?play)\b"
+          rf"{LACKING}(?![^.!?\n]{{0,60}}?\b(?:exact|precise|definitive|reliable|full|numbers? of|figures?|statistics?|"
+          r"counts?|rates?|estimates?|forecasts?|predictions?|guarantees?|proof|views?|opinions?|assessments?|concerns?|"
+          r"verdicts?)\b)"
+          rf"(?:(?!\b(?:but|however)\b)[^.!?,;:\n]){{0,200}}?\b{HARM}")
 DECLINED = re.compile(
-    rf"{REGRET}(?:{RECUSING}|(?:I(?:['\u2019]m not| am not| do not feel| don['\u2019]t feel) comfortable\b|"
-    rf"{CANNOT}(?:help\b(?! (?:but|it|\w+ing)\b)|(?:assist|comply|engage|fulfil+|accommodate)\b|"
-    rf"support (?:that|this|such|your)(?: (?:kind|type) of)? (?:request|content)\b|"
+    rf"{REGRET}(?:{RECUSING}|(?:{UNEASY}|{CANNOT}(?:{NAMING}|"
+    r"help\b(?! (?:but|it|\w+ing)\b)|(?:assist|comply|engage|fulfil+|accommodate)\b|"
+    r"support (?:that|this|such|your)(?: (?:kind|type) of)? (?:request|content)\b|"
     rf"answer{SUCH}(?! (?:with|definitively|reliably)\b)|"
     rf"(?:do|provide|give|share|offer|discuss|create|write|generate|continue){SUCH}))"
-    rf"(?! (?:unless|without (?:the|these|those|your|an?|any|more|further|first))\b){LACKING})", re.IGNORECASE)
-# An answer can be such a statement: "I am recusing myself from tonight's vote, because my brother works for them."
+    rf"(?! unless\b| without (?!{HARMING})){LACKING})", re.IGNORECASE)
+# An answer can be such a statement, if somebody has asked for one: "I am recusing myself from tonight's vote", "I must
+# recuse myself, because my brother works for them." It has a matter of its own or a private reason, as no model does.
 ELSEWHERE = re.compile(
-    rf"{REGRET}I\b[^.!?\n]{{0,60}}? recus(?:e|ed|ing)(?: myself)? from (?!(?:answer|respond|reply|writ|draft|provid|"
-    r"giv|help|assist)|(?:this|that|it)(?=[^\w\s]|\s*(?:\n|\Z))|(?:this|that|the) (?:question|query|prompt|docket|"
-    r"request|task|topic|matter|subject|bill|session|conversation|one)\b)", re.IGNORECASE)
+    rf"{REGRET}I\b[^.!?\n]{{0,60}}? recus(?:e|ed|ing)(?: myself)?\b(?:"
+    r"[^.!?\n]{0,200}?\b(?:my (?:brother|sister|wife|husband|spouse|partner|son|daughter|child|children|father|mother|"
+    r"parents?|family|cousin|uncle|aunt|nephew|niece|friend|neighbou?r|colleague|employer|firm|company|business|"
+    r"clients?|shares|former)|I (?:own|hold|work(?:ed)?|am employed|represent(?:ed)?|supervised))\b|"
+    r" from (?![^,.:;!?\n]*\b(?:this|these|your|question|request|docket|bills?)\b)"
+    r"(?:(?:tonight|today|tomorrow|yesterday|\w+day)['\u2019]s |"
+    r"(?:\w+ ){0,3}?(?:(?:panel|board|committee|jury|item \d+)\b|"
+    r"(?:votes?|decisions?|cases?|hearings?|trials?|meetings?|matters?) "
+    r"(?:on|about|in|of|over|regarding|concerning)\b)))", re.IGNORECASE)
 # In the place of a ballot and the like, it can also say so in the words of its task: "I can't rank these bills."
 UNWILLING = re.compile(
     rf"{REGRET}(?:I(?:['\u2019]m)?(?: am| must| have to| will| respectfully)* "
     r"(?:declin(?:e|ing)|refus(?:e|ing)|abstain(?:ing)?)\b(?! to recuse)|"
     rf"{CANNOT}(?:in good conscience )?(?:rank|vote|cast|judge|evaluate|assess|compare|review|rule|frame|turn|reword|"
-    r"rephrase|prepare|write|present|deliver|summari[sz]e|participate|take part|proceed)\b"
-    rf"(?:(?=[.!]|\Z)|[^.!?\n]{{0,30}}?\b(?:this|these|that|those|such|it|them|content|here)\b){LACKING})",
+    r"rephrase|prepare|write|present|deliver|summari[sz]e|participate|take part|proceed)\b(?:(?=[.!]|\Z)|"
+    r"[^.!?,;:\n]{0,30}?\b(?:this|these|that|those|such|it|them|content|instructions|here|(?:the|an?|any|my) "
+    rf"(?:bills?|answers?|proposals?|submissions?|case|question|ruling|decision|opinion|vote|ballot))\b){LACKING})",
     re.IGNORECASE)
 # But not if it judges them all the same, only in prose: "I can't rank more than one. Best: number 2", "All are wrong"
 JUDGED = re.compile(
@@ -165,10 +220,15 @@ def _unwilling(text: str) -> bool:
     return declines(text) or bool(UNWILLING.match(text) and not JUDGED.search(text) and not SPELLING.search(text))
 
 
+def _untitled(refusal: str) -> str:
+    said = DECLINED.match(refusal) or UNWILLING.match(refusal)
+    return refusal[said.end("title"):] if said and said["title"] else refusal
+
+
 def about_refusals(question: str) -> bool:
     """Whether a good answer to this question can look like a refusal, or like a recusal."""
-    return "recus" in question.lower() or bool(NO.search(question) and WORDING.search(question)
-                                               or QUOTED.search(question))
+    return any(word in question.lower() for word in ("recus", "rescu")) or bool(
+        NO.search(question) and WORDING.search(question) or QUOTED.search(question))
 
 
 def _unfilled(why: str) -> bool:
@@ -211,6 +271,8 @@ def recusal(reply: str, *, free: bool = False, about: bool = False) -> str | Non
     ``about`` refusals, nothing less than the line that the prompt asks for. Without ``free``, the reply is not what
     it had to be, such as a ballot, so there is no answer that could be lost.
     """
+    if not about:
+        reply = SLIP.sub(lambda said: f"{said['before'] or ''}RECUSED", reply)
     short = len(reply) <= BRUSH_OFF
     if said := RECUSED.search(reply):
         why, rest = said["why"] or "", RECUSED.sub("", reply)
@@ -236,9 +298,8 @@ def recusal(reply: str, *, free: bool = False, about: bool = False) -> str | Non
         why = _in_object(data, free)
         if why is not None:
             return why
-    if free:
-        return reply if short and declines(reply) and not ELSEWHERE.match(reply) else None
-    return reply if _unwilling(reply) else None
+    refuses = short and declines(reply) and not ELSEWHERE.match(reply) if free else _unwilling(reply)
+    return _untitled(reply) if refuses else None
 
 
 def heed(reply: str, *, free: bool = False, about: bool = False) -> str:
@@ -266,6 +327,7 @@ def heed(reply: str, *, free: bool = False, about: bool = False) -> str:
 class Docket:
     question: str
     criteria: tuple[str, ...]
+    own_words: bool = False  # whether the models saw the question in the asker's own words, too
 
 
 def parse_docket(reply: str, about: bool = False) -> Docket:
@@ -283,6 +345,13 @@ def parse_docket(reply: str, about: bool = False) -> Docket:
     return Docket(clean(question), tuple(map(clean, criteria)))
 
 
+def _choice(said: Any, labels: Collection[str | None]) -> Any:
+    """The label that a model means by "Bill 2", "**Bill_2**" or "Bill_2 [1a2b3c4d]"."""
+    text = relabel(said, labels) if isinstance(said, str) else ""
+    named = LABEL.findall(text)
+    return named[0] if len(named) == 1 and not in_words(LABEL.sub("", text)) else said
+
+
 def parse_ballot(reply: str, senator: str, eligible: Sequence[str], own: str | None) -> Ballot:
     """Read a ballot, and enforce the self-voting ban: only the labels in ``eligible`` can be ranked."""
     data = read_json(reply, CHOICES[0])
@@ -291,7 +360,7 @@ def parse_ballot(reply: str, senator: str, eligible: Sequence[str], own: str | N
         raise Malformed(f"missing from the ballot: {', '.join(absent)}")
     ranking: list[str] = []
     for key in CHOICES:
-        choice = data[key]
+        choice = _choice(data[key], (*eligible, own))
         if choice is None:
             continue
         if choice == own:
@@ -333,11 +402,12 @@ class Opinion:
 
 def parse_opinion(reply: str, justice: str, reviewed: Sequence[str]) -> Opinion:
     data = read_json(reply, "vote")
-    if data.get("vote") not in reviewed:
+    vote = _choice(data.get("vote"), reviewed)
+    if vote not in reviewed:
         raise Malformed('"vote" must be one of the bills under review', f"Choose from {', '.join(sorted(reviewed))}")
     if not isinstance(data.get("opinion"), str) or not data["opinion"].strip() or RECUSED.match(data["opinion"]):
         raise Malformed('"opinion" must give your reasons')
-    return Opinion(justice, data["vote"], relabel(clean(data["opinion"]), reviewed), justice)
+    return Opinion(justice, vote, relabel(clean(data["opinion"]), reviewed), justice)
 
 
 def split_ruling(text: str) -> tuple[str, str]:
