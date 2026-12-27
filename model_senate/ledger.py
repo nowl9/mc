@@ -18,7 +18,8 @@ import json
 import os
 import sqlite3
 import threading
-from dataclasses import asdict, dataclass
+from collections import Counter
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
@@ -189,6 +190,7 @@ class Score:
     vetoed_authored: int = 0
     vetoed_yeas: int = 0
     score: int = 0
+    recusals: int = 0  # the sessions in which it stepped aside from the answers or from the vote
 
 
 @dataclass(frozen=True)
@@ -680,8 +682,12 @@ class Ledger:
         return Veto(bill_id, bill["author"], bill["question"], reason, tuple(changes))
 
     def scores(self) -> dict[str, Score]:
-        """Merit by senator. A senator that has not voted yet is absent: its score is 0."""
-        return {row["senator"]: Score(**row) for row in self._rows("SELECT * FROM senator_scores")}
+        """Merit by senator. One that has neither voted nor recused itself yet is absent: its score is 0."""
+        found = {row["senator"]: Score(**row) for row in self._rows("SELECT * FROM senator_scores")}
+        aside = Counter(recusal["who"] for row in self._rows(
+            """SELECT record FROM sessions WHERE instr(record, '"recusals": [{')""")
+                        for recusal in json.loads(row["record"])["recusals"] if recusal["stage"] in ("bills", "vote"))
+        return {who: replace(found.get(who, Score(who)), recusals=aside[who]) for who in {**found, **aside}}
 
 
 def _statements(script: str) -> Iterator[str]:

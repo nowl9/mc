@@ -25,14 +25,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from .chamber import LABEL, Chamber, Desk, Session, Sitting
+from .chamber import RECUSED_FROM, Chamber, Desk, Session, Sitting
 from .cli import DEFAULTS, midterms_text, open_chamber, price, roster_json, shared_options
 from .config import LEADER_TITLES, LEADERS, SenateError, load_constitution
 from .dryrun import IN_TURN
 from .hosts import CLASSES
 from .ledger import Ledger, Score, stamp
 from .providers import die_with_children
-from .scout import CREDITS
+from .replies import LABEL
+from .scout import CREDITS, key
 from .whip import CREDIT, Roster, host_of
 
 LABS = {"ChatGPT": "OpenAI", "Claude": "Anthropic", "Gemini": "Google"}
@@ -92,7 +93,7 @@ class Directory:
 
     def recused(self, rows: Sequence[Mapping[str, str]]) -> list[dict[str, str]]:
         return [{"name": row["who"] if row["who"] in LABS else self.face(row["who"])["name"],
-                 "why": self.spell_out(row["why"])} for row in rows]
+                 "from": RECUSED_FROM[row["stage"]], "why": self.spell_out(row["why"])} for row in rows]
 
     def told(self, texts: Sequence[str], decision: str, plainer: Mapping[str, str]) -> list[str]:
         """What the user was told about a ruling. The decision has a place of its own on the page."""
@@ -117,6 +118,9 @@ def midterms_in_words(held: Mapping[str, Any] | None, who: Directory) -> str:
 def scene(session: Session, who: Directory) -> dict[str, Any]:
     """A session as it stands."""
     tally, court = session.tally, session.court
+    # By the model, because nobody asks the same one at another host
+    aside = {key(recusal.who): f"{RECUSED_FROM[recusal.stage]}: {who.spell_out(recusal.why)}"
+             for recusal in [*session.recusals]}
     authors = {desk.bill.label: who.face(desk.bill.author)["name"] for desk in session.desks if desk.bill}
 
     def name(label: str | None) -> str:
@@ -130,16 +134,21 @@ def scene(session: Session, who: Directory) -> dict[str, Any]:
         ballot, label = desk.ballot, desk.bill.label if desk.bill else None
         counted = tally is not None and label in tally.points
         # A seat shows whose answer it holds. Another model may have cast its vote, if that one did not answer again.
-        voice = desk.bill.author if desk.bill else desk.voice.model_id
+        voice, senator = desk.bill.author if desk.bill else desk.voice.model_id, desk.senator.model_id
+        state, recused = desk.state, aside.get(key(voice), "")
+        if recused and state == "working":  # it has nothing to do with that any more
+            state = "replaced"
+        elif state in ("recused", "silent"):
+            state = "recused" if recused else "silent"
         return {
-            **who.face(desk.senator.model_id), "state": desk.state, "bill": desk.draft,
-            "voice": who.face(voice) if voice != desk.senator.model_id else None,
+            **who.face(senator), "state": state, "bill": desk.draft, "recused": aside.get(key(senator), ""),
+            "voice": {**who.face(voice), "recused": recused} if voice != senator else None,
             "voter": who.face(ballot.senator)["name"] if ballot and ballot.senator != voice else "",
             "points": tally.points[label] if counted else None,
             "first_choices": tally.first_choices[label] if counted else None,
             "won": label is not None and label == session.enacted,
             "ranking": [name(choice) for choice in ballot.ranking] if ballot else [],
-            "problem": ballot.problem if ballot else "",
+            "problem": who.spell_out(ballot.problem) if ballot else "",
             "challenge": plain(ballot.challenge_reason) if ballot else "",
             "note": plain(ballot.dissent_note) if ballot else ""}
 
@@ -147,7 +156,7 @@ def scene(session: Session, who: Directory) -> dict[str, Any]:
         opinion = next((each for each in court.opinions if each.justice == member), None)
         known = {"id": "", "name": member, "lab": LABS[member]} if member in LABS else who.face(member)
         return {**known, "leader": member in LABS, "vote": name(opinion.vote) if opinion else "",
-                "opinion": plain(opinion.opinion) if opinion else "",
+                "opinion": plain(opinion.opinion) if opinion else "", "recused": aside.get(key(member), ""),
                 "model": opinion.model if opinion and member in LABS else ""}
 
     return {
@@ -157,7 +166,7 @@ def scene(session: Session, who: Directory) -> dict[str, Any]:
         "framed_by": asdict(session.framed_by) if session.framed_by else None,
         "written_by": asdict(session.written_by) if session.written_by else None,
         "absent": {LEADER_TITLES[leader]: why for leader, why in session.absent.items()},
-        "recused": {recusal.who: recusal.why for recusal in [*session.recusals]},
+        "recused": {leader: aside[key(leader)] for leader in LABS if key(leader) in aside},
         "seats": [*map(seat, session.desks)],
         "court": {"why": " ".join(court.why), "reviewed": [*map(name, court.reviewed)],
                   "recused": [who.face(model_id)["name"] for model_id in court.recused],
@@ -245,6 +254,7 @@ class Office:
         self._after = after  # called with the ledger when it may have changed, but not with a demo's
         self._lock = threading.RLock()
         self.is_demo = False
+        self.in_turn = True  # whether a demo goes another way with every question
         self.chamber: Chamber | None = None
         self._opened_by: Any = None  # the rules with which it was opened
         self._stale = False  # whether it has to be opened again as soon as its session has ended
@@ -323,8 +333,11 @@ class Office:
             threading.Thread(target=self._conclude, args=(self.sitting, chamber.ledger), daemon=True).start()
 
     def veto(self, bill_id: int, reason: str) -> None:
-        """At once: while it waited for a look at the model lists, the next question could sign the ruling."""
-        veto = self._chamber().veto(int(bill_id), str(reason))
+        """At once: while it waited for a look at the model lists, the next question could sign the ruling, or Colab
+        could end."""
+        chamber = self._chamber()
+        veto = chamber.veto(int(bill_id), str(reason))
+        threading.Thread(target=self._attempt, args=(lambda: self._save(chamber.ledger),), daemon=True).start()
         who = Directory(self.roster)
         moved = [(who.face(change.senator)["name"], change.after - change.before) for change in veto.changes]
         self._work("Counting the merit", lambda: None)
@@ -505,7 +518,8 @@ class Office:
                    for row in leaders if not row["ready"]}
         last = status["last_midterms"] if status else None
         return {
-            "demo": self.is_demo, "busy": busy, "problem": self.problem, "message": self.message,
+            "demo": self.is_demo, "in_turn": self.in_turn, "busy": busy, "problem": self.problem,
+            "message": self.message,
             "caution": "" if self.is_demo else self.caution,
             "in_session": deliberating, "stage": sitting.stage if deliberating else "",
             "quarter": status["quarter"] if status else "", "next_quarter": status["next_quarter"] if status else "",
@@ -580,7 +594,7 @@ def open_office(options: argparse.Namespace, setup: Setup | None = None,
 
     office = Office(lambda: opened(False), lambda: opened(True), setup, after,
                     lambda: load_constitution(options.constitution))
-    office.is_demo = options.dry_run
+    office.is_demo, office.in_turn = options.dry_run, not options.scenario
     return office
 
 

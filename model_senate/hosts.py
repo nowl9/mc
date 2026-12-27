@@ -155,6 +155,9 @@ class Nvidia(Host):
         error = body.get("error")
         text = self._say((error.get("message") if isinstance(error, dict) else error) or body.get("detail")
                          or body.get("title") or raw.decode("utf-8", "replace") or f"HTTP {status}")
+        code = str(error.get("code")) if isinstance(error, dict) else ""
+        if status < 400 and code in ("400", "413", "422"):  # it was refused after the stream had begun
+            status = int(code)
         if status in (401, 403):
             return ProviderError("account" if status == 401 else "gone", f"NVIDIA rejected {self.KEY}: {text}. A new "
                                  "key can still need the phone check at https://build.nvidia.com, and a key expires "
@@ -461,7 +464,7 @@ class Floor:
     def readiness(self, ask: bool = False) -> dict[str, str]:
         """How each host stands, for people. With ``ask``, the hosts are asked whether they take the keys."""
         def stands(host: Host) -> str:
-            return host.missing() or (host.refusal() if ask else "") or ", ".join(filter(None, ("ready", host.usage())))
+            return host.missing() or host.refusal(ask) or ", ".join(filter(None, ("ready", host.usage())))
 
         with ThreadPoolExecutor(len(self.hosts)) as pool:
             return dict(zip((host.title for host in self.hosts.values()), pool.map(stands, self.hosts.values()),

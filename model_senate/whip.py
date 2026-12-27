@@ -39,7 +39,9 @@ CLEARLY_BETTER = 0.01  # how much higher the scout's score of a lab's other mode
 FREE, CREDIT, PAID = range(3)
 UNLISTED = "neither OpenRouter nor Arena lists it, so it may be made for something else than answering questions"
 
-UNREAD = "unread ranking "  # and its name: the key of a note in the ledger that tells when it could not be read
+# Keys of notes in the ledger
+UNREAD = "unread ranking "  # and its name: when it could not be read
+SEATED_HOSTS = "hosts in the latest session"  # whose models were on the roster
 
 
 class WhipError(SenateError):
@@ -263,10 +265,11 @@ def apportion(ranked: Sequence[ModelCard], current: Sequence[Seat], max_seats: i
 
 def merit_order(seats: Iterable[Seat], scores: Mapping[str, Score]) -> list[Seat]:
     """The leaderboard: best score first. Ties go to the senator with more ballots cast, so that one who never answers
-    does not outrank those who do the work, and then to the one higher on the whip's list."""
+    does not outrank those who do the work, and then to the one higher on the whip's list. A recusal counts like a
+    ballot, because nobody may hold it against a senator."""
     def standing(seat: Seat) -> tuple[int, int, int]:
         score = scores.get(seat.model_id, Score(seat.model_id))
-        return -score.score, -score.ballots_cast, seat.priority
+        return -score.score, -score.ballots_cast - score.recusals, seat.priority
 
     return sorted(seats, key=standing)
 
@@ -327,6 +330,7 @@ class Bench:
         self._waiting = sorted(roster.bench, key=lambda seat: seat.model_id in silent)
         self._doubtful = {*silent, *(card.model_id for card in roster.cards.values() if card.overloaded)}
         self._voices = {seat.model_id: seat.org for seat in roster.active}  # senator -> the family now in its seat
+        self._labs = {seat.model_id: seat.org for seat in roster.seats}
         self._lock = threading.Lock()
 
     def _others(self, senator: Seat) -> set[str]:
@@ -335,15 +339,15 @@ class Bench:
     def promote(self, senator: Seat, closed: Collection[str] = (), recused: Collection[str] = ()) -> Seat | None:
         """The next stand-in for this senator's seat that leaves one voice per family, or None. The same model at
         another host comes first, unless it will probably not answer there. Hosts that are ``closed`` have no
-        stand-ins, and models that have ``recused`` themselves are not asked at another host either."""
+        stand-ins, and neither have the labs of those who have ``recused`` themselves: what a lab's best model may not
+        answer is not for its smaller ones, nor for the same one at another host."""
         def twin(seat: Seat) -> bool:
             return key(seat.model_id) == key(senator.model_id) and seat.model_id not in self._doubtful
 
         with self._lock:
-            others, declined = self._others(senator), {*map(key, recused)}
+            taken = self._others(senator) | {self._labs[who] for who in recused if who in self._labs}
             for stand_in in sorted(self._waiting, key=twin, reverse=True):
-                if (stand_in.org not in others and host_of(stand_in.model_id) not in closed
-                        and key(stand_in.model_id) not in declined):
+                if stand_in.org not in taken and host_of(stand_in.model_id) not in closed:
                     self._waiting.remove(stand_in)
                     self._voices[senator.model_id] = stand_in.org
                     return stand_in
@@ -527,9 +531,11 @@ class Whip:
         def fit(current: list[Seat]) -> list[Seat]:
             last, scores = self.ledger.last_midterms(), self.ledger.scores()
             sitting_out = {swap.unseated for swap in last.swaps if swap.why == "merit"} if last else set()
+            # A host is new until it has taken part in a session, or was at least there when one was held
+            old = known | {*self.ledger.note(SEATED_HOSTS).split()} & {host_of(seat.model_id) for seat in current}
             if not self.ledger.has_sat():  # so nobody has a seat to lose, and today's best found the senate
                 current = []
-            elif present - known:  # a new host's models are in the running too, so only merit protects a seat
+            elif present - old:  # a new host's models are in the running too, so only merit protects a seat
                 due = {bill["author"] for bill in self.ledger.pending_bills()}  # a point, unless there is a veto
                 current = [seat for seat in current if seat.model_id in due
                            or seat.model_id in scores and scores[seat.model_id].score > 0]

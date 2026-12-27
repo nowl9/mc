@@ -19,7 +19,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from .chamber import Chamber
+from .chamber import RECUSED_FROM, Chamber
 from .config import SenateError, load_constitution, resolve_db_path
 from .dryrun import NOTICE, SCENARIOS, open_dry_run
 from .hosts import CLASSES, Floor
@@ -34,7 +34,8 @@ def shared_options(**defaults: Any) -> argparse.ArgumentParser:
     command's default would undo what was given before its name."""
     parser = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
     parser.add_argument("--dry-run", action="store_true", help="use scripted models and a ledger of their own")
-    parser.add_argument("--scenario", choices=SCENARIOS, help="what happens in a dry run (default: consensus)")
+    parser.add_argument("--scenario", choices=SCENARIOS, help="what happens in a dry run (default: "
+                        "consensus, and on the page the first three in turn)")
     parser.add_argument("--db", metavar="FILE", help="the ledger (default: ~/.local/share/model_senate/senate.db)")
     parser.add_argument("--constitution", metavar="FILE",
                         help="the rules (default: ~/.config/model_senate/constitution.json, if it exists)")
@@ -95,8 +96,9 @@ def ask_text(result: Mapping[str, Any], command: Sequence[str]) -> str:
     if result["written_by"]:
         parts.append(f"The Speaker who wrote this up is {result['speaker']} ({result['written_by']}).")
     if result["recusals"]:
-        parts.append("Recused from this question\n"
-                     + bullets([f"{recusal['who']}: {recusal['why']}" for recusal in result["recusals"]]))
+        parts.append("Who recused itself\n" + bullets([
+            f"{recusal['who']}, from {RECUSED_FROM[recusal['stage']]}: {recusal['why']}"
+            for recusal in result["recusals"]]))
     if result["midterms"]:
         parts.append(midterms_text(result["midterms"]))
     if result["bill_id"]:
@@ -123,8 +125,8 @@ def midterms_text(held: Mapping[str, Any] | None) -> str:
     told = "".join(f"\n{warning}" for warning in held.get("warnings", ()))
     if not held["swaps"]:
         return (f"Midterms of {held['quarter']}: every senator keeps its seat. A senator only loses it to a model from "
-                "a lab without a seat or to a better one from its own lab, and not while a newcomer has less "
-                "merit.") + told
+                "a lab without a seat or to a better one from its own lab (with a merit below zero, to any of its "
+                "lab), and not while a newcomer has less merit.") + told
     reasons = {"merit": "least merit", "succession": "its lab has a better one"}
     rows = [("lost its seat", "merit", "why", "gained it", "its rankings"),
             *((swap["unseated"], swap["score"], reasons[swap["why"]], swap["seated"], swap["standing"])

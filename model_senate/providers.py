@@ -93,7 +93,7 @@ def one_line(text: Any, limit: int = 300) -> str:
 
 # How hosts and commands say that safeguards have stopped a request
 SAFEGUARDS = re.compile(r"\bflagged\b|\bsafeguards?\b|\bmoderation\b|content safety|content[ _-](filter|(\w+ )?polic)|"
-                        r"(usage|safety|misalignment|cyber|bio) polic", re.IGNORECASE)
+                        r"(usage|safety|misalignment|cyber|bio)[ _]polic|for safety reasons", re.IGNORECASE)
 
 
 def flagged(why: Any = None) -> ProviderError:
@@ -213,11 +213,12 @@ class Host:
             return f"{self.KEY} is not set. Create a key at {self.KEYS_AT}"
         return misfit(self.KEY, self._key)
 
-    def refusal(self) -> str:
+    def refusal(self, ask: bool = True) -> str:
         """Why the host cannot be used now, as far as it says so without a model call, or has said so in the latest
-        session. Empty if it may work."""
+        session. Empty if it may work. Without ``ask``, no request is made."""
         try:
-            self._present_key()
+            if ask:
+                self._present_key()
         except ProviderError as exc:
             if exc.kind == "account":
                 return str(exc)
@@ -453,6 +454,8 @@ class OpenRouter(Host):
             return ProviderError("busy", f"the model's host rejected the call: {text}")  # so the account is fine
         if meta.get("error_type") in ("content_policy_violation", "refusal") or code == 403 and meta.get("reasons"):
             return ProviderError("recused", f"the safeguards of its host flagged this question: {text}")
+        if code == 403 and not meta.get("provider_name") and re.match("(request )?blocked", text, re.IGNORECASE):
+            return ProviderError("account", f"a guardrail of your OpenRouter account stops this question: {text}")
         if code == 401:
             return ProviderError("account", f"OpenRouter rejected OPENROUTER_API_KEY: {text}")
         if code == 402 and limit != "openrouter_in_flight_budget":
@@ -601,6 +604,8 @@ class ChatGPT(Leader):
                     "unbounded_connection_retries")
     UNNAMED = "Codex's default model"
     REROUTED = re.compile(r"model rerouted: \S+ -> (\S+)")  # what Codex says if OpenAI has another model answer
+    # If OpenAI's filter stops an answer, Codex has the model write a harmless one. Often only its log tells of that.
+    LOG = {"RUST_LOG": "error,opentelemetry_sdk=off,opentelemetry_otlp=off,codex_core::responses_retry=warn"}
     # Without the first switch the model can read any file, and without the second a dead network never returns.
     ESSENTIAL = frozenset({"shell_tool", "unbounded_connection_retries"})
     SETTINGS = ('approval_policy="never"', 'web_search="disabled"', "agents.enabled=false",
@@ -659,8 +664,10 @@ class ChatGPT(Leader):
                     "--ignore-user-config", "--ignore-rules", "--json", "--color", "never", "--cd", room,
                     *(["--model", model] if model else []), *self._switches(),
                     *(part for setting in settings for part in ("-c", setting)), "-"]
-            code, output, errors = run(argv, seconds=self._seconds, stdin=prompt, cwd=room)
+            code, output, errors = run(argv, seconds=self._seconds, stdin=prompt, cwd=room, extra=self.LOG)
         answer, failure, other = self._read(output)
+        if 'error_kind="content_filter"' in errors:
+            raise flagged("content_filter")
         if other:
             raise ProviderError("recused", f"OpenAI's safeguards would have {other} answer this question instead. See "
                                            "https://chatgpt.com/cyber")
@@ -709,10 +716,10 @@ class ChatGPT(Leader):
             elif item.get("type") == "error":
                 found = cls.REROUTED.search(str(item.get("message")))
                 other = found[1] if found else other
-            elif event.get("type") == "turn.failed":
-                failure = (event.get("error") or {}).get("message") or failure
-            elif event.get("type") == "error":  # also sent for a retry that later succeeds
-                failure = event.get("message") or failure
+            elif event.get("type") in ("error", "turn.failed"):  # the first also for a retry that later succeeds
+                failure = str((event.get("error") or event).get("message") or failure)
+                if "content_filter" in failure:  # what comes next is a harmless substitute
+                    raise flagged("content_filter")
         return "\n\n".join(finals) or newest, failure, other
 
 
@@ -812,7 +819,9 @@ class Gemini(Leader):
             reply = {}
         text = str(reply.get("response") or "").strip()
         if code or reply.get("status") != "SUCCESS":
-            told = one_line(causes[-1] if causes else reply.get("error") or errors.strip() or f"exit code {code}")
+            error = str(reply.get("error") or "")  # if this names the filters, agy has got over what its log names
+            told = one_line(causes[-1] if causes and not SAFEGUARDS.search(error) else
+                            error or errors.strip() or f"exit code {code}")
             raise flagged() if SAFEGUARDS.search(told) else ProviderError("busy", told)  # agy does not say why
         if not text:  # this is how agy reports a tool call that was denied
             raise ProviderError("unusable", "the reply was empty")

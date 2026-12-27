@@ -103,15 +103,16 @@ def build_server(senate: Callable[[], Chamber], wait_seconds: float = WAIT_SECON
         bill_id. It stands unless the human user vetoes it, so tell them the id along with the ruling. By default the
         next question signs it, so let them see it before you ask another one. Until then the same question gets the
         same ruling. ``recusals`` names the models that stepped aside because of their safeguards. If most do, there is
-        no ruling: do not reword the question to get around that.
+        no ruling: do not ask again or reword the question to get around that.
         """
         nonlocal latest
         asked = (question, context)
         async with one_at_a_time:
             # A client that gave up waiting often asks again, and the server does not always hear that it has gone. That
-            # must not start, and pay for, the same session twice.
-            if (latest is None or latest.asked != asked or latest.error
-                    or latest.delivered and not (await as_it_stands(latest.outcome)).veto_until):
+            # must not start, and pay for, the same session twice. Nor may an app go on asking until fewer models
+            # recuse themselves.
+            if (latest is None or latest.asked != asked or latest.error or latest.delivered
+                    and not latest.outcome.declined and not (await as_it_stands(latest.outcome)).veto_until):
                 if latest is not None and not latest.done.is_set():
                     raise ToolError("The senate is in session on another question. Call senate_status, which waits for "
                                     "that ruling, and then ask again.")
