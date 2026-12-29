@@ -680,19 +680,22 @@ class Ledger:
         def told(row: sqlite3.Row) -> dict[str, Any]:
             session = dict(row)
             record = json.loads(session.pop("record"))
-            tally = record.get("tally") or {"order": ()}
+            tally, enacted = record.get("tally") or {"order": ()}, session.pop("label")
+            same = tally.get("alike", {}).get(enacted, ())
             author = dict(map(tuple, self._rows("SELECT label, author FROM bills WHERE session_id = ?", (row["id"],))))
-            return {**session, "decision": record.get("decision", ""), "warnings": record.get("warnings", []),
+            return {**session, "gist": record.get("gist", ""), "decision": record.get("decision", ""),
+                    "warnings": record.get("warnings", []),
                     "recusals": record.get("recusals", []), "docket": record.get("docket"),
                     "framed_by": record.get("framed_by"), "follow_ups": self.follow_ups(row["id"]),
                     "written_by": (record.get("written_by") or {}).get("model"),
                     "floor_vote": [{"author": author[label], "votes": tally.get("votes", tally["first_choices"])[label],
                                     "first_choices": tally["first_choices"][label],
-                                    "points": tally["points"][label]} for label in tally["order"]]}
+                                    "points": tally["points"][label], "same": label in same}
+                                   for label in tally["order"]]}
 
         return [told(row) for row in self._rows(
             "SELECT sessions.id, convened_at, question, speaker, decided_by, ruling, dissent, record, "
-            "bills.id AS bill_id, author, reason AS veto_reason, "
+            "bills.id AS bill_id, label, author, reason AS veto_reason, "
             "CASE WHEN vetoed_at > closed_at THEN 'recalled' ELSE status END AS status FROM sessions "
             "LEFT JOIN bills ON bills.session_id = sessions.id AND status <> 'defeated' "
             "LEFT JOIN vetoes ON vetoes.bill_id = bills.id "
@@ -706,7 +709,7 @@ class Ledger:
                           "WHERE bills.id = ? AND status <> 'defeated'", (bill_id,))
         if not rows:
             raise LedgerError(f"there is no ruling with the number {bill_id}")
-        bills = self._rows("SELECT author, body, status <> 'defeated' AS won FROM bills WHERE session_id = ?",
+        bills = self._rows("SELECT label, author, body, status <> 'defeated' AS won FROM bills WHERE session_id = ?",
                            (rows[0]["id"],))
         return {**rows[0], "record": json.loads(rows[0]["record"]), "bills": [dict(bill) for bill in bills]}
 

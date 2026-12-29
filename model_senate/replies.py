@@ -15,7 +15,6 @@ from .providers import ProviderError, clean, one_line
 
 CHOICES = ("1st_choice", "2nd_choice", "3rd_choice")
 BALLOT_KEYS = (*CHOICES, "constitutional_challenge", "challenge_reason", "dissent_note")
-SAME = "same_answer"  # a ballot without it, or with nonsense in it, counts all the same
 LABEL = re.compile(r"(?<![^\W_])Bill_\d+(?![^\W_])")  # no \b, because an underscore around it can mean italics
 KEYED = re.compile(rf"({LABEL.pattern})[^\S\n]*\[[0-9a-f]{{8}}\]")  # with the key that is printed beside it
 ALONE = re.compile(rf"^[^\w\n]*({LABEL.pattern})[^\w\n]*\n+(?=.)", re.MULTILINE)  # as a title above a text
@@ -37,6 +36,10 @@ NO_REASON = frozenset({"", "n a", "na", "none", "null", "no", "false", "nothing"
 # A heading is one line, perhaps underlined. The lines around it stay: they can be the end of a table or of code.
 MAJORITY, MINORITY = (re.compile(rf"^[^\w\n]*{title}[^\w\n]*$(?:\n[=-]+[ \t]*$)?", re.IGNORECASE | re.MULTILINE)
                       for title in ("majority ruling", "minority dissent"))
+# This one can also stand on the line of its text: "**Decision:** Rent office A."
+DECISION = re.compile(r"^[^\w\n]*decision(?:[*_ \t]*:[*_ \t]*|[^\w\n]*$(?:\n[=-]+[ \t]*$)?)",
+                      re.IGNORECASE | re.MULTILINE)
+HEADLINE = 300  # characters that the decision in one sentence has at most. What is longer is no headline
 
 
 class Malformed(ValueError):
@@ -50,6 +53,7 @@ class Malformed(ValueError):
 def read_json(reply: str, key: str) -> dict[str, Any]:
     """The last JSON object in a reply that has this key, or else the last one of all. Models put code fences and
     remarks around their answer, even when told not to, and a remark can hold an object too."""
+    reply = reply.replace('"""', '""')  # behind an empty text, some put one quotation mark too many
     decoder, found, position = json.JSONDecoder(strict=False), [], reply.find("{")  # not strict about line breaks
     while position != -1:
         try:
@@ -342,6 +346,7 @@ class Docket:
     question: str
     criteria: tuple[str, ...]
     own_words: bool = False  # whether the models saw the question in the asker's own words, too
+    text: bool = True  # whether it asks for a text, a plan or code. Then no two answers can be called the same
     ask_first: str = ""  # what the Speaker wanted to know from the asker before anything else
     reply: str = ""  # what the asker has answered, if anything
 
@@ -358,27 +363,32 @@ def parse_docket(reply: str, about: bool = False) -> Docket:
         raise Malformed('"criteria" must be a list of text')
     if not 2 <= len(criteria) <= 3:
         raise Malformed(f'"criteria" must hold two or three items, not {len(criteria)}')
-    # Some models copy the brackets around what they have to fill in: "<Which plan is safer?>"
     first = data.get("ask_first")
-    first = first if isinstance(first, str) and in_words(first) not in NO_REASON else ""
+    if not isinstance(first, str) or _unfilled(first) or re.match("no ", in_words(first)) or _unwilling(first):
+        first = ""
+    # Some models copy the brackets around what they have to fill in: "<Which plan is safer?>"
     question, first, *criteria = (re.sub(r"\A<([^<>]*)>\Z", r"\1", clean(text))
                                   for text in (question, first, *criteria))
-    return Docket(question, tuple(criteria), ask_first=one_line(first))
+    return Docket(question, tuple(criteria), ask_first=one_line(first),
+                  text=str(data.get("asks_for_text")).strip().lower() != "false")  # if in doubt, nothing is compared
 
 
 def _choice(said: Any, labels: Collection[str | None]) -> Any:
-    """The label that a model means by "Bill 2", "**Bill_2**" or "Bill_2 [1a2b3c4d]"."""
-    text = relabel(said, labels) if isinstance(said, str) else ""
+    """The label that a model means by "Bill 2", "**Bill_2**" or "Bill_2 [1a2b3c4d]". None for "null" in quotes."""
+    if not isinstance(said, str):
+        return said
+    text = relabel(said, labels)
     named = LABEL.findall(text)
-    return named[0] if len(named) == 1 and not in_words(LABEL.sub("", text)) else said
+    if len(named) == 1 and not in_words(LABEL.sub("", text)):
+        return named[0]
+    return None if in_words(text) in ("null", "none", "") else said
 
 
-def _same(said: Any, others: Sequence[str]) -> tuple[str, ...]:
-    """Which of the ``others`` a voter has listed, however it spells them. What makes no sense is left out."""
-    words = " ".join(f"Bill_{item}" if str(item).isdigit() else str(item)
-                     for item in (said if isinstance(said, list) else [said]))
-    named = LABEL.findall(relabel(words, others))
-    return tuple(label for label in others if label in named)
+def _answers(said: Any, eligible: Sequence[str]) -> dict[str, str]:
+    """The answer of each bill in the voter's words. Whatever is said here, it never costs the vote."""
+    found = {_choice(name, eligible): in_words(text) for name, text in (said if isinstance(said, dict) else {}).items()
+             if isinstance(text, str)}
+    return {label: found[label] for label in eligible if found.get(label, "") not in ("", "none", "null", "n a")}
 
 
 def parse_ballot(reply: str, senator: str, eligible: Sequence[str], own: str | None) -> Ballot:
@@ -387,9 +397,11 @@ def parse_ballot(reply: str, senator: str, eligible: Sequence[str], own: str | N
     absent = [key for key in BALLOT_KEYS if key not in data]
     if absent:
         raise Malformed(f"missing from the ballot: {', '.join(absent)}")
-    ranking: list[str] = []
+    answers, ranking = _answers(data.get("answers"), eligible), []
     for key in CHOICES:
         choice = _choice(data[key], (*eligible, own))
+        # Some name the answer instead of a bill that gives it. Then it is the first of them on the paper.
+        choice = next((label for label, words in answers.items() if words == in_words(str(choice))), choice)
         if choice is None:
             continue
         if choice == own:
@@ -399,9 +411,8 @@ def parse_ballot(reply: str, senator: str, eligible: Sequence[str], own: str | N
             wanted = one_line(choice if isinstance(choice, str) else json.dumps(choice), 60)
             raise Malformed(f"{key}: \u201c{wanted}\u201d is not on the ballot paper",
                             f"Choose from {', '.join(eligible)}{'' if key == CHOICES[0] else ', or null'}")
-        if choice in ranking:
-            raise Malformed(f"{key}: {choice} is ranked twice")
-        ranking.append(choice)
+        if choice not in ranking:  # some repeat their first choice, which gains nothing
+            ranking.append(choice)
     filled = [data[key] is not None for key in CHOICES]
     if not ranking or filled != sorted(filled, reverse=True):
         raise Malformed("fill the choices in order: 1st_choice is required, and 3rd_choice needs a 2nd_choice")
@@ -416,10 +427,13 @@ def parse_ballot(reply: str, senator: str, eligible: Sequence[str], own: str | N
     # A challenge needs a specific flaw, not just a label. Without one it is dismissed, and the vote still counts.
     if in_words(SPELLING.sub("", reason)) in NO_REASON:
         reason = ""
+    if _unfilled(note):
+        note = ""
     named = [label for label in LABEL.findall(reason) if label in eligible]
+    first = answers.get(ranking[0])
     return Ballot(senator, tuple(ranking), challenged=named[0] if named else None, challenge_reason=reason,
                   dissent_note=note, barred=own,
-                  same=_same(data.get(SAME), [label for label in eligible if label != ranking[0]]))
+                  same=tuple(label for label, words in answers.items() if label != ranking[0] and words == first))
 
 
 @dataclass(frozen=True)
@@ -440,10 +454,21 @@ def parse_opinion(reply: str, justice: str, reviewed: Sequence[str]) -> Opinion:
     return Opinion(justice, vote, relabel(clean(data["opinion"]), reviewed), justice)
 
 
-def split_ruling(text: str) -> tuple[str, str]:
-    """The ruling and the dissent from the Speaker's write-up. If it holds two write-ups, because the connection broke
-    after the first, the last one counts."""
-    ruling, _, dissent = MINORITY.sub("\0", MAJORITY.split(text)[-1], count=1).partition("\0")
+def headline(text: str) -> str:
+    """The decision in one sentence, or "" if there is none. Then the question is the headline."""
+    said = one_line(re.sub(r"\*\*|\A\s*(?:[#>]+|[-*])\s+", "", text), HEADLINE + 1)
+    none = re.match(r"(?:none|n a|not applicable)\b|$", in_words(said))
+    return "" if none or len(said) > HEADLINE or declines(said) else said
+
+
+def split_ruling(text: str) -> tuple[str, str, str]:
+    """The decision in one sentence, the ruling and the dissent from the Speaker's write-up. The sentence can be missing
+    or come last. If there are two write-ups, because the connection broke after the first, the last one counts."""
+    *before, body = MAJORITY.split(text)
+    ruling, _, dissent = MINORITY.sub("\0", body, count=1).partition("\0")
+    dissent, *after = DECISION.split(dissent, maxsplit=1)
     if not ruling.strip() or not dissent.strip():
         raise Malformed('write both parts, under the headings "## Majority Ruling" and "## Minority Dissent"')
-    return ruling.strip(), dissent.strip()
+    # Not between the two: there, "Decision" is a heading of the answer itself
+    said = DECISION.split("".join(before[-1:]))[1:] or after or [""]
+    return headline(said[-1]), ruling.strip(), dissent.strip()

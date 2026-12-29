@@ -230,6 +230,7 @@ class Outcome:
     decided_by: str  # floor, court, plurality or nobody
     decision: str  # the same in a sentence
     enacted: str | None  # the winning bill's label
+    gist: str  # the decision in one sentence. "" if it is a text or code, or if nobody has put it into one
     ruling: str
     dissent: str
     warnings: tuple[str, ...]
@@ -249,6 +250,7 @@ class Outcome:
         easily taken for the ledger's bill 4."""
         author = {bill.label: bill.author for bill in self.bills}
         return {
+            "gist": self.gist,
             "ruling": self.ruling,
             "dissent": self.dissent,
             "decided_by": self.decided_by,
@@ -262,7 +264,8 @@ class Outcome:
             "speaker": self.speaker,
             "written_by": self.written_by.model if self.written_by else None,
             "floor_vote": [{"author": author[label], "votes": self.tally.votes[label],
-                            "first_choices": self.tally.first_choices[label], "points": self.tally.points[label]}
+                            "first_choices": self.tally.first_choices[label], "points": self.tally.points[label],
+                            "same": label in self.tally.alike.get(self.enacted, ())}  # conclusion as the ruling
                            for label in self.tally.order],
             "court": {"reviewed": [author[label] for label in self.court.reviewed],
                       "votes": {opinion.justice: author[opinion.vote] for opinion in self.court.opinions},
@@ -633,11 +636,11 @@ class Session:
         decision = describe(decided_by, enacted, tally, court, present, self.declined)
         if decided_by in ("plurality", "nobody"):
             self.warn(decision)
-        (ruling, dissent), written_by = ("", ""), None
+        (gist, ruling, dissent), written_by = ("", "", ""), None
         if enacted:  # the vote is over, so the bill is quoted whole, and with whatever name it mentions
             winner = next(desk.bill.body for desk in self.desks if desk.bill and desk.bill.label == enacted)
             self.stage = "ruling"
-            (ruling, dissent), written_by = self.write_up(brief, enacted, winner, decision, ballots, court)
+            (gist, ruling, dissent), written_by = self.write_up(brief, enacted, winner, decision, ballots, court)
             self.written_by = written_by
         self.stage = "done"
         return Outcome(
@@ -647,7 +650,7 @@ class Session:
             senators=tuple(desk.senator.model_id for desk in self.desks),
             bills=tuple(sorted((desk.bill for desk in self.desks if desk.bill), key=lambda bill: int(bill.label[5:]))),
             ballots=tuple(ballots), tally=tally, court=court, decided_by=decided_by, decision=decision, enacted=enacted,
-            ruling=ruling, dissent=dissent, warnings=tuple(dict.fromkeys(self.warnings)),
+            gist=gist, ruling=ruling, dissent=dissent, warnings=tuple(dict.fromkeys(self.warnings)),
             recusals=tuple(self.recusals), declined=self.declined,
             stand_ins={desk.senator.model_id: desk.voice.model_id for desk in self.desks if desk.voice != desk.senator})
 
@@ -669,14 +672,14 @@ class Session:
 
     def frame(self) -> tuple[Docket, Duty | None]:
         docket = self.ask_speaker(self.config.speaker_for(Quarter.of(self.now)), "framing the docket", prompts.FRAME,
-                                  prompts.request(self.question, self.context, self.today),
+                                  prompts.request(self.question, self.context),
                                   partial(parse_docket, about=self.about or declines(self.question)))
         if docket:
             framed, duty = docket
             # Neutral words can hide what another leader has recused itself for, such as whom an answer would harm.
             return replace(framed, own_words=any(recusal.stage == "docket" for recusal in self.recusals)), duty
         self.warn("No leader could take the chair, so the senators get the question as it was asked.")
-        return Docket(self.question, prompts.DEFAULT_CRITERIA), None
+        return Docket(self.question, prompts.DEFAULT_CRITERIA, text=not self.question.endswith("?")), None
 
     def inquire(self, docket: Docket) -> Docket:
         """Ask the user for the fact that the Speaker misses. Nothing has been spent on the senators yet."""
@@ -735,7 +738,8 @@ class Session:
 
         def cast(desk: Desk, others: Sequence[str]) -> Ballot | None:
             own = desk.bill.label if desk.bill else None
-            paper = prompts.ballot_paper(brief, {label: public[label] for label in others}, own, self.key())
+            paper = prompts.ballot_paper(brief, {label: public[label] for label in others}, own, self.key(),
+                                         compare=len(others) > 1 and not self.docket.text)
 
             def ask(seat: Seat) -> Ballot:
                 try:
@@ -862,8 +866,9 @@ class Session:
         return "court", max(court.reviewed, key=lambda label: votes[label])
 
     def write_up(self, brief: str, enacted: str, winner: str, decision: str, ballots: Sequence[Ballot],
-                 court: Court | None) -> tuple[tuple[str, str], Duty | None]:
-        """The Speaker's text of the ruling and the dissent, or the raw material if there is no Speaker."""
+                 court: Court | None) -> tuple[tuple[str, str, str], Duty | None]:
+        """The Speaker's text: the decision in one sentence, the ruling and the dissent. Or the raw material if there is
+        no Speaker."""
         opinions = court.opinions if court else ()
         majority = [opinion.opinion for opinion in opinions if opinion.vote == enacted]
         minority = [opinion.opinion for opinion in opinions if opinion.vote != enacted]
@@ -887,25 +892,25 @@ class Session:
 
             return LABEL.sub(words, text)
 
-        def read(reply: str) -> tuple[str, str]:
-            """The two parts. A refusal under the right heading must not take the place of the senate's answer."""
-            ruling, dissent = split_ruling(reply)
-            return heed(ruling, free=True, about=self.about or declines(winner)), dissent
+        def read(reply: str) -> tuple[str, str, str]:
+            """The parts. A refusal under the right heading must not take the place of the senate's answer."""
+            gist, ruling, dissent = split_ruling(reply)
+            return gist, heed(ruling, free=True, about=self.about or declines(winner)), dissent
 
         if self.speaker:
             request = prompts.decision(brief, winner, f"The winning bill was {enacted}. {decision}", majority, minority,
                                        notes, self.key())
-            answer = self.ask_speaker(self.speaker, "writing up the ruling", prompts.WRITE_UP, request, read,
-                                      court=court is not None)
+            answer = self.ask_speaker(self.speaker, "writing up the ruling", prompts.write_up(self.docket.text),
+                                      request, read, court=court is not None)
             if answer:
-                (ruling, dissent), duty = answer
-                return (plain(ruling), plain(dissent)), duty
+                texts, duty = answer
+                return tuple(map(plain, texts)), duty
             self.speaker = ""
             self.warn("No leader could write up the ruling, so this is the winning answer as it was filed.")
 
         corrections = "\n\n".join(["\n\n## From the justices who chose it", *map(plain, majority)]) if majority else ""
         objections = "\n".join(f"- {plain(text)}" for text in (*minority, *notes))
-        return (winner + corrections, objections or "None recorded."), None
+        return ("", winner + corrections, objections or "None recorded."), None
 
 
 # -------------------------------------------------------------------- the senate
@@ -975,7 +980,7 @@ class Chamber:
         ERRAND.get().settle()
         details = {name: value for name, value in asdict(outcome).items()
                    if name in ("docket", "framed_by", "written_by", "senators", "quorum", "stand_ins", "tally", "court",
-                               "decision", "recusals", "warnings")}
+                               "decision", "gist", "recusals", "warnings")}
         enacted_at = self.now()
         with contextlib.suppress(LedgerError):
             self.ledger.take_note(SEATED_HOSTS, " ".join(sorted({host_of(seat.model_id)
@@ -1026,6 +1031,16 @@ class Chamber:
         ERRAND.get().settle()
         self.ledger.add_follow_up(session["id"], follow_up)
         return follow_up
+
+    def next_best(self, bill_id: int) -> tuple[str, str] | None:
+        """For a user who has rejected this ruling: the author and the text of the best answer to the same question that
+        does not come to the same conclusion, as far as the voters have noticed. None if there is none."""
+        session = self.ledger.session_of(bill_id)
+        bills, tally = {bill["label"]: bill for bill in session["bills"]}, session["record"].get("tally") or {}
+        won = next(label for label, bill in bills.items() if bill["won"])
+        same = {won, *tally.get("alike", {}).get(won, ())}
+        label = next((label for label in tally.get("order", ()) if label not in same), None)
+        return (bills[label]["author"], bills[label]["body"]) if label else None
 
     def _told(self, session: Mapping[str, Any]) -> dict[str, str]:
         """What a leader gets to read about a session. Only the answer that won is whole: a dozen of them would be too

@@ -196,17 +196,19 @@ one connection open (in LangChain, with `async with client.session("senate") as 
    an answer: no free request is used before that. An app gets that question as the result, and calls again with the
    answer. The rule `ask_first` switches it off.
 2. **Blind proposals.** Every senator answers on its own. An answer is a bill. The page shows them when all are in.
-3. **Roll call.** The bills lose their authors' names and get random labels. Each senator ranks its best three, says
-   which others come to the same conclusion as its first choice, and may challenge a bill that contains a specific
-   error. Nobody can vote for their own bill: such a ballot goes back once and is then dropped.
-4. **Decision.** Each senator has one vote. It counts for its first choice, and for every other bill that it calls the
-   same answer, if most of the others agree with that. So good answers do not take votes from each other. A bill passes
+3. **Roll call.** The bills lose their authors' names and get random labels. Each senator puts the answer of every bill
+   into a few words, ranks its best three, and may challenge a bill that contains a specific error. Nobody can vote for
+   their own bill: such a ballot goes back once and is then dropped.
+4. **Decision.** Each senator has one vote. It counts for its first choice, and for every other bill whose answer it has
+   put into the same words, if most of the others did so, too. So good answers do not take votes from each other. Of
+   letters, plans and code, no two are the same, and every vote counts for one bill only. A bill passes
    with 60% of the votes, if at least 60% of the seats took part and nobody raised a challenge. From seven votes on, a
    bill also passes if it alone leads with 60% of the ranked-choice points. Otherwise the Supreme Court chooses between
    the bill with the most votes and the next one that comes to another conclusion: the three senators with the most
    merit, and the leaders who are not Speaker. A senator whose own bill is before the Court is recused, and the next in
    merit sits instead.
-5. **Ruling.** The Speaker writes up the majority ruling and the minority dissent.
+5. **Ruling.** The Speaker puts the decision into one sentence, unless it is a letter, a plan or code, and writes up the
+   majority ruling and the minority dissent, which begins with the strongest objection.
 
 **Stop**, or Ctrl-C on the command line, ends a session at any moment before its ruling is on record. No further call is
 made, and nothing is recorded or signed. What a host has begun cannot be taken back.
@@ -234,8 +236,8 @@ settle the merit of everyone involved:
 | It ranked a vetoed bill first, or called it the same answer as its first choice | -2 |
 | It challenged a vetoed bill, or its ballot does not name it at all | +2 |
 
-A veto does not have to leave you without an answer. **Ask again** puts the question back into its field, with your
-reason among the facts.
+A veto does not leave you without an answer. The page then offers the best one that came to another conclusion, and
+**Ask again** puts the question back into its field, with your reason among the facts.
 
 **You can ask back about a ruling.** One leader answers from the record, in its own name: the one who wrote the ruling
 up, or the next. That is no vote. It changes nothing about the ruling, and signs nothing. A key that is billed is never

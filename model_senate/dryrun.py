@@ -57,6 +57,7 @@ PLANS = {
 }
 FLAWED = ("Sprint", "Change all six parts at once. At two weeks for each part, one after the other, everything is done "
                     "in ten weeks, well before the eleven-week deadline.")
+IN_SHORT = {"Stepwise": "Start small", "Prototype": "Start small"}  # the plans that come to the same conclusion
 FLAW = "six parts at two weeks each take twelve weeks, not ten, so the plan misses the eleven-week deadline."
 EXCLUDED = ("openai/gpt-scripted:free", "google/gemma-scripted:free", "litware/quill-embed:free")
 
@@ -210,7 +211,8 @@ def ballot(model: str, cast: Mapping[str, str], user: str) -> dict[str, Any]:
     if model == cast[SELF_VOTER] and "previous reply was rejected" not in user:
         choices[0] = re.search(r"Your own bill is (\w+)", user)[1]
     challenge = f"{plans['Sprint']}: {FLAW}" if model == cast[CHALLENGER] and "Sprint" in plans else ""
-    return {"1st_choice": choices[0], "2nd_choice": choices[1], "3rd_choice": choices[2],
+    return {"answers": {label: IN_SHORT.get(plan, plan) for plan, label in plans.items()},
+            "1st_choice": choices[0], "2nd_choice": choices[1], "3rd_choice": choices[2],
             "constitutional_challenge": bool(challenge), "challenge_reason": challenge,
             "dissent_note": "The leading plans do not say who decides when the numbers are unclear."
             if model == cast[CHALLENGER] else ""}
@@ -225,7 +227,7 @@ def opinion(user: str, *, sound: bool) -> dict[str, str]:
         return {"vote": others[0], "opinion": f"The challenge is right: {FLAW} The other plan has no such error."}
     if flawed:
         return {"vote": flawed, "opinion": "The sum is wrong, but a week's delay costs less than a decision put off."}
-    vote = next((label for label, plan in bills.items() if plan == "Stepwise"), next(iter(bills)))
+    vote = next((label for label, plan in bills.items() if plan in IN_SHORT), next(iter(bills)))
     return {"vote": vote, "opinion": "This plan can be corrected at little cost if its assumption proves wrong."}
 
 
@@ -254,7 +256,7 @@ class ScriptedLeader(Leader):
             question = re.search(r"<question>\n(.*?)\n</question>", user, re.DOTALL)[1]
             return json.dumps({"question": question, "criteria": [
                 "Its figures and its reasoning hold", "It can be carried out with what the asker has",
-                "It says what it assumes and what is uncertain"],
+                "It says what it assumes and what is uncertain"], "asks_for_text": False,
                 "ask_first": "In how many weeks must it be done?" if self.script.scenario == "challenge" else ""})
         if system == prompts.REVIEW:
             return json.dumps(opinion(user, sound=self.name != "gemini"))
@@ -263,7 +265,9 @@ class ScriptedLeader(Leader):
             texts = dict.fromkeys(re.sub(r"\bBill_\d+: ", "", text) for title, text in printed(user) if title in titles)
             return "[scripted] " + ("\n\n".join(texts) or "None recorded.")
 
-        return (f"## Majority Ruling\n\n{quote('Winning bill', prompts.MAJORITY_OPINIONS)}\n\n"
+        winner = next(text for title, text in printed(user) if title == "Winning bill")
+        return (f"## Decision\n\n{re.match(r'\w+[.] (.+?[.])', winner)[1]}\n\n"
+                f"## Majority Ruling\n\n{quote('Winning bill', prompts.MAJORITY_OPINIONS)}\n\n"
                 f"## Minority Dissent\n\n{quote(prompts.MINORITY_OPINIONS, prompts.OBJECTIONS)}")
 
 

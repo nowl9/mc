@@ -25,6 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Collection, Mapping, Sequence
 
+from . import prompts
 from .chamber import RECUSED_FROM, Chamber, Desk, Session, Sitting, Task
 from .cli import DEFAULTS, midterms_text, open_chamber, price, roster_json, shared_options
 from .config import LEADER_TITLES, LEADERS, SenateError, load_constitution
@@ -89,7 +90,8 @@ class Directory:
 
     def votes(self, rows: Sequence[Mapping[str, Any]], winner: str | None) -> list[dict[str, Any]]:
         return [{"name": self.face(row["author"])["name"], "points": row["points"], "votes": row["votes"],
-                 "first_choices": row["first_choices"], "won": row["author"] == winner} for row in rows]
+                 "first_choices": row["first_choices"], "won": row["author"] == winner, "same": row["same"]}
+                for row in rows]
 
     def recused(self, rows: Sequence[Mapping[str, str]]) -> list[dict[str, str]]:
         return [{"name": row["who"] if row["who"] in LABS else self.face(row["who"])["name"],
@@ -355,9 +357,9 @@ class Office:
         part of the view, because the facts can be as long as a book."""
         if bill_id:
             old = self._chamber().ledger.session_of(int(bill_id))
-            why = (f"An earlier answer ({one_line(old['ruling'])}) was rejected for this reason: {old['veto_reason']}"
-                   if old["veto_reason"] else "")
-            return {"question": old["question"], "context": "\n\n".join(filter(None, (old["context"], why)))}
+            answer = old["record"].get("gist") or one_line(old["ruling"], 300)
+            return {"question": old["question"], "context": prompts.rejected(
+                old["context"], answer, old["veto_reason"]) if old["veto_reason"] else old["context"]}
         sitting = self.sitting
         waits = sitting and not (sitting.outcome and sitting.outcome.ruling)
         question, context, *_ = sitting.asked if waits else ("", "")
@@ -620,7 +622,9 @@ class Office:
         def ruling(session: dict[str, Any], end: datetime | None) -> dict[str, Any]:
             until = stamp(end) if end and end > now else ""
             votes = who.votes(session.pop("floor_vote"), session["author"])
+            other = chamber.next_best(session["bill_id"]) if session["status"] in ("vetoed", "recalled") else None
             return {**session, "votes": votes, "veto_until": until,
+                    "next_best": {**who.face(other[0]), "answer": other[1]} if other else None,
                     "author": who.face(session["author"]) if session["author"] else None,
                     "recusals": who.recused(session["recusals"]),
                     "warnings": who.told(session["warnings"], session["decision"], plainer),
@@ -638,8 +642,8 @@ class Office:
         if sitting is None or sitting.outcome is None:
             return None
         result = sitting.outcome.summary()
-        return {**{name: result[name] for name in ("ruling", "dissent", "decision", "bill_id", "docket", "framed_by",
-                                                   "speaker", "written_by")},
+        return {**{name: result[name] for name in ("gist", "ruling", "dissent", "decided_by", "decision", "bill_id",
+                                                   "docket", "framed_by", "speaker", "written_by")},
                 "question": sitting.asked[0], "author": who.face(result["author"]) if result["author"] else None,
                 "votes": who.votes(result["floor_vote"], result["author"]),
                 "midterms": midterms_in_words(result["midterms"], who) if result["midterms"] else "",

@@ -84,7 +84,8 @@ def bullets(items: Sequence[str]) -> str:
 def ask_text(result: Mapping[str, Any], command: Sequence[str]) -> str:
     parts = []
     if result["ruling"]:
-        parts += [f"MAJORITY RULING\n\n{result['ruling']}", f"MINORITY DISSENT\n\n{result['dissent']}"]
+        parts += [*([f"IN SHORT\n\n{result['gist']}"] if result["gist"] else []),
+                  f"MAJORITY RULING\n\n{result['ruling']}", f"MINORITY DISSENT\n\n{result['dissent']}"]
     if framed := result["framed_by"]:
         too = " The senators saw your own words, too, because a leader recused itself." if (
             result["docket"]["own_words"]) else ""
