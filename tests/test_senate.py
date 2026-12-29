@@ -55,7 +55,8 @@ from model_senate import cli, colab, dryrun, mcp_server, page, prompts, provider
 from model_senate.chamber import (  # noqa: E402
     Alone, Chamber, Court, Duty, Outcome, Recusal, anonymise, count_votes, describe)
 from model_senate.config import (  # noqa: E402
-    LEADERS, ConfigError, ConstitutionConfig, SenateError, from_dict, load_constitution, resolve_db_path)
+    LEADER_TITLES, LEADERS, ConfigError, ConstitutionConfig, Quarter, SenateError, from_dict, load_constitution,
+    resolve_db_path)
 from model_senate.hosts import Floor, Nvidia, Vercel  # noqa: E402
 from model_senate.ledger import Ballot, Bill, Ledger, LedgerError, Score, Seat, SessionRecord, stamp  # noqa: E402
 from model_senate.providers import (  # noqa: E402
@@ -6326,7 +6327,7 @@ def test_who_has_sat_since_it_got_its_seat():
                                             {"senators": senators}))
 
     def midterms(day: int, seated: str) -> None:
-        ledger.hold_midterms(lambda seats, scores: ([], [whip.Swap("x", 0, seated)]), whip.Quarter.of(Q4),
+        ledger.hold_midterms(lambda seats, scores: ([], [whip.Swap("x", 0, seated)]), Quarter.of(Q4),
                              Q4 + timedelta(days=day), again=True)
 
     assert ledger.have_sat() == set() and not ledger.has_sat()
@@ -8027,8 +8028,10 @@ def test_every_command(capsys, tmp_path):
     code, output, _ = run_cli(capsys, *db, "status")
     assert code == 0 and f"bill {other}, recalled" in output
     code, output, progress = run_cli(capsys, *db, "followup", str(other), "Why?")
-    assert code == 0 and "This is ChatGPT's own view (chatgpt-scripted). Nobody has voted on it." in output
-    assert "ChatGPT is answering your question ..." in progress
+    name = CONFIG.speaker_for(Quarter.of(datetime.now(timezone.utc)))
+    who = LEADER_TITLES[name]
+    assert code == 0 and f"This is {who}'s own view ({name}-scripted). Nobody has voted on it." in output
+    assert f"{who} is answering your question ..." in progress
     code, output, _ = run_cli(capsys, *db, "followup", str(other), "And why not?", "--json")
     assert [*json.loads(output)] == ["asked_at", "question", "leader", "model", "answer"]
     code, _, errors = run_cli(capsys, *db, "followup", "99", "Why?")
@@ -10740,7 +10743,7 @@ def test_a_session_can_be_stopped_before_it_has_begun(make):
         assert not shown.call("stop", ticket)["in_session"]
         setattr(whip, name, usual)
         gate.set()
-        time.sleep(0.3)
+        until(lambda: senate.ledger.unfinished_sessions() == [])
         assert (senate.ledger.last_midterms() is not None) is held and len(senate.calls) == asked
     assert senate.chamber.session.question == "ONE"
 
@@ -11987,7 +11990,7 @@ def test_the_ledger_goes_to_google_drive_and_comes_back(google):
     assert google.mounted == [str(google.drive)] and office.message == "" and asides(google) == []
 
 
-def test_a_question_that_ends_with_the_machine_comes_back_from_the_drive(google):
+def test_a_question_that_ends_with_the_machine_comes_back_from_the_drive(google, monkeypatch):
     office = google.start(keep_in_drive=True)
     senate = Senate(google.work, seats=3, workers=8, start=datetime.now(timezone.utc))
     office._open[False], office.chamber = lambda: senate.chamber, senate.chamber
@@ -12002,10 +12005,12 @@ def test_a_question_that_ends_with_the_machine_comes_back_from_the_drive(google)
 
     until(lambda: kept() == ["WHY?"])
     google.move("the next day")  # in this test, a process there has the same number
-    office = google.start(keep_in_drive=True)
-    assert office.call("state")["view"]["cut_off"] == "WHY?"
-    assert office.call("again", 0, True) == {"question": "WHY?", "context": "THE FACTS"}
+    later = google.start(keep_in_drive=True)
+    assert later.call("state")["view"]["cut_off"] == "WHY?"
+    assert later.call("again", 0, True) == {"question": "WHY?", "context": "THE FACTS"}
+    monkeypatch.setattr(colab, "_connected", False)  # or what the other machine still does would get into this drive
     gate.set()
+    until(lambda: not office.at_work)
 
 
 def test_a_ledger_that_the_user_puts_into_the_drive_is_opened(google, tmp_path):

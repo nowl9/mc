@@ -126,7 +126,7 @@ seated, who is on the bench and who may not sit. `midterms` replaces the two sen
 
 `--json` prints any result as JSON. A session takes a few minutes, because calls to OpenRouter start 3.5 seconds apart.
 With `--dry-run` before the command, every model is scripted, and `--scenario` shows a `consensus`, a `challenge`, a
-`recusal` or a `congestion`:
+`disagreement` with the leader who was asked alone, a `recusal` or a `congestion`:
 
 ```bash
 python3 -m model_senate.cli --dry-run ask "Should we rebuild it or repair it?" --scenario challenge
