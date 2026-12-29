@@ -6417,6 +6417,55 @@ def test_a_new_session_leaves_the_note_of_another_process_alone(tmp_path, monkey
     assert [(each["question"], each["state"]) for each in ledger.unfinished_sessions()] == [("THEIRS", "in session")]
 
 
+LEFT = []  # sessions that nobody ends any more
+
+
+def cut_off(ledger: Ledger, question: str, context: str = "", now: datetime = Q4) -> None:
+    """A program ends in the middle of a session."""
+    with pytest.MonkeyPatch.context() as there:
+        there.setattr(os, "getpid", lambda: 2**22 + now.minute)  # no process has such a number
+        LEFT.append(ledger.in_session(question, now, context))
+        LEFT[-1].__enter__()
+
+
+def test_a_session_that_is_cut_off_leaves_its_question_and_its_facts(make):
+    senate = make(seats=2)
+    assert senate.ledger.cut_off() == {}
+    with senate.ledger.in_session("OURS", Q4, "OUR FACTS"):
+        assert senate.ledger.cut_off() == {}, "it goes on"
+        cut_off(senate.ledger, "ONE")
+        cut_off(senate.ledger, "TWO", "THE FACTS", Q4 + timedelta(minutes=1))
+        assert senate.ledger.cut_off() == {"question": "TWO", "context": "THE FACTS"}, "the latest one"
+    told = json.dumps([senate.chamber.status(), senate.ledger.unfinished_sessions()])
+    assert "TWO" in told and "FACTS" not in told, "they can be as long as a book"
+    senate.ask()
+    assert senate.ledger.cut_off() == {} and senate.ledger.unfinished_sessions() == []
+
+
+def test_a_question_is_on_record_from_the_start(make, monkeypatch):
+    """A look at the model lists can take a minute, in which the program can end, too."""
+    senate = make(seats=3)
+    seen, whip = [], senate.chamber.whip
+
+    def convene(*args, look=whip.convene, **options) -> Roster:
+        seen.append([each["question"] for each in senate.ledger.unfinished_sessions()])
+        return look(*args, **options)
+
+    monkeypatch.setattr(whip, "convene", convene)
+    senate.ask("WHY?")
+    assert seen[0] == ["WHY?"] and senate.ledger.unfinished_sessions() == []
+
+
+def test_a_ledger_from_another_machine_has_nobody_in_session(tmp_path):
+    ledger = Ledger(tmp_path / "senate.db")
+    session = ledger.in_session("WHY?", Q4, "THE FACTS")
+    session.__enter__()
+    ledger.break_off()  # by chance, a process of this machine has the same number
+    assert ledger.cut_off() == {"question": "WHY?", "context": "THE FACTS"}
+    ledger.break_off()
+    assert [each["state"] for each in ledger.unfinished_sessions()] == ["broken off"], "once more does no harm"
+
+
 def test_the_ledger_itself_refuses_what_cannot_be(make):
     senate = make()
     senate.ask()
@@ -9424,8 +9473,8 @@ Object.assign(global, {
     body: root, title: '', activeElement: root, querySelectorAll: selector => root.querySelectorAll(selector)},
 });
 const answer = args => {
-  const [name, bill] = args;
-  if (name === 'again' && !bill) return JSON.parse(waiting);  // what the page asks for when it is loaded
+  const [name, bill, cutOff] = args;
+  if (name === 'again' && !bill && !cutOff) return JSON.parse(waiting);  // what the page asks for when it is loaded
   sent.push(args);
   if (broken) throw new Error('no connection');
   if (name === 'again') return {question: 'THE OLD QUESTION', context: 'THE OLD FACTS'};
@@ -10264,6 +10313,43 @@ def test_a_question_stays_in_its_field_until_there_is_a_ruling(make, browser):
     assert browser("out.court = byId['court-text'].textContent;", silence)["court"] == "There was nothing to decide."
 
 
+def test_the_page_brings_back_the_question_of_a_session_that_was_cut_off(make, browser):
+    senate = make(seats=3)
+    cut_off(senate.ledger, "WHY?\n\nAND HOW?", "THE FACTS")
+    shown = Page(senate)
+    shown.call("look")
+    until(lambda: not shown.state()["busy"] and shown.view["cut_off"] == "WHY? AND HOW?")
+    state = shown.office.call("state")
+    assert "FACTS" not in json.dumps(state), "they can be as long as a book"
+    assert shown.office.call("again", 0, True) == {"question": "WHY?\n\nAND HOW?", "context": "THE FACTS"}
+    out = browser("""
+        const notice = () => byId.notices.children.find(each => each.textContent.startsWith('The program ended'));
+        out.told = notice().textContent;
+        type(byId.question, 'SOMETHING ELSE'); type(byId.context, '');
+        await click(named(notice(), 'button', 'Put it back into the box'));
+        Object.assign(out, {box: [byId.question.value, byId.context.value], gone: !notice(), open: facts.open,
+          focus: document.activeElement === byId.question, sent: sent.filter(([name]) => name === 'again')});
+        await poll();
+        out.stays = !notice();
+    """, state)
+    assert out["told"] == "The program ended before the senate had answered “WHY? AND HOW?”Put it back into the box"
+    assert out["box"] == ["THE OLD QUESTION", "THE OLD FACTS"] and out["sent"] == [["again", 0, True]]
+    assert out["gone"] and out["focus"] and out["open"] and out["stays"]
+    assert shown.call("ask", "a click", "WHY?")["cut_off"] == ""
+    until(lambda: shown.concluded == 1)
+    assert shown.state()["cut_off"] == ""
+
+
+def test_the_demo_has_no_question_that_was_cut_off(make):
+    senate = make(seats=2)
+    cut_off(senate.ledger, "WHY?")
+    shown = Page(senate)
+    shown.call("look")
+    until(lambda: not shown.state()["busy"] and shown.view["cut_off"] == "WHY?")
+    shown.office.is_demo = True
+    assert shown.state()["cut_off"] == ""
+
+
 def test_the_way_to_colab_and_what_colab_forgets(make, browser):
     shown = Page(make(seats=3))
     steps = """Object.assign(out, {hidden: byId.move.hidden, notices: byId.notices.textContent,
@@ -10895,7 +10981,7 @@ def test_the_page_puts_the_question_to_the_reader(make, browser):
     shown.call("reply", "one", "500 euros")
     until(lambda: shown.concluded == 1)
     out = browser("""
-        const input = () => byId.first.find(each => each.tag === 'input')[0];
+        const input = () => byId.first.find(each => each.tag === 'textarea')[0];
         type(byId.question, 'ONE'); await submit(byId.form);
         Object.assign(out, {card: byId.first.textContent, title: document.title, stop: byId.stop.hidden});
         await click(named(byId.first, 'button', 'Go on'));
@@ -11897,6 +11983,27 @@ def test_the_ledger_goes_to_google_drive_and_comes_back(google):
     office = google.start()  # the drive is connected already, so it is used without the box
     assert [ruling["question"] for ruling in office.call("state")["view"]["rulings"]] == ["ONE"]
     assert google.mounted == [str(google.drive)] and office.message == "" and asides(google) == []
+
+
+def test_a_question_that_ends_with_the_machine_comes_back_from_the_drive(google):
+    office = google.start(keep_in_drive=True)
+    senate = Senate(google.work, seats=3, workers=8, start=datetime.now(timezone.utc))
+    office._open[False], office.chamber = lambda: senate.chamber, senate.chamber
+    gate, begun = hold(senate, "propose")
+    office.call("ask", "a click", "WHY?", "THE FACTS")
+    until(lambda: begun)
+
+    def kept() -> list[str]:
+        copy = shutil.copyfile(google.kept, google.kept.with_name("a copy to read"))
+        with contextlib.closing(Ledger(copy)) as ledger:
+            return [each["question"] for each in ledger.unfinished_sessions()]
+
+    until(lambda: kept() == ["WHY?"])
+    google.move("the next day")  # in this test, a process there has the same number
+    office = google.start(keep_in_drive=True)
+    assert office.call("state")["view"]["cut_off"] == "WHY?"
+    assert office.call("again", 0, True) == {"question": "WHY?", "context": "THE FACTS"}
+    gate.set()
 
 
 def test_a_ledger_that_the_user_puts_into_the_drive_is_opened(google, tmp_path):

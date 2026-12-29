@@ -1086,6 +1086,11 @@ class Chamber:
         if missing:
             raise SenateError(missing)
         now = self.now()
+        with self.ledger.in_session(question, now, context):  # from the start, so that nothing is lost with the program
+            return self._sit(question, context, now, progress, today, ask_user)
+
+    def _sit(self, question: str, context: str, now: datetime, progress: Callable[[str], None], today: date | None,
+             ask_user: Callable[[str], str] | None) -> Outcome:
         roster = self.whip.convene(now, progress=progress)
         if not roster.active:
             hosts = [host.title for host in self.floor.hosts.values() if not host.missing()]
@@ -1109,8 +1114,7 @@ class Chamber:
         for text in (*(f"{self.floor.hosts[name].title}'s senators are out for this session: {reason}"
                        for name, reason in closed.items()), *cautions):
             session.warn(text)
-        with self.ledger.in_session(question, now):
-            return self.record(session, replace(session.run(), midterms=midterms))
+        return self.record(session, replace(session.run(), midterms=midterms))
 
     def record(self, session: Session, outcome: Outcome) -> Outcome:
         """Put the session on record, and sign what this question signs. From here on, nobody can stop it."""

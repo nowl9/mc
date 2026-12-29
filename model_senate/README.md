@@ -222,7 +222,9 @@ comes from your plan, never from a key that is billed, and `"answer_alone": fals
 leader there is none, and neither is there for a letter, a plan or code.
 
 **Stop**, or Ctrl-C on the command line, ends a session at any moment before its ruling is on record. No further call is
-made, and nothing is recorded or signed. What a host has begun cannot be taken back.
+made, and nothing is recorded or signed. What a host has begun cannot be taken back. If the program itself ends in the
+middle of a session, or Colab does while your Drive is connected, the page offers to put the question and its facts back
+into the box.
 
 If a senator does not answer, a model from the bench stands in for it during that session, provided that its family
 holds no other seat. Otherwise the senator is asked once more. The bench also speaks for a senator that has been silent

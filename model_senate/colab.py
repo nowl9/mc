@@ -204,7 +204,8 @@ def restore(work: Path) -> str:
             finally:
                 ledger.close()
         with contextlib.closing(Ledger(found)) as ledger:  # through SQLite, because a thread of the page that was here
-            ledger.copy_to(work)  # before can still have the old one open
+            ledger.break_off()  # before can still have the old one open
+            ledger.copy_to(work)
         note_of(work).write_text(mark)
     finally:
         found.unlink(missing_ok=True)

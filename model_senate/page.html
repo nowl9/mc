@@ -67,7 +67,7 @@
 .ms .desk .bill h3 { font: 600 19px/1.3 var(--serif); } .ms .desk .bill p.clamp { margin-bottom: 4px; -webkit-line-clamp: 2; }
 .ms .count { display: inline-grid; place-items: center; min-width: 26px; height: 26px; margin-left: 8px; padding: 0 8px; border-radius: 99px; background: var(--ink); color: var(--page); font-size: 14px; }
 .ms .clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
-.ms .first { margin-top: 14px; padding: 16px 18px; border-radius: 16px; background: var(--desk); } .ms .first input { flex: 1 1 240px; width: auto; background: var(--sheet); }
+.ms .first { margin-top: 14px; padding: 16px 18px; border-radius: 16px; background: var(--desk); } .ms .first textarea { flex: 1 1 240px; width: auto; min-height: 0; background: var(--sheet); }
 .ms .now { flex: 1 1 240px; display: flex; gap: 10px; align-items: center; min-height: 2.9em; } .ms .now .clamp { -webkit-line-clamp: 2; } .ms #ms-clock { flex: none; }
 .ms .time { height: 6px; margin: 10px 0 4px; border-radius: 99px; background: color-mix(in srgb, currentColor 18%, transparent); overflow: hidden; }
 .ms .time i { display: block; height: 100%; border-radius: 99px; background: currentColor; }
@@ -345,7 +345,7 @@ let view = null, version = '', seconds = 0, now = 0, heard = 0, timer = 0, failu
 let settingUp = null, chosen = '', reading;  // the reader's choices. reading: undefined is the latest ruling, null is none
 let asked = null;  // the question that waits for a ruling
 let wondering = null;  // the ruling about which this tab has asked something, and how many answers it had then
-let ended = '';  // what to say after Stop
+let ended = '', restored = '';  // what to say after Stop, and the question of a session that was cut off, once it is back in the box
 let searched = '', noted = '';  // the look-up that this tab has begun, until its notes are among the facts, and the notes that are there
 const drafts = {};  // what is typed into the fields of a ruling. The demo's rulings are numbered from 1 as well
 const underway = new Set();
@@ -389,7 +389,8 @@ const lost = error => {
     ? 'The connection to Python is lost (' + error.message + '). Run the cell again.'
     : 'The program has stopped (' + error.message + '). Start it again with: python3 -m model_senate.page'}]);
 };
-const notices = items => draw($('notices'), items, item => el('div', {class: item.bad ? 'notice bad' : 'notice'}, linked(item.text)));
+const notices = items => draw($('notices'), items, item => el('div', {class: item.bad ? 'notice bad' : 'notice'}, linked(item.text),
+  item.key === 'cut off' && el('div', {class: 'bar', style: 'margin-top:8px'}, button('Put it back into the box', () => refill(0, true)))));
 
 /* What changes with every second. */
 const tick = () => {
@@ -424,6 +425,7 @@ const render = () => {
     view.problem && {key: 'problem', bad: true, text: view.problem},
     view.message && {key: 'message', text: view.message},
     view.caution && {key: 'caution', text: view.caution},
+    view.cut_off && view.cut_off !== restored && {key: 'cut off', text: `The program ended before the senate had answered “${view.cut_off}”`},
   ].filter(Boolean));
 
   $('setup').hidden = view.demo || !(settingUp ?? (hosts.length > 0 && (!usable || $('setup').contains(document.activeElement))));
@@ -486,20 +488,22 @@ const sources = ({by, text, failed}) => {
 
 /* What the Speaker wants to know before the senate begins. This is within the form of the question, so Enter is told apart. */
 const first = ({key, asks, by}) => {
-  const reply = el('input', {placeholder: 'Your answer', 'aria-label': asks, onkeydown: event => { if (event.key === 'Enter') { event.preventDefault(); go(); } }});
+  const reply = el('textarea', {rows: 1, placeholder: 'Your answer. Every model gets it.', 'aria-label': asks,  // it can be a whole contract
+    onkeydown: event => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); go(); } }});
   const go = () => reply.value.trim() ? act('reply', key, reply.value) : reply.focus();
   return el('div', {class: 'first', role: 'status'}, el('p', {class: 'small'}, by + ':'), el('h3', null, asks),
     el('div', {class: 'bar', style: 'margin-top:10px'}, reply, button('Go on', go, {class: 'main'}), button('Go on without', () => act('reply', key))));
 };
 
-/* The question and the facts of a ruling, to ask once more. Without one, those that still wait for a ruling: the tab was perhaps loaded again, or is a
-   second one. */
-const refill = async (bill = 0) => {
-  const {question, context} = await call('again', bill);
-  if (bill || !$('question').value) $('question').value = question;
-  if (bill || !$('context').value) $('context').value = context;
+/* The question and the facts of a ruling, or of a session that was cut off, to ask once more. Without any, those that still wait for a ruling: the tab
+   was perhaps loaded again, or is a second one. */
+const refill = async (bill = 0, cutOff = false) => {
+  const {question = $('question').value, context = $('context').value} = await call('again', bill, cutOff);
+  if (bill || cutOff || !$('question').value) $('question').value = question;
+  if (bill || cutOff || !$('context').value) $('context').value = context;
   if ($('context').value) $('context').closest('details').open = true;
-  if (bill) return;
+  if (cutOff) { restored = view.cut_off; render(); $('question').focus(); }
+  if (bill || cutOff) return;
   if (view.in_session) asked = question;
   searched = view.task && view.task.kind === 'look-up' ? view.task.ticket : view.notes ? view.notes.ticket : '';  // this tab was loaded again
   lookup();

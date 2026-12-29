@@ -272,6 +272,7 @@ class Office:
         self.sitting: Sitting | None = None  # the latest session
         self.task: Task | None = None  # the latest thing that the user has asked for and can stop
         self.notes: dict[str, str] | None = None  # what was looked up for the next question, and for which click
+        self.cut_off = ""  # the question of a session that has ended with its program
         self._past = PAST_RULINGS  # how many of them the page lists
         self._earlier: Session | None = None  # the chamber's session before the latest question
         self._overtaken: Session | None = None  # the one after which midterms were held
@@ -340,7 +341,7 @@ class Office:
                 raise SenateError("There is no question yet.")
             if missing := chamber.floor.missing():
                 raise SenateError(missing)
-            self._earlier, self._past, self.notes = chamber.session, PAST_RULINGS, None
+            self._earlier, self._past, self.notes, self.cut_off = chamber.session, PAST_RULINGS, None, ""
             self.sitting = Sitting(lambda: chamber, question, context, is_here=True,
                                    today=date.fromisoformat(today) if today else None,
                                    about=self._about(ticket, "session", chamber))
@@ -359,10 +360,12 @@ class Office:
         if task and task.about["ticket"] == ticket and task.asks:
             task.reply(str(text))
 
-    def again(self, bill_id: int = 0) -> dict[str, Any]:
+    def again(self, bill_id: int = 0, cut_off: bool = False) -> dict[str, Any]:
         """A question and its facts, to be asked once more: those of a ruling that the user has rejected, with the
-        reason. Or else the latest one here, as long as it has no ruling, for a tab that was loaded again. This is no
-        part of the view, because the facts can be as long as a book."""
+        reason, or of a session that was ``cut_off``. Or else the latest one here, as long as it has no ruling, for a
+        tab that was loaded again. This is no part of the view, because the facts can be as long as a book."""
+        if cut_off:
+            return self._chamber().ledger.cut_off()
         if bill_id:
             old = self._chamber().ledger.session_of(int(bill_id))
             answer = old["record"].get("gist") or one_line(old["ruling"], 300)
@@ -581,6 +584,8 @@ class Office:
         try:
             if chamber is self.chamber:  # shown at once, because the model lists can take a while
                 self.status, self.scores, self.models = status, scores, models
+                if not chamber.ledger.dry_run and not self._deliberating():
+                    self.cut_off = one_line(chamber.ledger.cut_off().get("question", ""), 200)
             roster = chamber.roster()
             status = {**chamber.status(), "hosts": status["hosts"]}
             if chamber is self.chamber:
@@ -594,7 +599,10 @@ class Office:
 
     def _conclude(self, task: Task, ledger: Ledger) -> None:
         """Bring the page up to date when a session has ended. The ruling is saved first, because a look at everything
-        takes seconds, in which the user can go to the demo, or Colab can end."""
+        takes seconds, in which the user can go to the demo, or Colab can end. That can also happen before there is a
+        ruling, so the question is saved as soon as it is on record."""
+        if isinstance(task, Sitting) and not task.done.wait(1):
+            self._attempt(lambda: self._save(ledger))
         task.done.wait()
         if task.error:
             self.problem = task.error
@@ -642,6 +650,7 @@ class Office:
             "question_signs": bool(chamber and chamber.config.pocket_sign_on_next_query),
             "rulings": self._rulings(chamber, who, now, plainer) if chamber else [],
             "older": len(self.rulings) >= self._past, "compared": self.compared, "notes": self.notes,
+            "cut_off": "" if self.is_demo else self.cut_off,
             "latest": self._latest(sitting, who, plainer), "senate": self._senate(roster, who),
             "session": scene(session, who) if session else None,
             "overtaken": session is not None and session is self._overtaken}

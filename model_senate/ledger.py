@@ -197,6 +197,7 @@ CREATE TABLE midterm_history (
 
 
 SESSION_IN = "session in process "  # the key of a note in ``meta``
+NOBODY = 2**30  # no process has a number as high as this
 SILENT = "silent model "  # as above
 OPENROUTER = "openrouter"
 SPENDING_DAYS = 31  # no month is longer, so a cap on any 31 days holds for every month, whenever it begins
@@ -655,7 +656,7 @@ class Ledger:
         return {row[0] for row in self._rows("SELECT author FROM bills UNION SELECT senator FROM ballots")}
 
     @contextlib.contextmanager
-    def in_session(self, question: str, now: datetime) -> Iterator[None]:
+    def in_session(self, question: str, now: datetime, context: str = "") -> Iterator[None]:
         """Keep a note for as long as this process holds a session. A note without its process is all that is left of a
         session that was broken off. The next session takes it away."""
         key = f"{SESSION_IN}{os.getpid()}"
@@ -663,7 +664,8 @@ class Ledger:
             for note in self._session_notes():
                 if not alive(note["process"]):
                     db.execute("DELETE FROM meta WHERE key = ?", (f"{SESSION_IN}{note['process']}",))
-            self._set_meta(db, key, note := json.dumps({"convened_at": stamp(now), "question": question}))
+            self._set_meta(db, key, note := json.dumps({"convened_at": stamp(now), "question": question,
+                                                        "context": context}))
         try:
             yield
         finally:  # the user can have stopped this one, and then the note can be the next one's by now
@@ -678,6 +680,19 @@ class Ledger:
         """The sessions that have no ruling yet, and those that will never have one."""
         return [{"convened_at": note["convened_at"], "question": note["question"],
                  "state": "in session" if alive(note["process"]) else "broken off"} for note in self._session_notes()]
+
+    def cut_off(self) -> dict[str, str]:
+        """The question and the context of the latest session that was broken off, or nothing."""
+        lost = [note for note in self._session_notes() if not alive(note["process"])]
+        return {"question": lost[-1]["question"], "context": lost[-1].get("context", "")} if lost else {}
+
+    def break_off(self) -> None:
+        """This file comes from another machine, so nobody here holds its sessions. By chance, a process of this machine
+        can have the same number."""
+        with self._transaction() as db:
+            for note in self._session_notes():
+                db.execute("UPDATE meta SET key = ? WHERE key = ?", (
+                    f"{SESSION_IN}{NOBODY + note['process'] % NOBODY}", f"{SESSION_IN}{note['process']}"))
 
     def recent_sessions(self, limit: int = 5, *, pending: bool = False) -> list[dict[str, Any]]:
         """The latest sessions, newest first, each with the bill it enacted and what the user was told about it. With
