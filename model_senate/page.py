@@ -363,7 +363,7 @@ class Office:
         task = self.task
         if task and task.about["ticket"] == ticket and task.asks:
             question, context, sitting = self._box
-            if text:
+            if text and not self.is_demo:  # what the demo wants to know is made up
                 self._box = question, "\n\n".join(filter(None, (context, f"{task.asks} {text}"))), sitting
             task.about["began"] = self._chamber().now()  # the senate has only waited so far
             task.reply(str(text))
@@ -655,6 +655,7 @@ class Office:
             "in_session": deliberating, "stage": task.stage if task else "",
             "task": {**{name: task.about[name] for name in ("ticket", "kind", "bill_id")}, "asks": task.asks}
             if task else None,
+            "stopped": bool(self.task and self.task.stopped),
             "quarter": status["quarter"] if status else "", "next_quarter": status["next_quarter"] if status else "",
             "midterms_due": bool(status and status["midterms_due"]),
             "midterms_held": last["held_at"] if last and last["quarter"] == status["quarter"] else "",

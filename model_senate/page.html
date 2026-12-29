@@ -23,7 +23,7 @@
 .ms *, .ms *::before, .ms *::after { box-sizing: border-box; min-width: 0; scrollbar-color: var(--dim) transparent; }
 .ms h1, .ms h2, .ms h3, .ms h4, .ms p, .ms ol, .ms ul { margin: 0; }
 .ms h1, .ms h2, .ms h3, .ms h4 { color: inherit; font-family: inherit; }  /* Colab has colours of its own for them, which a light notebook makes dark */
-.ms h2, .ms h3, .ms h4, .ms p, .ms li, .ms td, .ms th, .ms textarea, .ms input { unicode-bidi: plaintext; }  /* each in the direction of its own language */
+.ms h2, .ms h3, .ms h4, .ms p, .ms li, .ms td, .ms th, .ms textarea, .ms input, .ms .clamp { unicode-bidi: plaintext; }  /* each in the direction of its own language */
 .ms h1 { font: 600 32px/1.1 var(--serif); }
 .ms h2 { font-size: 19px; line-height: 1.3; font-weight: 650; }
 .ms h3 { font-size: 16px; line-height: 1.4; font-weight: 650; }
@@ -350,9 +350,9 @@ let shown = null;  // the ruling that is being read, also when newer ones have p
 let wondering = null;  // the ruling about which this tab has asked something, and how many answers it had then
 let ended = '', restored = '';  // what to say after Stop, and the question of a session that was cut off, once it is back in the box
 let searched = '', noted = '';  // the look-up that this tab has begun, until its notes are among the facts, and the notes that are there
-let real = null;  // the facts, and the notes among them, as they were before the demo has put something there. That is made up
-const keep = () => { if (view.demo) real ??= [$('context').value, noted]; };
-let back = 0;  // when "Ask the senate" has come back to the place of "Stop"
+let real = null, made = [];  // the facts, and the notes among them, as they were before the demo has put something there, and the lines that it has put there. They are made up
+const keep = text => { if (view.demo) { real ??= [$('context').value, noted]; made.push(...text.split('\n')); } };
+let back = -600;  // when, by a clock that nobody sets, "Ask the senate" has come back to the place of "Stop"
 const drafts = {};  // what is typed into the fields of a ruling. The demo's rulings are numbered from 1 as well
 const underway = new Set();
 const take = reply => {
@@ -361,11 +361,18 @@ const take = reply => {
     const place = node => node === document.body ? {} : node.getBoundingClientRect(), active = document.activeElement;
     const at = [active, $('person')].find(node => place(node).height && place(node).bottom > 0 && place(node).top < innerHeight), before = at && place(at).top;
     const opened = !view;
-    if (real && !reply.view.demo) { [$('context').value, noted] = real; real = null; }
+    if (real && !reply.view.demo) {  // whatever else stands there by now is what the reader has typed
+      const [facts, notes] = real, known = [...made, ...facts.split('\n')];
+      const own = $('context').value.split('\n').filter(line => !line.trim() || !known.includes(line) && !line.includes('[scripted]')).join('\n').trim();
+      $('context').value = [facts, own].filter(Boolean).join('\n\n'); noted = notes; real = null; made = [];
+    }
+    if (view && view.demo !== reply.view.demo) { ended = ''; reading = undefined; }  // both were about the other senate
     const did = view && view.task;
     view = reply.view;
     if (view.task && !(did && did.ticket === view.task.ticket)) ended = '';
     if (did && did.kind === 'session' && !view.task) ended = view.latest && view.latest.ruling ? 'The senate has ruled.' : ended || 'There is no ruling.';  // also if it was too late for Stop
+    else if (did && !view.task && !view.stopped) ended = '';  // the same for a look-up and a question about a ruling
+    if (did && did.kind === 'follow-up' && !view.task && view.stopped) wondering = null;  // in whatever tab
     render(); tick();
     if (opened) refill();
     const same = at === active && !active.isConnected ? document.activeElement : at;  // a card that is drawn again hands the focus on
@@ -451,7 +458,7 @@ const render = () => {
   const open = view.rulings.filter(ruling => ruling.veto_until);
   desk(open);
   $('ask').disabled = !!view.task || !usable && !hosts.some(row => row.state);  // a host that has a key and refuses may be ready the next time
-  if ($('ask').hidden && !view.task) back = Date.now();
+  if ($('ask').hidden && !view.task) back = performance.now();
   $('ask').hidden = !!view.task; $('stop').hidden = !view.task;
   if (asked && !view.in_session && view.latest && view.latest.ruling && view.latest.question === asked) {
     if ($('question').value === asked) $('question').value = '';
@@ -480,7 +487,7 @@ const lookup = () => {
   $('adding').textContent = searcher || notes ? 'Add facts, or have them looked up' : 'Add facts, code or documents';
   $('looking').hidden = !searcher && !notes;
   if (notes && notes.ticket === searched) {
-    keep();
+    keep(notes.text);
     const place = [field.selectionStart, field.selectionEnd];
     if (notes.text) field.value = [typed(noted, notes.text), notes.text].filter(Boolean).join('\n\n');
     if (document.activeElement === field) field.setSelectionRange(...place);
@@ -507,7 +514,7 @@ const first = ({key, asks, by}) => {
   const go = () => {
     const facts = $('context'), told = asks + ' ' + reply.value.trim();
     if (!reply.value.trim()) { reply.focus(); return; }
-    keep();
+    keep(told);
     if (!facts.value.includes(told)) facts.value = [facts.value.trim(), told].filter(Boolean).join('\n\n');  // or Stop would lose it
     act('reply', key, reply.value);
   };
@@ -519,7 +526,7 @@ const first = ({key, asks, by}) => {
    was perhaps loaded again, or is a second one. */
 const refill = async (bill = 0, cutOff = false) => {
   const {question = $('question').value, context = $('context').value} = await call('again', bill, cutOff);
-  if (bill) keep();
+  if (bill) keep(context);
   if (bill || cutOff || !$('question').value) $('question').value = question;
   if (bill || cutOff || !$('context').value) $('context').value = context;
   if ($('context').value) $('context').closest('details').open = true;
@@ -593,7 +600,9 @@ const read = id => {
 const reader = () => {
   const kept = view.latest && view.rulings.find(each => each.bill_id && each.bill_id === view.latest.bill_id);
   const latest = view.latest && {status: view.latest.ruling ? 'unrecorded' : null, ...view.latest, ...kept};  // the ledger also knows what has happened since
-  const ruling = reading === undefined ? latest : reading === null ? null : latest && kept && kept.id === reading ? latest : view.rulings.find(each => each.id === reading) || (shown && shown.id === reading ? shown : undefined);
+  const listed = view.rulings.find(each => each.id === reading);
+  const ruling = reading === undefined ? latest : reading === null ? null : latest && kept && kept.id === reading ? latest : listed || (shown && shown.id === reading ? shown : undefined);
+  if (ruling && ruling === shown && !listed && view.older) act('older');  // a copy would not hear of a veto or an answer
   $('reader').hidden = !ruling; shown = ruling;
   if (!ruling) { draw($('reader'), [], page); return; }
   const {follow_ups: said = [], ...rest} = ruling, {bill_id} = ruling, mine = (view.demo ? 'demo ' : '') + 'about ' + bill_id;
@@ -628,7 +637,7 @@ const parted = (source, end) => { const at = source.search(end); return at < 0 ?
 const SENTENCE = /(?<=\.)\s/, BLOCK = /\n(?=\s*\n|\s*(?:[-*+]|\d+[.)])\s)/;  // the ends of the first sentence, and of the first paragraph or item of a list
 const HEADING = /^(?:#.*|\*\*.*\*\*|.*:)\s*\n\s*/, NUMBER = /(\d+ (?:of(?: the)?|to) \d+|All \d+)/;
 const DECIDED = {floor: 'of-senate', court: 'of-court'};
-const VIEW = ({model, judged}) => `One model’s own view (${model}). ` + (judged ? 'It found no majority in the Supreme Court.' : 'Nobody has voted on it.');
+const VIEW = ({model, judged}) => `One model’s own view (${model}). ` + (judged ? 'The Supreme Court did not choose it.' : 'Nobody has voted on it.');
 /* The answer of the leader who was asked alone, or the senate's if the Court has preferred that one. Whoever is to say which one is better has read both
    by then, because the buttons stand below it. */
 const single = ({bill_id, asked_alone: alone, ours, next_best: other}) => {
@@ -649,7 +658,7 @@ const page = ruling => {
   const [strongest, objections] = none ? ['', ''] : gist ? parted(dissent.replace(HEADING, ''), BLOCK) : ['', dissent];
   const acts = [
     bill_id && ruling.answers && field('about ' + bill_id, {title: 'Ask about it', hint: 'Your question about this ruling', submit: 'Ask ' + ruling.answers, off: ruling.busy,
-      send: (words, mine) => { wondering = {mine, had: ($('reader').querySelector('.talk').children || []).length}; act('follow_up', ticket(), bill_id, words, today()); }}),
+      send: (words, mine) => { wondering = {mine, had: [...$('reader').querySelector('.talk').children].filter(box => box.dataset.key !== 'now').length}; act('follow_up', ticket(), bill_id, words, today()); }}),
     bill_id && !rejected && veto(ruling, 'Veto this ruling')].filter(Boolean);
   return el('div', ruling.veto_until ? {'data-until': ruling.veto_until} : null,
     el('div', {class: 'row'}, el('span', {class: 'pill left ' + status}, STATUS[status]), button('Close', () => { reading = null; reader(); })),
@@ -672,7 +681,7 @@ const page = ruling => {
         el('div', {class: 'talk', role: 'log', 'aria-label': 'Questions about this ruling'}),
         acts.length > 0 && el('div', {class: 'acts'}, acts.map(([, form]) => form), el('div', {class: 'bar'}, acts.map(([opener]) => opener)))),
       el('div', null,
-        votes.length > 1 && el('div', null, el('h3', null, 'The vote'), votes.some(seat => seat.votes > seat.first_choices) && el('p', {class: 'small dim'}, 'A vote also counts for the answers that the voter calls the same.'),
+        votes.length > 1 && chosen.length > 0 && el('div', null, el('h3', null, 'The vote'), votes.some(seat => seat.votes > seat.first_choices) && el('p', {class: 'small dim'}, 'A vote also counts for the answers that the voter calls the same.'),
           el('div', {class: 'votes'}, chosen.map(seat => [el('span', null, (seat.won ? '★ ' : '') + seat.name, seat.same && el('span', {class: 'dim'}, ', same conclusion')), ' ', el('b', null, seat.votes),
             el('div', {class: 'track' + (seat.won ? ' won' : ''), title: `${seat.name}: ${count(seat.votes, 'vote', 'votes')}, ${count(seat.first_choices, 'first choice', 'first choices')}, ${count(seat.points, 'point', 'points')}`}, el('i', {style: `width:${100 * seat.votes / most}%`}))])),
           others > 0 && el('p', {class: 'small dim'}, `Nobody voted for the other ${others === 1 ? 'one' : word(others)}.`)),
@@ -811,7 +820,7 @@ const ticket = () => Date.now() + '-' + Math.random();
 const today = () => { const day = new Date(); return [day.getFullYear(), day.getMonth() + 1, day.getDate()].map(part => String(part).padStart(2, '0')).join('-'); };
 $('form').addEventListener('submit', event => {
   event.preventDefault();
-  if ($('ask').disabled || Date.now() - back < 600) return;  // Ctrl+Enter gets here all the same, and so does a click that was meant for Stop
+  if ($('ask').disabled || performance.now() - back < 600) return;  // Ctrl+Enter gets here all the same, and so does a click that was meant for Stop
   if (!$('question').value.trim()) { $('question').focus(); return; }
   asked = $('question').value;
   $('ask').disabled = true; version = '';  // until the next answer is drawn, so that a double click asks once
@@ -832,7 +841,6 @@ $('look-up').addEventListener('click', () => {
 $('stop').addEventListener('click', ({detail}) => {
   if (detail > 1 || !view.task) return;  // the second half of a double click on the button that was here before
   ended = !view.in_session ? 'Stopped.' : 'Stopped. There is no ruling' + (asked && $('question').value === asked ? ', and your question is still here.' : '.');
-  if (view.task.kind === 'follow-up') wondering = null;
   act('stop', view.task.ticket);
 });
 /* A key that is held down clicks again and again. That is no second click. */

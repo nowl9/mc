@@ -609,7 +609,7 @@ class Leader:
         return self
 
 
-UNSEARCHED = "it has found nothing on the web, so these would be memories"
+UNSEARCHED = "it has found nothing on the web, so its notes would be from memory"
 
 
 def locate(command: str) -> str | None:
