@@ -268,11 +268,12 @@ best free model or, if it has none, by its best model on Vercel's credit. The be
 on the bench. A model that its host calls overloaded comes after all others. One at NVIDIA or Vercel that neither
 OpenRouter nor Arena lists is left out, because it may be made for something else than answering questions.
 
-Three public rankings decide which model is better:
+Four public rankings decide which model is better:
 
 | Ranking | What it measures | Weight |
 | --- | --- | --- |
 | [Arena](https://arena.ai) | Which of two anonymous answers people prefer | 1 |
+| [Epoch AI](https://epoch.ai/eci) | Results of more than 50 benchmarks, put on one scale | 1 |
 | [OpenRouter](https://openrouter.ai/rankings) | How much a model was used in the last week | 0.5 |
 | [METR](https://metr.org/time-horizons) | How long a task can be that the model still completes | 1 |
 
@@ -367,7 +368,8 @@ up to the same limit of $5.
   the senate uses providers that promise not to train on prompts, if a model has any.
 - Google lets people read prompts to Colab's AI and to `agy`. Vercel's terms allow it to train on what a free account
   sends until you opt out in the team settings.
-- The model lists and rankings come from the hosts, huggingface.co and metr.org. These requests say nothing about you.
+- The model lists and rankings come from the hosts, huggingface.co, epoch.ai and metr.org. These requests say nothing
+  about you.
 - Questions, their context, bills, ballots and rulings are kept in `~/.local/share/model_senate/senate.db`, which only
   you can read. To start over, quit the apps that use the senate and delete the file. `--db` or `MODEL_SENATE_DB` puts
   it elsewhere. In Colab, the file is on Google's machine, and in your Drive if you wish.

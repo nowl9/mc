@@ -33,6 +33,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timedelta, timezone
@@ -62,7 +63,7 @@ from model_senate.providers import (  # noqa: E402
 from model_senate.replies import (  # noqa: E402
     BALLOT_KEYS, CHOICES, Docket, Malformed, Opinion, about_refusals, compared, heed, parse_ballot, parse_docket,
     parse_opinion, read_json, split_ruling)
-from model_senate.scout import Ranking, Scout, Standing, read  # noqa: E402
+from model_senate.scout import CREDITS, SOURCES, TITLES, Ranking, Scout, Standing, read  # noqa: E402
 from model_senate.whip import Bench, ModelCard, Pacer, Roster, Whip, WhipError, elect, rank, screen  # noqa: E402
 
 KEY = "sk-or-secret"
@@ -409,7 +410,7 @@ def test_default_rules():
     assert CONFIG.micro_budget_models == ("tencent/hy4-flash", "amazon/ergo-1.0")
     assert (CONFIG.hosts, CONFIG.nvidia_spacing_seconds) == (("openrouter", "nvidia", "vercel"), 2.0)
     assert CONFIG.vercel_max_cost_per_1m_tokens == 0.75 and CONFIG.midterm_successions
-    assert CONFIG.ranking_weights == {"arena": 1.0, "openrouter": 0.5, "metr": 1.0}
+    assert CONFIG.ranking_weights == {"arena": 1.0, "epoch": 1.0, "openrouter": 0.5, "metr": 1.0}
 
 
 @cases("rules, complaint", {
@@ -2755,6 +2756,9 @@ def test_a_silent_model_without_a_stand_in_gets_another_chance(make):
     "one size for both": ("alibaba/qwen4-35b-a3b", "Qwen4 35B A3B"),
     "a size on one side only": ("nvidia/nemotron-3.5-super-vl:free", "Nemotron-3.5-Super-VL-120B-A12B (NVFP4)"),
     "a size on the other side": ("meta/muse-glimmer-30b", "Muse Glimmer"),
+    "its lab in front": ("tencent/hy4:free", "Tencent Hy4"), "version 1.0 of a lab": ("amazon/ergo-1.0", "Amazon Ergo"),
+    "its lab and sizes": ("nvidia/nemotron-3-super-120b-a12b@nvidia", "NVIDIA-Nemotron-3-Super-120B-A12B"),
+    "its lab, and a size on one side": ("nvidia/nemotron-3-nano:free", "NVIDIA-Nemotron-3-Nano-30B-A3B"),
 })
 def test_a_model_is_found_under_every_form_of_its_name(model_id, listed):
     ranking = Ranking(["Something Else 9", listed, "Another 7B"])
@@ -2770,7 +2774,7 @@ def test_a_mode_is_no_other_model(mode):
     "another version": ("z-ai/glm-5.3", ["GLM-5.2", "GLM-5"]), "a smaller sister": ("z-ai/glm-5.3-flash", ["GLM-5.3"]),
     "another size": ("qwen/qwen3-coder-30b-a3b", ["Qwen3-Coder-480B-A35B"]),
     "a name without a size that fits two": ("meta/llama-4", ["Llama 4 70B", "Llama 4 8B"]),
-    "a name that is all size": ("acme/70b", ["8B"]),
+    "a name that is all size": ("acme/70b", ["8B"]), "another lab in front": ("tencent/hy4", ["Amazon Hy4"]),
 })
 def test_a_relative_is_not_taken_for_the_model(model_id, listed):
     assert Ranking(listed).place(model_id) is None
@@ -2796,8 +2800,15 @@ def ranked_rows(count: int) -> list[dict]:
     return [*overall, {"rank": 1, "model_name": "Model 99", "category": "chinese"}]
 
 
+def table_of_epoch(names: Iterable[str], column: str = "eci") -> bytes:
+    """Epoch AI's file, the best model last."""
+    rows = [f'{name},"{name}",{100 + place}.5,90,110,2026-12-21,"Lab, Inc"' for place, name in enumerate(names)]
+    return "\ufeff".encode() + "\r\n".join([
+        f"Model,Display name,{column},eci_ci_low,eci_ci_high,date,Organization", *rows, ""]).encode()
+
+
 def publish(rows: list[dict], metr: str = "") -> tuple[callable, list[str]]:
-    """The addresses of the three rankings."""
+    """The addresses of the four rankings."""
     seen = []
 
     def get(url: str) -> bytes:
@@ -2805,6 +2816,8 @@ def publish(rows: list[dict], metr: str = "") -> tuple[callable, list[str]]:
         if "huggingface" in url:
             start = int(re.search(r"offset=(\d+)", url)[1])
             return json.dumps({"rows": [{"row": row} for row in rows[start:start + 100]]}).encode()
+        if "epoch.ai" in url:
+            return table_of_epoch(f"Acme Model {number}" for number in range(9, 110))
         if "openrouter" in url:
             return json.dumps({"data": [{"id": f"~x/latest-{n}"} for n in range(3)] + [
                 {"id": f"x/model-{n}"} for n in range(20)]}).encode()
@@ -2833,9 +2846,9 @@ METR_FILE = "benchmark_name: x\nresults:\n" + "".join(f"""\
 """
 
 
-def test_the_three_rankings_are_read():
+def test_the_four_rankings_are_read():
     get, seen = publish(ranked_rows(231), METR_FILE)
-    assert read("arena", get) == [f"Model {place}" for place in range(1, 231)] and len(seen) == 5
+    assert read("arena", get) == [f"NVIDIA-Model {place}" for place in range(1, 231)] and len(seen) == 5
     assert read("openrouter", get)[:2] == ["x/model-0", "x/model-1"], "no aliases"
     arena = urllib.parse.parse_qs(urllib.parse.urlsplit(seen[0]).query)
     assert (arena["dataset"], arena["config"], arena["split"]) == (
@@ -2844,12 +2857,16 @@ def test_the_three_rankings_are_read():
     assert read("metr", get)[:2] == ["model_11_inspect", "model_10_inspect"] and len(read("metr", get)) == 12
     assert seen[-1] == "https://metr.org/assets/benchmark_results_1_1.yaml"
     assert Ranking(read("metr", get)).place("x/model-11") == 1
+    assert read("epoch", get)[:2] == ["Acme Model 109", "Acme Model 108"] and len(read("epoch", get)) == 101
+    assert seen[-1] == "https://epoch.ai/data/eci_scores.csv"
+    assert Ranking(read("epoch", get)).place("acme/model-108:free") == 2, "99.5 is less than 100.5, and not more"
+    assert set(SOURCES) == set(TITLES) == set(CONFIG.ranking_weights) and set(CREDITS) == {*TITLES.values()}
 
 
 @pytest.mark.parametrize("models, pages", [(499, 5), (500, 10), (501, 10), (1000, 15)])
 def test_a_long_table_is_read_to_its_end(models, pages):
     get, seen = publish(ranked_rows(models + 1))
-    assert read("arena", get) == [f"Model {place}" for place in range(1, models + 1)] and len(seen) == pages
+    assert read("arena", get) == [f"NVIDIA-Model {place}" for place in range(1, models + 1)] and len(seen) == pages
 
 
 @cases("source, get, complaint", {
@@ -2860,6 +2877,9 @@ def test_a_long_table_is_read_to_its_end(models, pages):
     "other fields": ("openrouter", lambda url: b'{"data": [{"slug": "x"}]}', "another format than expected"),
     "names that are none": ("openrouter", lambda url: b'{"data": [{"id": "x"}]}', "lists only 1 models"),
     "another file": ("metr", lambda url: b"something: else", "lists only 0 models"),
+    "another column": ("epoch", lambda url: table_of_epoch(NOBODIES, "score"), "another format than expected"),
+    "a page and no table": ("epoch", lambda url: b"<html>\n<p>Gone</p>", "another format than expected"),
+    "an empty table": ("epoch", lambda url: table_of_epoch([]), "lists only 0 models"),
 })
 def test_a_ranking_that_has_changed_is_not_misread(source, get, complaint):
     with pytest.raises(ValueError, match=complaint):
@@ -2871,7 +2891,8 @@ def scouted(senate: Senate, **rankings) -> list[str]:
     seen = []
 
     def get(url: str) -> bytes:
-        source = "arena" if "huggingface" in url else "openrouter" if "openrouter" in url else "metr"
+        source = next(name for name, host in (("arena", "huggingface.co"), ("epoch", "epoch.ai"),
+                                              ("openrouter", "openrouter.ai"), ("metr", "metr.org")) if host in url)
         seen.append(source)
         names = rankings.get(source, [f"Nobody {number}" for number in range(10)])
         if isinstance(names, Exception):
@@ -2882,7 +2903,7 @@ def scouted(senate: Senate, **rankings) -> list[str]:
             return json.dumps({"rows": rows[int(re.search(r"offset=(\d+)", url)[1]):]}).encode()
         if source == "openrouter":
             return json.dumps({"data": [{"id": name} for name in names]}).encode()
-        return METR_FILE.encode()
+        return table_of_epoch(reversed(names)) if source == "epoch" else METR_FILE.encode()
 
     senate.chamber.whip._get = get
     return seen
@@ -2894,15 +2915,16 @@ NOBODIES = [f"Nobody {number}" for number in range(20)]
 def test_the_rankings_decide_who_gets_a_seat(make):
     senate = make(seats=3, bench=4)
     seen = scouted(senate, arena=[title("foxtrot"), title("golf"), *NOBODIES, title("alpha")],
+                   epoch=[title("golf"), *NOBODIES, title("delta")],
                    openrouter=[model("golf"), *(f"x/nobody-{n}" for n in range(20)), model("echo")])
     roster = senate.chamber.roster()
     assert senate.seated() == ["golf", "foxtrot", "bravo"], "a new model stands above one that is known as weak"
-    assert [seat.org for seat in roster.bench][-1] == "alpha"
-    assert str(roster.cards[model("golf")].standing) == "Arena 2 of 23, OpenRouter 1 of 22"
-    assert set(seen) == set(roster.rankings) == {"arena", "openrouter", "metr"}
+    assert {seat.org for seat in roster.bench[-2:]} == {"alpha", "delta"}
+    assert str(roster.cards[model("golf")].standing) == "Arena 2 of 23, Epoch AI 1 of 22, OpenRouter 1 of 22"
+    assert set(seen) == set(roster.rankings) == {"arena", "epoch", "openrouter", "metr"}
     listing = cli.roster_json(roster)
     assert {name: ranking["knows"] for name, ranking in listing["rankings"].items()} == {
-        "Arena": 3, "OpenRouter": 2, "METR": 0}
+        "Arena": 3, "Epoch AI": 2, "OpenRouter": 2, "METR": 0}
     seen.clear()
     senate.chamber.roster()
     senate.clock.sleep(48 * 3600)
@@ -2910,11 +2932,31 @@ def test_the_rankings_decide_who_gets_a_seat(make):
     assert seen == [], "until the midterms"
     senate.clock.moment = datetime(2027, 1, 2, tzinfo=timezone.utc)
     senate.ask()
-    assert set(seen) == {"arena", "openrouter", "metr"}
+    assert set(seen) == {"arena", "epoch", "openrouter", "metr"}
+
+
+def test_a_senate_without_epochs_index_reads_it_at_its_next_look(make):
+    """It was founded by an earlier version of this package."""
+    senate = make(seats=2, bench=2)
+    seen = scouted(senate, epoch=[title("delta"), *NOBODIES])
+    senate.ask()
+    senate.ledger._rows("DELETE FROM rankings WHERE source = 'epoch'")
+    seated = senate.seated()
+    seen.clear()
+    assert "Epoch AI 1 of 21" in str(senate.chamber.roster().cards[model("delta")].standing) and "epoch" in seen
+    assert senate.seated() == seated, "nobody loses a seat before the midterms"
+
+
+def test_a_ranking_that_only_a_later_version_knows_does_no_harm(make):
+    """Two versions can use the same ledger, such as the page and the server that an app has started earlier."""
+    senate = make(seats=2)
+    scouted(senate)
+    senate.ledger.cache_ranking("later", NOBODIES, senate.clock.now())
+    assert set(senate.chamber.roster().rankings) == {"arena", "epoch", "openrouter", "metr"}
 
 
 def test_a_ranking_without_weight_is_not_read(make):
-    senate = make(seats=2, metr_weight=0.0, openrouter_weight=0.0)
+    senate = make(seats=2, metr_weight=0.0, openrouter_weight=0.0, epoch_weight=0.0)
     seen = scouted(senate, arena=[title("bravo"), *NOBODIES])
     assert set(senate.chamber.roster().rankings) == {"arena"} and set(seen) == {"arena"}
 

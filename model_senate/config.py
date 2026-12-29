@@ -113,6 +113,7 @@ class ConstitutionConfig:
 
     # The scout: how much each ranking counts. One with weight 0 is not read.
     arena_weight: float = 1.0
+    epoch_weight: float = 1.0
     openrouter_weight: float = 0.5  # it ranks models by use, not by quality
     metr_weight: float = 1.0
 
@@ -180,7 +181,8 @@ class ConstitutionConfig:
         for name in ("model_cache_hours", "senator_timeout_seconds", "leader_timeout_seconds"):
             _require(getattr(self, name) > 0, f"{name}: must be above 0")
         for name in ("ballot_reprompts", "midterm_seats", "pocket_sign_hours", "max_cost_per_1m_tokens",
-                     "vercel_max_cost_per_1m_tokens", "arena_weight", "openrouter_weight", "metr_weight"):
+                     "vercel_max_cost_per_1m_tokens", "arena_weight", "epoch_weight", "openrouter_weight",
+                     "metr_weight"):
             _require(getattr(self, name) >= 0, f"{name}: must not be negative")
         for name in ("model_cache_hours", "pocket_sign_hours", "senator_timeout_seconds", "leader_timeout_seconds",
                      "openrouter_spacing_seconds", "nvidia_spacing_seconds", "vercel_spacing_seconds"):
@@ -194,7 +196,8 @@ class ConstitutionConfig:
 
     @property
     def ranking_weights(self) -> dict[str, float]:
-        return {"arena": self.arena_weight, "openrouter": self.openrouter_weight, "metr": self.metr_weight}
+        return {"arena": self.arena_weight, "epoch": self.epoch_weight, "openrouter": self.openrouter_weight,
+                "metr": self.metr_weight}
 
 
 def _require(condition: object, message: str) -> None:

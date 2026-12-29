@@ -305,7 +305,7 @@ def open_dry_run(config: ConstitutionConfig, db_path: str | Path, scenario: str,
     clock = SimulatedTime(max(start or datetime.now(timezone.utc),
                               *(datetime.fromtimestamp(ledger.booked_until(host), timezone.utc)
                                 for host in config.hosts)), pace)
-    for source in ("arena", OPENROUTER):
+    for source in ("arena", "epoch", OPENROUTER):
         ledger.cache_ranking(source, [*PLANS], clock.now())
     floor = Floor(config, ledger, dict.fromkeys((OpenRouter.KEY, Nvidia.KEY, Vercel.KEY), "scripted"),
                   send=ScriptedNetwork(script), clock=clock.time, sleep=clock.sleep)

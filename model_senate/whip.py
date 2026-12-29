@@ -543,7 +543,7 @@ class Whip:
             progress("The whip looks up which models can be had, and how they rank")
         warnings = self.scout(now) if rank_anew else []
         weights = self.config.ranking_weights
-        rankings = {source: found for source, found in self.ledger.rankings().items() if weights[source]}
+        rankings = {source: found for source, found in self.ledger.rankings().items() if weights.get(source)}
         scout = Scout({source: names for source, (names, _) in rankings.items()}, weights)
         public, fetched_at, warning = self.catalogue(self._router, now, self._router.models, refresh=refresh)
         warnings += [warning] if warning else []

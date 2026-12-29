@@ -1,8 +1,9 @@
 """The scout: ranks the models that could sit, by what others have found out about them.
 
-Three public rankings are read when the first senate is seated, and again at every midterm:
+Four public rankings are read when the first senate is seated, and again at every midterm:
 
 * Arena (arena.ai): people compare two anonymous answers. Its organisation publishes the table on Hugging Face.
+* Epoch AI (epoch.ai/eci): its Capabilities Index puts the results of more than fifty benchmarks on one scale.
 * OpenRouter (openrouter.ai/rankings): how many tokens a model handled in the last week. That is use, not quality, so
   it counts half as much.
 * METR (metr.org/time-horizons): how long a task can be that the model still completes half of the time.
@@ -14,6 +15,8 @@ than good places in two, and a new model that no ranking knows yet stands in the
 
 from __future__ import annotations
 
+import csv
+import io
 import itertools
 import json
 import re
@@ -25,13 +28,15 @@ from typing import Callable, Mapping, Sequence
 
 Get = Callable[[str], bytes]
 
-TITLES = {"arena": "Arena", "openrouter": "OpenRouter", "metr": "METR"}
+TITLES = {"arena": "Arena", "epoch": "Epoch AI", "openrouter": "OpenRouter", "metr": "METR"}
 CREDITS = {"Arena": "arena.ai, data set lmarena-ai/leaderboard-dataset, CC BY 4.0",
+           "Epoch AI": "Epoch Capabilities Index, epoch.ai/eci, CC BY 4.0",
            "OpenRouter": "openrouter.ai/rankings, tokens of the last week",
            "METR": "metr.org/time-horizons, CC BY 4.0"}
 NEUTRAL, NEUTRAL_WEIGHT = 0.5, 1.0
 
 ARENA = "https://datasets-server.huggingface.co/rows"
+EPOCH = "https://epoch.ai/data/eci_scores.csv"
 OPENROUTER = "https://openrouter.ai/api/v1/models?sort=top-weekly"
 METR = "https://metr.org/assets/benchmark_results_1_1.yaml"
 PAGE, PAGES_AT_ONCE = 100, 5  # Hugging Face returns at most 100 rows
@@ -84,7 +89,12 @@ def arena(get: Get) -> list[str]:
                 break
     if [row["rank"] for row in rows] != sorted(row["rank"] for row in rows) or rows[0]["rank"] != 1:
         raise ValueError("the rows are not in the order of the ranks")
-    return [row["model_name"].removeprefix("NVIDIA-") for row in rows]  # whose models carry the lab's name there
+    return [row["model_name"] for row in rows]
+
+
+def epoch(get: Get) -> list[str]:
+    rows = csv.DictReader(io.StringIO(get(EPOCH).decode("utf-8-sig")))
+    return [name for _, name in sorted(((float(row["eci"]), row["Display name"]) for row in rows), reverse=True)]
 
 
 def openrouter(get: Get) -> list[str]:
@@ -101,7 +111,8 @@ def metr(get: Get) -> list[str]:
     return sorted(found, key=found.__getitem__, reverse=True)
 
 
-SOURCES: Mapping[str, Callable[[Get], list[str]]] = {"arena": arena, "openrouter": openrouter, "metr": metr}
+SOURCES: Mapping[str, Callable[[Get], list[str]]] = {
+    "arena": arena, "epoch": epoch, "openrouter": openrouter, "metr": metr}
 
 
 def read(source: str, get: Get) -> list[str]:
@@ -140,8 +151,12 @@ class Ranking:
         return found
 
     def place(self, name: str) -> int | None:
-        """The model's place. If only one side gives the model's size, as in ``nemotron-3.5-super-vl`` and "Nemotron
-        3.5 Super VL 120B A12B", the name without it decides, unless it fits models of several sizes."""
+        """The model's place, by its own name or with its lab's in front, as in "Tencent Hy4" for ``tencent/hy4``."""
+        return self._place(name) or self._place(name.replace("/", " ", 1))
+
+    def _place(self, name: str) -> int | None:
+        """If only one side gives the model's size, as in ``nemotron-3.5-super-vl`` and "Nemotron 3.5 Super VL 120B
+        A12B", the name without it decides, unless it fits models of several sizes."""
         mine, bare = key(name), without_sizes(name)
         if mine in self.places:
             return self.places[mine]
