@@ -602,6 +602,10 @@ class Leader:
         """For people: "ready", perhaps with what they should know, or else what is missing."""
         return self.missing() or "ready"
 
+    def on_plan(self) -> Leader | None:
+        """The same leader for what no ruling needs, which must never be billed. None if it could only be billed."""
+        return self
+
 
 # -------------------------------------------------------------------- ChatGPT
 
@@ -863,7 +867,7 @@ class Gemini(Leader):
 # -------------------------------------------------------------------- Claude
 
 
-class ClaudeCode:
+class ClaudeCode(Leader):
     """Claude on the user's Claude plan: the ``claude`` command of Claude Code, which is an agent like the other two.
 
     It gets no tools, and none of the user's settings, memory, hooks, skills or MCP servers. No variable is passed on
@@ -1056,6 +1060,9 @@ class Claude(Leader):
             return ". Or: ".join(reasons)
         billed = isinstance(self._routes[reasons.index("")], ClaudeAPI)
         return "ready, through ANTHROPIC_API_KEY, which is billed" if billed else "ready"
+
+    def on_plan(self) -> Leader | None:
+        return next((route for route in self._routes if isinstance(route, ClaudeCode)), None)
 
     def complete(self, system: str, user: str, *, court: bool = False) -> Reply:
         why, failure = "", None  # why the login gave no answer, and what to raise if the key gives none either

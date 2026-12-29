@@ -137,16 +137,18 @@ def build_server(senate: Callable[[], Chamber], wait_seconds: float = WAIT_SECON
         return await ruling(sitting, ctx)
 
     @server.tool()
-    async def senate_status(ctx: Context) -> dict[str, Any]:
+    async def senate_status(ctx: Context, past: int = 5) -> dict[str, Any]:
         """Fetch the ruling of the session that consult_senate started, or else show how the senate stands.
 
         While a session is running this waits for its ruling and returns it. If the status is still "in session", call
         it again. Without an open session it returns the Speaker, the senators and their merit, the bills that can
         still be vetoed, the latest rulings, and which providers are ready.
+
+        past: how many of the latest rulings to list, for instance to find one that has turned out wrong.
         """
         if latest is not None and not latest.delivered:
             return await ruling(latest, ctx)
-        standing = await off_loop(lambda: senate().status())
+        standing = await off_loop(lambda: senate().status(past=past))
         if any(session["state"] == "broken off" for session in standing["unfinished_sessions"]):
             standing = {"note": BROKEN_OFF, **standing}
         return standing

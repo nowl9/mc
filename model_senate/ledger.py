@@ -301,6 +301,17 @@ class Veto:
     recalled: bool = False  # whether the bill had been signed already
 
 
+@dataclass(frozen=True)
+class FollowUp:
+    """A question about a ruling, and what one leader has answered. Nobody has voted on that."""
+
+    asked_at: str
+    question: str
+    leader: str
+    model: str
+    answer: str
+
+
 def stamp(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).isoformat(timespec="seconds")
 
@@ -673,7 +684,7 @@ class Ledger:
             author = dict(map(tuple, self._rows("SELECT label, author FROM bills WHERE session_id = ?", (row["id"],))))
             return {**session, "decision": record.get("decision", ""), "warnings": record.get("warnings", []),
                     "recusals": record.get("recusals", []), "docket": record.get("docket"),
-                    "framed_by": record.get("framed_by"),
+                    "framed_by": record.get("framed_by"), "follow_ups": self.follow_ups(row["id"]),
                     "written_by": (record.get("written_by") or {}).get("model"),
                     "floor_vote": [{"author": author[label], "votes": tally.get("votes", tally["first_choices"])[label],
                                     "first_choices": tally["first_choices"][label],
@@ -687,6 +698,27 @@ class Ledger:
             "LEFT JOIN vetoes ON vetoes.bill_id = bills.id "
             "WHERE sessions.id IN (SELECT id FROM sessions ORDER BY id DESC LIMIT ?) OR (? AND status = 'pending') "
             "ORDER BY sessions.id DESC", (limit, pending))]
+
+    def session_of(self, bill_id: int) -> dict[str, Any]:
+        """All that is on record about the session with this ruling: its row, its bills, and ``record`` as it was."""
+        rows = self._rows("SELECT sessions.*, reason AS veto_reason FROM sessions "
+                          "JOIN bills ON session_id = sessions.id LEFT JOIN vetoes ON bill_id = bills.id "
+                          "WHERE bills.id = ? AND status <> 'defeated'", (bill_id,))
+        if not rows:
+            raise LedgerError(f"there is no ruling with the number {bill_id}")
+        bills = self._rows("SELECT author, body, status <> 'defeated' AS won FROM bills WHERE session_id = ?",
+                           (rows[0]["id"],))
+        return {**rows[0], "record": json.loads(rows[0]["record"]), "bills": [dict(bill) for bill in bills]}
+
+    def follow_ups(self, session: int) -> list[dict[str, Any]]:
+        return [dict(row) for row in self._rows("SELECT asked_at, question, leader, model, answer FROM follow_ups "
+                                                "WHERE session_id = ? ORDER BY id", (session,))]
+
+    def add_follow_up(self, session: int, follow_up: FollowUp) -> None:
+        with self._transaction() as db:
+            db.execute("INSERT INTO follow_ups (session_id, asked_at, question, leader, model, answer) VALUES "
+                       "(:session, :asked_at, :question, :leader, :model, :answer)",
+                       {"session": session, **asdict(follow_up)})
 
     def copy_to(self, path: str | os.PathLike[str]) -> None:
         """Write a complete copy, also while somebody works with the ledger."""

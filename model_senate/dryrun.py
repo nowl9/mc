@@ -242,6 +242,9 @@ class ScriptedLeader(Leader):
         return f"{self.name}-scripted"
 
     def complete(self, system: str, user: str, *, court: bool = False) -> Reply:
+        if system == prompts.FOLLOW_UP:  # by now, the scenario is the next session's
+            return Reply("[scripted] It won because its first step can be undone within a day. If yours cannot, the "
+                         "dissent weighs more than it seems.", self.model())
         if self.script.scenario == "recusal" and self.name == self.speaker():
             raise ProviderError("recused", "its provider would have a smaller model answer this question instead")
         return Reply(self.reply(system, user), self.model())

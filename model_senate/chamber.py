@@ -36,7 +36,8 @@ from typing import Any, Callable, Collection, Iterator, Mapping, Protocol, Seque
 
 from . import prompts
 from .config import LEADER_TITLES, LEADERS, ConstitutionConfig, Quarter, SenateError
-from .ledger import Ballot, Bill, Ledger, LedgerError, Midterms, Score, Seat, SessionRecord, Veto, stamp
+from .ledger import (
+    Ballot, Bill, FollowUp, Ledger, LedgerError, Midterms, Score, Seat, SessionRecord, Veto, stamp)
 from .providers import ProviderError, Reply, call_off, clean, one_line
 from .replies import (
     ALONE, LABEL, Docket, Malformed, Opinion, about_refusals, declines, heed, parse_ballot, parse_docket, parse_opinion,
@@ -73,6 +74,7 @@ class Leader(Protocol):
 
     def missing(self) -> str: ...
     def readiness(self) -> str: ...
+    def on_plan(self) -> Leader | None: ...
     def model(self, *, court: bool = False) -> str: ...
     def complete(self, system: str, user: str, *, court: bool = False) -> Reply: ...
 
@@ -1005,6 +1007,60 @@ class Chamber:
         self.ledger.pocket_sign(now, self.window)  # a bill whose window has closed is signed, not pending
         return self.ledger.veto(bill_id, clean(reason), now, late=late)
 
+    def follow_up(self, bill_id: int, question: str, progress: Callable[[str], None] = lambda message: None, *,
+                  today: date | None = None) -> FollowUp:
+        """One leader answers a question about a ruling from the record: the one who wrote it up, or else this quarter's
+        Speaker, or the next. It is that leader's own view. Nothing is voted on, signed, changed or billed by it, and
+        nobody is asked who has recused itself from the matter."""
+        question = clean(question)
+        if not question:
+            raise SenateError("There is no question yet.")
+        session, now = self.ledger.session_of(bill_id), self.now()
+        writer = (session["record"].get("written_by") or {}).get("leader")
+        first = next((name for name in LEADERS if LEADER_TITLES[name] == writer),
+                     self.config.speaker_for(Quarter.of(now)))
+        answer, duty = self._ask_one(first, "answering your question", prompts.FOLLOW_UP, prompts.follow_up(
+            self._told(session), question, today or now.astimezone().date(), f"{self.rng.getrandbits(32):08x}"),
+            progress, {recusal["who"] for recusal in session["record"].get("recusals", ())})
+        follow_up = FollowUp(stamp(now), question, duty.leader, duty.model, answer)
+        ERRAND.get().settle()
+        self.ledger.add_follow_up(session["id"], follow_up)
+        return follow_up
+
+    def _told(self, session: Mapping[str, Any]) -> dict[str, str]:
+        """What a leader gets to read about a session. Only the answer that won is whole: a dozen of them would be too
+        long for some leaders."""
+        long = self.config.max_bill_chars
+        return {"Question": session["question"], "Context": shorten(session["context"], long),
+                "Result": session["ruling"], "Objections to it": session["dissent"],
+                "How it was decided": session["record"].get("decision", ""),
+                "Why the user has rejected it": session["veto_reason"] or "",
+                **{f"Answer of {bill['author']}" + ", which won" * bill["won"]:
+                   bill["body"] if bill["won"] else shorten(bill["body"], long // 4) for bill in session["bills"]},
+                **{f"Opinion of {each['justice']}": each["opinion"]
+                   for each in (session["record"].get("court") or {}).get("opinions", ())},
+                **{f"Further question {number}, answered by {each['leader']}": f"{each['question']}\n\n{each['answer']}"
+                   for number, each in enumerate(self.ledger.follow_ups(session["id"]), 1)}}
+
+    def _ask_one(self, first: str, duty: str, system: str, user: str, progress: Callable[[str], None],
+                 recused: Collection[str]) -> tuple[str, Duty]:
+        """The answer of the first leader who gives one on its plan, beginning with this one."""
+        place, reasons = LEADERS.index(first), []
+        for name in (*LEADERS[place:], *LEADERS[:place]):
+            leader, title = self.leaders[name].on_plan(), LEADER_TITLES[name]
+            missing = ("it has recused itself from this matter" if title in recused else
+                       leader.missing() if leader else "its key would be billed, so that is only used for rulings")
+            if missing:
+                reasons.append(f"{title}: {missing}")
+                continue
+            progress(f"{title} is {duty}")
+            try:
+                reply = leader.complete(system, user)
+                return heed(clean(reply.text), free=True), Duty(title, reply.model)
+            except ProviderError as exc:
+                reasons.append(f"{title}: {exc}")
+        raise SenateError(f"No leader could answer. {'. '.join(reasons)}")
+
     def roster(self, *, refresh: bool = False) -> Roster:
         return self.whip.convene(self.now(), refresh=refresh)
 
@@ -1015,14 +1071,15 @@ class Chamber:
         held, roster = self.whip.hold_midterms(now, again=again)
         return replace(held, warnings=roster.warnings) if held else None
 
-    def status(self, *, ask: bool = False) -> dict[str, Any]:
+    def status(self, *, ask: bool = False, past: int = 5) -> dict[str, Any]:
         """How the senate stands, as plain JSON. Reads the ledger and this machine, and calls no model. With ``ask``,
-        the senators' hosts are asked whether they take the keys."""
+        the senators' hosts are asked whether they take the keys. ``past`` says how many sessions to list."""
         now = self.now()
         self.ledger.pocket_sign(now, self.window)
         quarter, scores, seats = Quarter.of(now), self.ledger.scores(), self.ledger.seats()
         active = merit_order((seat for seat in seats if seat.status == "active"), scores)
-        sessions = [{**session, "question": one_line(session["question"])} for session in self.ledger.recent_sessions()]
+        sessions = [{**session, "question": one_line(session["question"])}
+                    for session in self.ledger.recent_sessions(past)]
         for session in sessions:  # the ruling has it, and the question again would be long
             del session["docket"], session["framed_by"]
         latest, *earlier = sessions or [None]
@@ -1042,7 +1099,7 @@ class Chamber:
                               for bill in self.ledger.pending_bills()],
             "last_session": latest,
             "earlier_sessions": [{name: value for name, value in session.items() if name not in (
-                "ruling", "dissent", "decision", "recusals", "warnings", "written_by", "floor_vote")}
+                "ruling", "dissent", "decision", "recusals", "warnings", "written_by", "floor_vote", "follow_ups")}
                                  for session in earlier],
             "last_midterms": asdict(last) if last else None,
             "midterms_due": self.ledger.midterms_due(quarter) and not self.whip.absent(),

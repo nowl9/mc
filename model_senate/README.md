@@ -114,6 +114,7 @@ export OPENROUTER_API_KEY=...
 python3 -m model_senate.cli ask "Which of these two designs should we build?" --context-file designs.md
 python3 -m model_senate.cli veto 12 "It ignores the budget"
 python3 -m model_senate.cli recall 9 "The part does not fit"
+python3 -m model_senate.cli followup 12 "Does that also hold for a smaller team?"
 python3 -m model_senate.cli status
 python3 -m model_senate.cli roster
 python3 -m model_senate.cli midterms
@@ -223,8 +224,8 @@ themselves from the answers or from the vote than take part, there is no ruling:
 model that has nothing against a question.
 
 **You are the Executive.** A ruling is signed after 24 hours, or by the ruling on your next question. Until then you can
-veto it. If a signed one turns out wrong, even after weeks, you can still recall it. Both settle the merit of everyone
-involved:
+veto it. If a signed one turns out wrong, even after weeks, you can still recall it: press **It turned out wrong**. Both
+settle the merit of everyone involved:
 
 | Event | Merit |
 | --- | --- |
@@ -232,6 +233,13 @@ involved:
 | Its bill is vetoed or recalled | -2, instead of the +1 |
 | It ranked a vetoed bill first, or called it the same answer as its first choice | -2 |
 | It challenged a vetoed bill, or its ballot does not name it at all | +2 |
+
+A veto does not have to leave you without an answer. **Ask again** puts the question back into its field, with your
+reason among the facts.
+
+**You can ask back about a ruling.** One leader answers from the record, in its own name: the one who wrote the ruling
+up, or the next. That is no vote. It changes nothing about the ruling, and signs nothing. A key that is billed is never
+used for it.
 
 ## Who gets a seat
 

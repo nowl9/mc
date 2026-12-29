@@ -31,7 +31,7 @@ from .config import LEADER_TITLES, LEADERS, SenateError, load_constitution
 from .dryrun import IN_TURN
 from .hosts import CLASSES
 from .ledger import Ledger, Score, stamp
-from .providers import die_with_children
+from .providers import die_with_children, one_line
 from .replies import LABEL
 from .scout import CREDITS, key
 from .whip import CREDIT, Roster, host_of, series
@@ -245,7 +245,7 @@ class Setup:
 class Office:
     """Answers the page. Its calls get plain JSON values and return a JSON object, always at once."""
 
-    CALLS = frozenset("state ask stop reply veto midterms demo look use_key connect".split())
+    CALLS = frozenset("state ask stop reply again veto follow_up older midterms demo look use_key connect".split())
     LOOKING = "Looking up the models, and what is ready to use"
 
     def __init__(self, live: Callable[[], Chamber], demo: Callable[[], Chamber], setup: Setup | None = None,
@@ -263,6 +263,7 @@ class Office:
         self._stale = False  # whether it has to be opened again as soon as its session has ended
         self.sitting: Sitting | None = None  # the latest session
         self.task: Task | None = None  # the latest thing that the user has asked for and can stop
+        self._past = PAST_RULINGS  # how many of them the page lists
         self._earlier: Session | None = None  # the chamber's session before the latest question
         self._overtaken: Session | None = None  # the one after which midterms were held
         self.busy = ""  # what a thread is doing now, besides a session
@@ -329,7 +330,7 @@ class Office:
                 raise SenateError("There is no question yet.")
             if missing := chamber.floor.missing():
                 raise SenateError(missing)
-            self._earlier = chamber.session
+            self._earlier, self._past = chamber.session, PAST_RULINGS
             self.sitting = Sitting(lambda: chamber, question, context, is_here=True,
                                    today=date.fromisoformat(today) if today else None,
                                    about=self._about(ticket, "session", chamber))
@@ -348,16 +349,45 @@ class Office:
         if task and task.about["ticket"] == ticket and task.asks:
             task.reply(str(text))
 
-    def veto(self, bill_id: int, reason: str) -> None:
+    def again(self, bill_id: int = 0) -> dict[str, Any]:
+        """A question and its facts, to be asked once more: those of a ruling that the user has rejected, with the
+        reason. Or else the latest one here, as long as it has no ruling, for a tab that was loaded again. This is no
+        part of the view, because the facts can be as long as a book."""
+        if bill_id:
+            old = self._chamber().ledger.session_of(int(bill_id))
+            why = (f"An earlier answer ({one_line(old['ruling'])}) was rejected for this reason: {old['veto_reason']}"
+                   if old["veto_reason"] else "")
+            return {"question": old["question"], "context": "\n\n".join(filter(None, (old["context"], why)))}
+        sitting = self.sitting
+        waits = sitting and not (sitting.outcome and sitting.outcome.ruling)
+        question, context, *_ = sitting.asked if waits else ("", "")
+        return {"question": question, "context": context}
+
+    def follow_up(self, ticket: str, bill_id: int, question: str, today: str = "") -> None:
+        """One leader answers a question about this ruling."""
+        with self._lock:
+            if self._free(ticket):
+                chamber = self._chamber()
+                day = date.fromisoformat(today) if today else None
+                about = self._about(ticket, "follow-up", chamber, int(bill_id))
+                self._begin(Task(lambda task: chamber.follow_up(int(bill_id), str(question), task.report, today=day),
+                                 "Reading the record", about), chamber)
+
+    def older(self) -> None:
+        """List more of the past rulings: one can turn out wrong after months."""
+        self._past += 50
+
+    def veto(self, bill_id: int, reason: str, late: bool = False) -> None:
         """At once: while it waited for a look at the model lists, the next question could sign the ruling, or Colab
-        could end."""
+        could end. ``late`` recalls a ruling that is signed."""
         chamber = self._chamber()
-        veto = chamber.veto(int(bill_id), str(reason))
+        veto = chamber.veto(int(bill_id), str(reason), late=bool(late))
         threading.Thread(target=self._attempt, args=(lambda: self._save(chamber.ledger),), daemon=True).start()
         who = Directory(self.roster)
         moved = [(who.face(change.senator)["name"], change.after - change.before) for change in veto.changes]
         self._work("Counting the merit", lambda: None)
-        self.message = "Your veto is recorded. Merit: " + ", ".join(
+        told = "It is on record that this turned out wrong" if veto.recalled else "Your veto is recorded"
+        self.message = f"{told}. Merit: " + ", ".join(
             f"{name} {'+' if points > 0 else '\u2212'}{abs(points)}" for name, points in moved if points)
 
     def midterms(self, again: bool = False) -> None:
@@ -404,12 +434,13 @@ class Office:
         if self.task and self.task.about["ticket"] == ticket:
             return False
         if self.at_work:
-            raise SenateError("The senate is still in session. Wait for its ruling, or press Stop first.")
+            raise SenateError(f"{'The senate is still in session' if self._deliberating() else 'A leader is at work'}. "
+                              "Wait for the answer, or press Stop first.")
         return True
 
     @staticmethod
-    def _about(ticket: str, kind: str, chamber: Chamber) -> dict[str, Any]:
-        return {"ticket": ticket, "kind": kind, "began": chamber.now()}
+    def _about(ticket: str, kind: str, chamber: Chamber, bill_id: int = 0) -> dict[str, Any]:
+        return {"ticket": ticket, "kind": kind, "bill_id": bill_id, "began": chamber.now()}
 
     def _begin(self, task: Task, chamber: Chamber) -> None:
         self.task, self.problem, self.message = task, "", ""
@@ -536,6 +567,8 @@ class Office:
         if task.error:
             self.problem = task.error
         self._attempt(lambda: self._save(ledger))
+        if not isinstance(task, Sitting):  # the senate stands as before
+            return
         if self._stale:
             self._attempt(self._reopen)
         self._attempt(self._survey)
@@ -561,7 +594,8 @@ class Office:
             "message": self.message,
             "caution": "" if self.is_demo else self.caution,
             "in_session": deliberating, "stage": task.stage if task else "",
-            "task": {**{name: task.about[name] for name in ("ticket", "kind")}, "asks": task.asks} if task else None,
+            "task": {**{name: task.about[name] for name in ("ticket", "kind", "bill_id")}, "asks": task.asks}
+            if task else None,
             "quarter": status["quarter"] if status else "", "next_quarter": status["next_quarter"] if status else "",
             "midterms_due": bool(status and status["midterms_due"]),
             "midterms_held": last["held_at"] if last and last["quarter"] == status["quarter"] else "",
@@ -574,6 +608,7 @@ class Office:
                 "supermajority", "merit_justices", "midterm_seats")} if chamber else {},
             "question_signs": bool(chamber and chamber.config.pocket_sign_on_next_query),
             "rulings": self._rulings(chamber, who, now, plainer) if chamber else [],
+            "older": len(self.rulings) >= self._past,
             "latest": self._latest(sitting, who, plainer), "senate": self._senate(roster, who),
             "session": scene(session, who) if session else None,
             "overtaken": session is not None and session is self._overtaken}
@@ -594,7 +629,7 @@ class Office:
         with contextlib.suppress(SenateError):  # the ledger is busy, so the page keeps what it has
             closing = {bill["id"]: bill["enacted_at"] + chamber.window for bill in chamber.ledger.pending_bills()}
             self.rulings = [ruling(session, closing.get(session["bill_id"]))
-                            for session in chamber.ledger.recent_sessions(PAST_RULINGS, pending=True)]
+                            for session in chamber.ledger.recent_sessions(self._past, pending=True)]
         return self.rulings
 
     @staticmethod

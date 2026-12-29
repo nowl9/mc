@@ -70,6 +70,7 @@
 .ms .now { flex: 1 1 240px; display: flex; gap: 10px; align-items: center; min-height: 2.9em; } .ms .now .clamp { -webkit-line-clamp: 2; } .ms #ms-clock { flex: none; }
 .ms .time { height: 6px; margin: 10px 0 4px; border-radius: 99px; background: color-mix(in srgb, currentColor 18%, transparent); overflow: hidden; }
 .ms .time i { display: block; height: 100%; border-radius: 99px; background: currentColor; }
+.ms .columns form.bar input { flex: 1 1 240px; width: auto; }
 .ms .veto, .ms .veto + form { margin-top: 10px; } .ms .veto input, .ms .veto + form input { background: var(--sheet); }
 @container ms (max-width: 819.9px) { .ms .desk:not(.waiting) { order: 1; } }
 @container ms (min-width: 820px) { .ms .front { grid-template-columns: minmax(0, 1fr) 340px; } .ms .desk { grid-area: 1 / 2; } }
@@ -194,7 +195,7 @@
 </section>
 
 <details class="block" id="ms-more" hidden><summary><b>Bench, rankings and midterms</b></summary><div id="ms-elections"></div></details>
-<section class="block" id="ms-past" hidden><h2>Past rulings</h2><ul class="past" id="ms-past-list"></ul></section>
+<section class="block" id="ms-past" hidden><h2>Past rulings</h2><ul class="past" id="ms-past-list"></ul><button type="button" id="ms-older" style="margin-top:12px" hidden>Show older ones</button></section>
 <details class="block" id="ms-move" hidden><summary><b>Move to Google Colab</b></summary><div id="ms-moving"></div></details>
 </div>
 <script>
@@ -217,6 +218,13 @@ const el = (tag, options, ...children) => {
   return node;
 };
 const button = (title, onclick, options) => el('button', {type: 'button', onclick, ...options}, title);
+/* A button that needs a second click if the first would cost the reader something. */
+const careful = (title, warning, costs, work) => button(title, ({target, detail}) => {
+  if (detail > 1) return;  // a double click is no confirmation
+  const sure = target.dataset.sure || !costs();
+  target.dataset.sure = sure ? '' : 'yes'; target.textContent = sure ? title : warning;
+  if (sure) work();
+});
 
 /* The little Markdown that models use: headings, lists, tables, code, rules, bold and italics. */
 const lines = source => source.split('\n').flatMap((line, at) => at ? [el('br'), line] : line);
@@ -319,6 +327,7 @@ const call = async (...args) => {
 let view = null, version = '', seconds = 0, now = 0, heard = 0, timer = 0, failures = 0, calls = 0, answered = 0;
 let settingUp = null, chosen = '', reading;  // the reader's choices. reading: undefined is the latest ruling, null is none
 let asked = null;  // the question that waits for a ruling
+let wondering = null;  // the ruling about which this tab has asked something, and how many answers it had then
 const drafts = {};  // bill -> the reason for a veto, as far as it is typed. The demo's bills are numbered from 1 as well
 const underway = new Set();
 const take = reply => {
@@ -326,7 +335,9 @@ const take = reply => {
   if (reply.view) {  // what the reader types in or reads stays where it is, whatever comes or goes above it
     const place = node => node === document.body ? {} : node.getBoundingClientRect(), active = document.activeElement;
     const at = [active, $('person')].find(node => place(node).height && place(node).bottom > 0 && place(node).top < innerHeight), before = at && place(at).top;
+    const opened = !view;
     view = reply.view; render(); tick();
+    if (opened) refill();
     const same = at === active && !active.isConnected ? document.activeElement : at;  // a card that is drawn again hands the focus on
     const moved = same && place(same).height ? place(same).top - before : 0;
     if (Math.abs(moved) > 1) scrollBy(0, moved);
@@ -422,7 +433,7 @@ const render = () => {
   reader();
   chamber();
   elections();
-  $('past').hidden = !view.rulings.length;
+  $('past').hidden = !view.rulings.length; $('older').hidden = !view.older;
   draw($('past-list'), view.rulings.map(({id, question, author, status, convened_at}) => ({key: id, question, author, status, convened_at})), each =>
     el('li', null, button([el('span', {class: 'clamp'}, each.question), el('span', {class: 'small dim'}, `${each.author ? each.author.name + ', ' + STATUS[each.status].toLowerCase() : 'No ruling'}, ${when(each.convened_at)}`)],
       () => read(each.key))));
@@ -436,6 +447,16 @@ const first = ({key, asks, by}) => {
   const go = () => reply.value.trim() ? act('reply', key, reply.value) : reply.focus();
   return el('div', {class: 'first', role: 'status'}, el('p', {class: 'small'}, by + ':'), el('h3', null, asks),
     el('div', {class: 'bar', style: 'margin-top:10px'}, reply, button('Go on', go, {class: 'main'}), button('Go on without', () => act('reply', key))));
+};
+
+/* The question and the facts of a ruling, to ask once more. Without one, those that still wait for a ruling: the tab was perhaps loaded again, or is a
+   second one. */
+const refill = async (bill = 0) => {
+  const {question, context} = await call('again', bill);
+  if (bill || !$('question').value) $('question').value = question;
+  if (bill || !$('context').value) $('context').value = context;
+  if ($('context').value) $('context').closest('details').open = true;
+  if (!bill && view.in_session) asked = question;
 };
 
 const link = (title, href, options) => el('a', {href, target: '_blank', rel: 'noopener noreferrer', ...options}, title);
@@ -460,11 +481,11 @@ const moving = ({notebook}) => el('div', null,
 
 /* ---- rulings, and the desk of the Executive */
 const STATUS = {pending: 'Waits for you', signed: 'Signed', vetoed: 'Vetoed', recalled: 'Turned out wrong', unrecorded: 'Not on record', null: 'No ruling'};
-const veto = (bill, title) => {
-  const mine = (view.demo ? 'demo ' : '') + bill.bill_id, draft = drafts[mine], reason = el('input', {placeholder: 'Why? It stays on record.', 'aria-label': 'Your reason', 'data-draft': 'yes',
+const veto = (bill, title, late = false) => {
+  const mine = (view.demo ? 'demo ' : '') + bill.bill_id, draft = drafts[mine], reason = el('input', {placeholder: late ? 'What was wrong? This stays in your own record.' : 'Why? This stays in your own record.', 'aria-label': 'Your reason', 'data-draft': 'yes',
     value: draft, oninput: () => { drafts[mine] = reason.value; }});
-  const form = el('form', {hidden: draft === undefined, class: 'bar', onsubmit: event => { event.preventDefault(); if (reason.value.trim()) act('veto', bill.bill_id, reason.value); else reason.focus(); }},
-    reason, el('button', {class: 'main'}, 'Veto this ruling'), button('Cancel', () => { delete drafts[mine]; reason.value = ''; form.hidden = true; opener.hidden = false; opener.focus(); }));
+  const form = el('form', {hidden: draft === undefined, class: 'bar', onsubmit: event => { event.preventDefault(); if (reason.value.trim()) act('veto', bill.bill_id, reason.value, late); else reason.focus(); }},
+    reason, el('button', {class: 'main'}, late ? 'Mark it as wrong' : 'Veto this ruling'), button('Cancel', () => { delete drafts[mine]; reason.value = ''; form.hidden = true; opener.hidden = false; opener.focus(); }));
   const opener = button(title, () => { drafts[mine] ??= ''; opener.hidden = true; form.hidden = false; reason.focus(); }, {hidden: draft !== undefined});
   return [opener, form];
 };
@@ -497,13 +518,13 @@ const reader = () => {
   const latest = view.latest && {status: view.latest.ruling ? 'unrecorded' : null, ...kept, ...view.latest};
   const ruling = reading === undefined ? latest : reading === null ? null : latest && kept && kept.id === reading ? latest : view.rulings.find(each => each.id === reading);
   $('reader').hidden = !ruling;
-  draw($('reader'), ruling ? [{...ruling, demo: view.demo, author: ruling.author && `${ruling.author.name} from ${ruling.author.lab}`, key: ruling.id || 'latest'}] : [], page);
+  draw($('reader'), ruling ? [{...ruling, demo: view.demo, busy: !!view.task, waits: !!view.task && !!ruling.bill_id && view.task.bill_id === ruling.bill_id, author: ruling.author && `${ruling.author.name} from ${ruling.author.lab}`, key: ruling.id || 'latest'}] : [], page);
   const title = $('reader').querySelector('h2'), whole = $('reader').querySelector('.whole');
   if (whole) whole.hidden = !whole.open && title.scrollHeight <= title.clientHeight + 2;  // the title shows it all
 };
 const page = ruling => {
   const votes = [...ruling.votes].sort((one, two) => two.won - one.won || two.votes - one.votes || two.points - one.points), most = Math.max(1, ...votes.map(seat => seat.votes));
-  const [opener, form] = ruling.veto_until ? veto(ruling, 'Veto this ruling') : [];
+  const [opener, form] = ruling.veto_until ? veto(ruling, 'Veto this ruling') : ruling.status === 'signed' ? veto(ruling, 'It turned out wrong', true) : [];
   const asides = [
     ruling.decision && el('div', null, el('h3', null, 'How it was decided'), el('p', {class: 'small'}, ruling.decision),
       ruling.framed_by && el('details', {class: 'small', style: 'margin-top:8px'}, el('summary', null, 'The question as the senate got it'), el('p', {style: 'white-space:pre-wrap;margin-top:6px'}, lines(ruling.docket.question)),
@@ -526,9 +547,27 @@ const page = ruling => {
     el('div', {class: asides.length ? 'columns' : 'block'},
       el('div', null, ruling.ruling ? text(ruling.ruling) : el('p', null, 'The senate gave no ruling.'),
         ruling.dissent && el('div', {class: 'dissent'}, el('h3', {style: 'margin-bottom:6px'}, 'Minority dissent'), text(ruling.dissent)),
-        ruling.veto_reason && el('p', null, el('b', null, ruling.status === 'recalled' ? 'It turned out wrong: ' : 'You vetoed it: '), ruling.veto_reason),
-        opener && el('div', {class: 'veto'}, opener, form)),
+        ruling.veto_reason && el('div', null, el('p', null, el('b', null, ruling.status === 'recalled' ? 'It turned out wrong: ' : 'You vetoed it: '), ruling.veto_reason),
+          el('div', {class: 'bar', style: 'margin-top:8px'}, careful('Ask again', 'Replace what you have typed above?', () => $('question').value.trim() || $('context').value.trim(),
+            () => { refill(ruling.bill_id); show($('form'), 'start'); $('question').focus({preventScroll: true}); }))),
+        opener && el('div', {class: 'veto'}, opener, form),
+        ruling.bill_id && about(ruling)),
       asides.length > 0 && el('div', null, asides)));
+};
+
+/* What the reader has asked about a ruling, and the field for more. */
+const about = ({bill_id, demo, follow_ups, busy, waits}) => {
+  const mine = 'about ' + (demo ? 'demo ' : '') + bill_id;
+  if (wondering && wondering.mine === mine && follow_ups.length > wondering.had) { delete drafts[mine]; wondering = null; }  // so it is answered
+  const field = el('input', {placeholder: 'Ask about this ruling', 'aria-label': 'Ask about this ruling', 'data-draft': 'yes', value: drafts[mine], oninput: () => { drafts[mine] = field.value; }});
+  return el('div', null, follow_ups.map(each => el('div', {style: 'margin-bottom:16px'}, el('h3', {style: 'margin-bottom:6px'}, each.question), text(each.answer),
+      el('p', {class: 'small dim'}, `${each.leader}’s own view (${each.model}). Nobody has voted on it.`))),
+    el('form', {class: 'bar', onsubmit: event => {
+      event.preventDefault();
+      if (!field.value.trim()) { field.focus(); return; }
+      wondering = {mine, had: follow_ups.length};
+      act('follow_up', ticket(), bill_id, field.value, today());
+    }}, field, el('button', {disabled: busy}, waits ? 'Is answering …' : 'Ask')));
 };
 
 /* ---- who is who */
@@ -638,12 +677,7 @@ const elections = () => {
   draw($('elections'), [{key: 'elections', next, due, held, few, candidates, rankings, warnings, bench}], () => el('div', null,
     el('p', {style: 'margin:12px 0;max-width:70ch'}, 'In the midterms, ' + (few ? `the ${few === 1 ? 'senator with the least merit loses its seat' : word(few) + ' senators with the least merit lose their seats'} to the best models on the bench. The` : 'the') + ' rankings and the model lists are read again, so that new models move up, and a lab’s seat passes to its better new model. '
       + (due ? 'This quarter’s are due: your next question holds them.' : (held ? `This quarter’s were held on ${when(held)}. ` : '') + `They come with the first question after ${when(next)}.`)),
-    button(title, ({target, detail}) => {
-      if (detail > 1) return;  // a double click is no confirmation
-      const sure = target.dataset.sure;
-      target.dataset.sure = sure ? '' : 'yes'; target.textContent = sure ? title : 'Yes, hold them now';
-      if (sure) { act('midterms', !!held); show($('when').parentNode, 'nearest'); }  // which tells how far they are. The result appears below it
-    }),
+    careful(title, 'Yes, hold them now', () => true, () => { act('midterms', !!held); show($('when').parentNode, 'nearest'); }),  // which tells how far they are. The result appears below it
     el('h3', {class: 'block'}, 'On the bench, in the order in which they are called'),
     bench.length ? roll(bench.slice(0, 10)) : el('p', null, 'Nobody.'),
     bench.length > 10 && el('details', {class: 'small', style: 'margin-top:10px'}, el('summary', null, `Show the other ${bench.length - 10}`), roll(bench.slice(10))),
@@ -654,6 +688,8 @@ const elections = () => {
 };
 
 /* ---- what the reader does */
+const ticket = () => Date.now() + '-' + Math.random();
+const today = () => { const day = new Date(); return [day.getFullYear(), day.getMonth() + 1, day.getDate()].map(part => String(part).padStart(2, '0')).join('-'); };
 $('form').addEventListener('submit', event => {
   event.preventDefault();
   if ($('ask').disabled) return;  // Ctrl+Enter gets here all the same
@@ -661,13 +697,13 @@ $('form').addEventListener('submit', event => {
   asked = $('question').value;
   $('ask').disabled = true; version = '';  // until the next answer is drawn, so that a double click asks once
   reading = undefined; chosen = '';
-  const day = new Date(), today = [day.getFullYear(), day.getMonth() + 1, day.getDate()].map(part => String(part).padStart(2, '0')).join('-');
-  act('ask', Date.now() + '-' + Math.random(), $('question').value, $('context').value, today);
+  act('ask', ticket(), $('question').value, $('context').value, today());
 });
 $('question').addEventListener('keydown', event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) $('form').requestSubmit(); });
 $('demo').addEventListener('click', () => { settingUp = null; reading = undefined; chosen = ''; act('demo', !view.demo); });
 $('setup-button').addEventListener('click', () => { settingUp = $('setup').hidden; render(); });
 $('look').addEventListener('click', () => act('look'));
+$('older').addEventListener('click', () => act('older'));
 $('stop').addEventListener('click', () => { if (view.task) act('stop', view.task.ticket); });
 /* What is copied leaves the colours of this page behind, or it would be a dark patch in a mail. Code, items of a list and cells of a table take along
    what is around them. A single item or cell does not, or a word out of it would arrive as a list. */

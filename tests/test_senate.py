@@ -71,7 +71,7 @@ Q4 = datetime(2026, 12, 24, 12, tzinfo=timezone.utc)  # ChatGPT is the Speaker
 HOUR = timedelta(hours=1)
 FAMILIES = "alpha bravo charlie delta echo foxtrot golf hotel india juliet".split()
 STAGES = {"frame": prompts.FRAME, "propose": prompts.PROPOSE, "vote": prompts.VOTE, "review": prompts.REVIEW,
-          "write_up": prompts.WRITE_UP}
+          "write_up": prompts.WRITE_UP, "follow_up": prompts.FOLLOW_UP}
 FENCED = re.compile(r"^===== (?P<title>[^\[\n]+) \[(?P<key>\w+)\] =====\n(?P<body>.*?)\n===== end of (?P=title) "
                     r"\[(?P=key)\] =====$", re.MULTILINE | re.DOTALL)
 
@@ -247,6 +247,9 @@ class Senate:
         dissent = [body for name, body in texts if name in (prompts.MINORITY_OPINIONS, prompts.OBJECTIONS)]
         return (f"## Majority Ruling\n\n[{call.who}] " + " ".join(ruling)
                 + f"\n\n## Minority Dissent\n\n[{call.who}] " + (" ".join(dissent) or "None recorded."))
+
+    def follow_up(self, call: Call) -> str:
+        return f"THE VIEW OF {call.who}"
 
     # ---- what a test does and sees
 
@@ -890,7 +893,7 @@ def test_calls_start_at_least_three_and_a_half_seconds_apart(make):
     senate.challenges["golf"] = "{delta}: its total is wrong"
     senate.ask()
     starts = [call.at for call in senate.calls if call.who not in LEADERS]
-    assert len(starts) == 20 and {call.stage for call in senate.calls} == set(STAGES)
+    assert len(starts) == 20 and {call.stage for call in senate.calls} == {*STAGES} - {"follow_up"}
     assert min(later - earlier for earlier, later in pairwise(starts)) >= 3.5 - 1e-6
     assert max(sum(start <= other < start + 60 for other in starts) for start in starts) <= 18
 
@@ -6902,7 +6905,7 @@ def test_the_mcp_tools(make):
             assert {name: list(schema.get("properties", {})) for name, schema in tools.items()} == {
                 "consult_senate": ["question", "context", "ask_first"],
                 "veto_bill": ["bill_id", "reason", "turned_out_wrong"],
-                "senate_status": [], "run_midterms": []}
+                "senate_status": ["past"], "run_midterms": []}
             assert tools["consult_senate"]["required"] == ["question"]
             veto_tool = next(tool.description for tool in listed if tool.name == "veto_bill")
             assert "Call it only after they have told you to veto this bill" in veto_tool
@@ -7313,6 +7316,13 @@ def test_a_dry_run_asks_back_before_the_challenge(tmp_path):
         assert asked == ["In how many weeks must it be done?"] * (scenario == "challenge"), scenario
 
 
+def test_in_a_dry_run_the_speaker_answers_a_question_about_every_ruling(tmp_path):
+    """Whatever the next session has in store for it."""
+    senate = dryrun.open_dry_run(CONFIG, tmp_path / "dry.db", dryrun.IN_TURN, datetime(2027, 2, 1, tzinfo=timezone.utc))
+    bills = [senate.consult("What now?").bill_id for _ in range(2)]
+    assert [senate.follow_up(bill, "Why?").leader for bill in bills] == ["ChatGPT"] * 2
+
+
 def test_a_dry_run_shows_the_ban_on_voting_for_oneself(tmp_path):
     senate, progress = dryrun.open_dry_run(CONFIG, tmp_path / "dry.db", "consensus"), []
     outcome = senate.consult("What now?", "", progress.append)
@@ -7404,6 +7414,13 @@ def test_every_command(capsys, tmp_path):
     assert code == 0 and f"Bill {other} is recalled: It was wrong" in output and "wrote the bill" in output
     code, output, _ = run_cli(capsys, *db, "status")
     assert code == 0 and f"bill {other}, recalled" in output
+    code, output, progress = run_cli(capsys, *db, "followup", str(other), "Why?")
+    assert code == 0 and "This is ChatGPT's own view (chatgpt-scripted). Nobody has voted on it." in output
+    assert "ChatGPT is answering your question ..." in progress
+    code, output, _ = run_cli(capsys, *db, "followup", str(other), "And why not?", "--json")
+    assert [*json.loads(output)] == ["asked_at", "question", "leader", "model", "answer"]
+    code, _, errors = run_cli(capsys, *db, "followup", "99", "Why?")
+    assert code == 1 and "there is no ruling with the number 99" in errors
     code, output, _ = run_cli(capsys, *db, "midterms")
     assert code == 0 and "gained it" in output
     code, output, _ = run_cli(capsys, *db, "midterms")
@@ -7771,6 +7788,10 @@ def test_the_options_of_single_commands(capsys, monkeypatch, make):
     monkeypatch.setattr(sys, "stdin", io.StringIO("FROM A PIPE"))
     run_cli(capsys, "ask", "What now?", "--context-file", "-")
     assert "FROM A PIPE" in senate.calls[0].user
+    for _ in range(8):
+        senate.ask()
+    for argv, listed in ((["status"], 5), (["status", "--past", "7"], 7), (["status", "--past", "50"], 9)):
+        assert run_cli(capsys, *argv)[1].partition("Latest sessions")[2].count(" UTC  floor  bill ") == listed
 
 
 def test_ctrl_c_is_not_a_crash(capsys, monkeypatch):
@@ -8753,7 +8774,7 @@ def test_a_seat_that_is_empty_by_recusal_looks_empty():
 # A stand-in for a browser: just enough of one to run the page's script in Node. Python's answers come from a file, one
 # for each call, and the last one again and again. The steps of a test see the names that are defined here.
 BROWSER = r"""
-const fs = require('fs'), [,, file, answers, stepsFile, where] = process.argv;
+const fs = require('fs'), [,, file, answers, stepsFile, where, waiting] = process.argv;
 const source = fs.readFileSync(file, 'utf8'), replies = JSON.parse(fs.readFileSync(answers, 'utf8')), [first] = replies;
 const sent = [], timers = [], byId = {}, out = {};
 let broken = false;
@@ -8831,8 +8852,11 @@ Object.assign(global, {
     body: root, title: '', activeElement: root, querySelectorAll: selector => root.querySelectorAll(selector)},
 });
 const answer = args => {
+  const [name, bill] = args;
+  if (name === 'again' && !bill) return JSON.parse(waiting);  // what the page asks for when it is loaded
   sent.push(args);
   if (broken) throw new Error('no connection');
+  if (name === 'again') return {question: 'THE OLD QUESTION', context: 'THE OLD FACTS'};
   return replies.length > 1 ? replies.shift() : replies[0];
 };
 global.fetch = async (path, {headers, body}) => {
@@ -8876,11 +8900,12 @@ def browser(tmp_path):
     if not NODE:
         pytest.skip("needs Node.js")
 
-    def run(steps: str, *replies: dict, where: str = "") -> dict:
+    def run(steps: str, *replies: dict, where: str = "", waiting: dict | None = None) -> dict:
         for name, text in (("browser.js", BROWSER), ("answers.json", json.dumps(replies)), ("steps.js", steps)):
             (tmp_path / name).write_text(text, "utf-8")
         files = (tmp_path / "browser.js", page.HTML, tmp_path / "answers.json", tmp_path / "steps.js")
-        done = subprocess.run([NODE, *map(str, files), where], capture_output=True, text=True, timeout=60)
+        waits = json.dumps(waiting or {"question": "", "context": ""})
+        done = subprocess.run([NODE, *map(str, files), where, waits], capture_output=True, text=True, timeout=60)
         assert done.returncode == 0, done.stderr
         return json.loads(done.stdout)
 
@@ -9713,7 +9738,7 @@ def test_a_double_click_and_a_lost_call_do_no_harm(make, browser):
         broken = true; await poll(); out.once = byId.notices.textContent; broken = false;
         out.sent = sent.filter(([name]) => name !== 'state');
     """, shown.office.call("state"))
-    assert out == {"once": "", "sent": [["veto", bill, "No"], ["look"], ["look"]]}
+    assert out == {"once": "", "sent": [["veto", bill, "No", False], ["look"], ["look"]]}
 
 
 def test_what_changes_on_the_page_takes_nothing_from_the_reader(make, browser):
@@ -10239,7 +10264,7 @@ def test_the_senate_waits_for_the_users_reply(make):
     senate.asks_first, spent = BUDGET, len(senate.requests)
     shown.call("ask", "two", "TWO", "FACTS")
     until(lambda: shown.state()["task"]["asks"])
-    assert shown.view["task"] == {"ticket": "two", "kind": "session", "asks": BUDGET} and shown.view["in_session"]
+    assert shown.view["task"] == {"ticket": "two", "kind": "session", "bill_id": 0, "asks": BUDGET}
     assert shown.view["stage"] == "ChatGPT has a question for you" and shown.desk == [first]
     assert not any(url.endswith("/chat/completions") for _, url in senate.requests[spent:]), "no free request is spent"
     shown.call("reply", "a tab that lags behind", "NO")
@@ -10430,6 +10455,222 @@ def test_nobody_is_asked_without_a_terminal(tmp_path, stdin):
     done = subprocess.run([sys.executable, "-B", tmp_path / "ask.py"], capture_output=True, text=True, timeout=60,
                           **stdin)
     assert done.returncode == 0 and f"ChatGPT would have liked to know: {BUDGET}" in done.stderr
+
+
+# ------------------------------------------------------------------------------------------ after the ruling
+
+
+def test_a_question_about_a_ruling(make):
+    senate = make(seats=3, workers=8)
+    senate.challenges["charlie"] = "{alpha}: it adds up wrongly"
+    shown = Page(senate)
+    bill = shown.ask("ONE")["latest"]["bill_id"]
+    (gate, begun), requests = hold(senate, "follow_up"), len(senate.requests)
+    shown.call("follow_up", "why", bill, "WHY NOT BRAVO?", "2027-01-03")
+    until(lambda: begun)
+    assert shown.state()["task"] == {"ticket": "why", "kind": "follow-up", "bill_id": bill, "asks": ""}
+    assert (shown.view["stage"], shown.view["in_session"]) == ("ChatGPT is answering your question", False)
+    for call in (("ask", "two", "TWO"), ("follow_up", "more", bill, "AND?"), ("demo", True)):
+        assert shown.call(*call)["problem"] == "A leader is at work. Wait for the answer, or press Stop first."
+    gate.set()
+    until(lambda: shown.concluded == 2)
+    said, = shown.state()["rulings"][0]["follow_ups"]
+    assert (said["question"], said["answer"], said["leader"], said["model"]) == (
+        "WHY NOT BRAVO?", "THE VIEW OF chatgpt", "ChatGPT", "chatgpt-routine")
+    assert shown.desk == [bill] and set(senate.merit().values()) == {0}, "nothing is signed, and nobody gains or loses"
+    assert len(senate.requests) == requests, "nor does the page look at everything again"
+    told = senate.calls[-1].user
+    for part in ("ONE", "Plan A", f"Answer of {model('bravo')} [", f"Answer of {model('alpha')}, which won [", "Plan C",
+                 "OPINION OF claude", "it adds up wrongly", "WHY NOT BRAVO?", "Today is Sunday, 3 January 2027."):
+        assert part in told, part
+    shown.call("follow_up", "more", bill, "AND CHARLIE?")
+    until(lambda: shown.concluded == 3)
+    assert "WHY NOT BRAVO?\n\nTHE VIEW OF chatgpt" in senate.calls[-1].user, "it knows what has been said before"
+
+
+def test_who_answers_a_question_about_a_ruling(make):
+    senate = make(seats=3)
+    senate.missing["chatgpt"] = "no login"
+    bill = senate.ask().bill_id
+    senate.missing.clear()
+    senate.calls.clear()
+    assert senate.chamber.follow_up(bill, "WHY?").leader == "Claude", "whoever has written the ruling"
+    senate.raw["claude", "follow_up"] = [NO]
+    assert senate.chamber.follow_up(bill, "WHY?").leader == "Gemini"
+    senate.missing = dict.fromkeys(LEADERS, "no login")
+    with pytest.raises(SenateError, match="No leader could answer. Claude: no login. Gemini: no login. ChatGPT: no"):
+        senate.chamber.follow_up(bill, "WHY?")
+    assert senate.asked("follow_up") == ["claude", "claude", "gemini"]
+    senate.missing.clear()
+    senate.give_merit(alpha=1)  # a session of an older ledger, which does not tell who wrote it up
+    old = senate.ledger._rows("SELECT max(id) FROM bills")[0][0]
+    assert senate.chamber.follow_up(old, "WHY?").leader == "ChatGPT", "this quarter's Speaker"
+
+
+def test_nobody_presses_a_leader_who_has_recused_itself(make):
+    senate = make(seats=3)
+    senate.raw["chatgpt", "frame"] = [NO]
+    bill = senate.ask().bill_id
+    assert senate.chamber.follow_up(bill, "WHY?").leader == "Claude"
+    senate.missing = {"claude": "no login", "gemini": "no login"}
+    with pytest.raises(SenateError, match="ChatGPT: it has recused itself from this matter"):
+        senate.chamber.follow_up(bill, "WHY?")
+    assert senate.asked("follow_up") == ["claude"]
+
+
+@cases("route, key, plan", {"both": ("auto", KEY, "ClaudeCode"), "a key alone": ("api", KEY, None),
+                            "a login": ("login", "", "ClaudeCode")})
+def test_what_no_ruling_needs_is_never_billed(make, route, key, plan):
+    claude = Claude(ConstitutionConfig(claude_route=route), key).on_plan()
+    assert (type(claude).__name__ if claude else None) == plan
+    senate = make(seats=3)
+    bill = senate.ask().bill_id
+    senate.chamber.leaders = {**senate.chamber.leaders, "claude": SimpleNamespace(on_plan=lambda: None)}
+    senate.missing = dict.fromkeys(LEADERS, "no login")
+    with pytest.raises(SenateError, match="Claude: its key would be billed, so that is only used for rulings"):
+        senate.chamber.follow_up(bill, "WHY?")
+
+
+def test_a_question_about_nothing(make):
+    senate = make(seats=3)
+    bill = senate.ask().bill_id
+    defeated = next(number for number in range(1, 4) if number != bill)
+    for number, question, complaint in ((99, "WHY?", "no ruling with the number 99"), (bill, " ", "no question yet"),
+                                        (defeated, "WHY?", f"no ruling with the number {defeated}")):
+        with pytest.raises(SenateError, match=complaint):
+            senate.chamber.follow_up(number, question)
+    assert senate.asked("follow_up") == []
+
+
+def test_what_is_long_is_cut_for_a_question_about_a_ruling(make):
+    """Some leaders take no more than 180,000 bytes, and a dozen answers can have as many."""
+    senate = make(seats=3, max_bill_chars=1000)
+    senate.raw = {(name, "propose"): [f"Plan {name[0].upper()}. " + "word " * 180] for name in FAMILIES[:3]}
+    bill = senate.ask(context="FACT " * 400).bill_id
+    senate.chamber.follow_up(bill, "WHY?")
+    told = senate.calls[-1].user
+    assert 180 * 2 < told.count("word ") < 180 * 2 + 50 * 2, "the ruling and the answer that won are whole"
+    assert "[cut: the bill goes on for another" in told and told.count("FACT ") == 200
+
+
+def test_a_question_about_a_ruling_can_be_stopped(make):
+    senate = make(seats=3, workers=8)
+    shown = Page(senate)
+    bill = shown.ask()["latest"]["bill_id"]
+    gate, begun = hold(senate, "follow_up")
+    shown.call("follow_up", "why", bill, "WHY?")
+    until(lambda: begun)
+    view = shown.call("stop", "why")
+    assert view["task"] is None and view["latest"]["ruling"] and view["session"], "the ruling stays where it is"
+    gate.set()
+    time.sleep(0.2)
+    assert shown.state()["rulings"][0]["follow_ups"] == [] and shown.view["problem"] == ""
+
+
+def test_a_question_that_is_asked_once_more(make):
+    senate = make(seats=3)
+    shown = Page(senate)
+    shown.call("ask", "one", "ONE", "FACTS")
+    until(lambda: shown.concluded == 1)
+    bill = shown.state()["latest"]["bill_id"]
+    assert shown.office.call("again") == {"question": "", "context": ""}, "it has its ruling"
+    shown.veto(bill, "It ignores the budget")
+    why = f"An earlier answer ([chatgpt] Plan A. Signed: {model('alpha')}, known as Alpha 120B.) was rejected"
+    assert shown.office.call("again", bill) == {
+        "question": "ONE", "context": f"FACTS\n\n{why} for this reason: It ignores the budget"}
+    with shown.in_session(senate, "TWO"):
+        assert shown.office.call("again") == {"question": "TWO", "context": ""}, "for a tab that is loaded again"
+        shown.call("stop", shown.view["task"]["ticket"])
+    assert shown.office.call("again")["question"] == "TWO", "also after it was stopped"
+
+
+def test_an_old_ruling_can_be_recalled_from_the_page(make):
+    senate = make(seats=3)
+    shown = Page(senate)
+    bill = shown.ask("AN OLD QUESTION")["latest"]["bill_id"]
+    assert not shown.view["older"]
+    for number in range(page.PAST_RULINGS + 3):
+        shown.ask(f"QUESTION {number}")
+    assert shown.view["older"] and bill not in [each["bill_id"] for each in shown.view["rulings"]]
+    assert bill in [each["bill_id"] for each in shown.call("older")["rulings"]] and not shown.state()["older"]
+    assert "you can still recall it" in shown.call("veto", bill, "It was wrong")["problem"]
+    view = shown.call("veto", bill, "It was wrong", True)
+    assert view["message"].startswith("It is on record that this turned out wrong. Merit: Alpha 120B \u22123, ")
+    assert view["rulings"][-1]["status"] == "recalled"
+    assert len(shown.ask("THE NEXT ONE")["rulings"]) == page.PAST_RULINGS, "the longer list is not sent for ever"
+
+
+def test_the_field_below_a_ruling(make, browser):
+    """What is typed there stays until it is answered."""
+    senate = make(seats=3)
+    shown = Page(senate)
+    bill = shown.ask()["latest"]["bill_id"]
+    before = shown.office.call("state")
+    gate, begun = hold(senate, "follow_up")
+    shown.call("follow_up", "why", bill, "WHY?")
+    until(lambda: begun)
+    during = shown.office.call("state")
+    gate.set()
+    until(lambda: shown.concluded == 2)
+    out = browser("""
+        const form = () => byId.reader.find(each => each.tag === 'form').slice(-1)[0];
+        const field = () => form().querySelector('input'), button = () => form().querySelector('button');
+        await submit(form()); out.nothing = sent.length;
+        type(field(), 'WHY?'); await submit(form());
+        out.during = [field().value, form().textContent, button().disabled, byId.stop.hidden];
+        await poll();
+        const told = byId.reader.textContent.includes('WHY?THE VIEW OF chatgpt');
+        out.after = [field().value || '', form().textContent, told];
+        const [name, , about, question, today] = sent.find(([name]) => name === 'follow_up');
+        out.sent = [name, about, question, /^\\d{4}-\\d\\d-\\d\\d$/.test(today)];
+    """, before, during, during, shown.office.call("state"))
+    assert out["nothing"] == 1 and out["sent"] == ["follow_up", bill, "WHY?", True]
+    assert out["during"] == ["WHY?", "Is answering \u2026", True, False] and out["after"] == ["", "Ask", True]
+
+
+def test_a_reason_survives_the_end_of_the_window(make, browser):
+    """The veto comes too late, but what is typed is good for a recall."""
+    senate = make(seats=3)
+    shown = Page(senate)
+    bill = shown.ask()["latest"]["bill_id"]
+    before = shown.office.call("state")
+    senate.clock.moment += 25 * HOUR
+    out = browser("""
+        await click(named(byId.reader, 'button', 'Veto this ruling'));
+        type(byId.reader.querySelector('[data-draft]'), 'It is wrong');
+        await poll();
+        const form = byId.reader.find(each => each.tag === 'form')[0];
+        Object.assign(out, {typed: form.querySelector('input').value, open: !form.hidden, text: form.textContent});
+        await submit(form);
+        out.sent = sent.find(([name]) => name === 'veto');
+    """, before, shown.office.call("state"))
+    assert out == {"typed": "It is wrong", "open": True, "text": "Mark it as wrongCancel",
+                   "sent": ["veto", bill, "It is wrong", True]}
+
+
+def test_ask_again_takes_nothing_from_the_reader(make, browser):
+    shown = Page(make(seats=3))
+    shown.veto(shown.ask()["latest"]["bill_id"], "It is wrong")
+    out = browser("""
+        type(byId.question, 'A NEW ONE');
+        await click(named(byId.reader, 'button', 'Ask again')); out.first = byId.question.value;
+        await click(named(byId.reader, 'button', 'Replace what you have typed'));
+        Object.assign(out, {second: [byId.question.value, byId.context.value, facts.open]});
+        out.title = named(byId.reader, 'button', 'Ask again').textContent;
+    """, shown.office.call("state"))
+    assert out == {"first": "A NEW ONE", "second": ["THE OLD QUESTION", "THE OLD FACTS", True], "title": "Ask again"}
+
+
+def test_a_tab_that_is_loaded_again_knows_the_question(make, browser):
+    senate = make(seats=3)
+    shown = Page(senate)
+    with shown.in_session(senate, "WHY?"):
+        during = shown.office.call("state")
+    out = browser("""
+        out.filled = [byId.question.value, byId.context.value, facts.open];
+        await poll(); out.after = byId.question.value;
+    """, during, shown.office.call("state"), waiting={"question": "WHY?", "context": "FACTS"})
+    assert out == {"filled": ["WHY?", "FACTS", True], "after": ""}, "and it leaves the field with its ruling"
 
 
 # ------------------------------------------------------------------------------------------ Google Colab
@@ -10790,6 +11031,32 @@ def test_a_veto_reaches_the_drive_before_the_page_looks_at_everything(google, mo
     until(lambda: kept() == "vetoed")
     gate.set()
     until(lambda: not office.busy)
+
+
+def test_an_answer_about_a_ruling_reaches_the_drive(google):
+    """And another run of the cell does not cut it off: the ledger would change under it."""
+    office = google.start()
+    senate = Senate(google.work, seats=3, start=datetime.now(timezone.utc))
+    office._open[False], office.chamber = lambda: senate.chamber, senate.chamber
+    bill = senate.ask().bill_id
+    gate, begun = hold(senate, "follow_up")
+    office.call("follow_up", "why", bill, "WHY?")
+    until(lambda: begun)
+    assert google.start(keep_in_drive=True) is office and "run the cell again" in office.message
+    gate.set()
+    until(lambda: not office.at_work)
+    office = google.start(keep_in_drive=True)
+    office.chamber = senate.chamber = Senate(google.work, seats=3, start=datetime.now(timezone.utc)).chamber
+
+    def kept() -> list[str]:
+        copy = shutil.copyfile(google.kept, google.kept.with_name("a copy to read"))
+        with contextlib.closing(Ledger(copy)) as ledger:
+            return [each["question"] for each in ledger.recent_sessions()[0]["follow_ups"]]
+
+    office.chamber.leaders = {name: ScriptedLeader(name, senate) for name in LEADERS}
+    office.call("follow_up", "more", bill, "AND?")
+    until(lambda: not office.at_work)
+    until(lambda: google.kept.exists() and kept() == ["WHY?", "AND?"])
 
 
 def test_a_copy_that_breaks_off_leaves_the_last_one_whole(google, monkeypatch):

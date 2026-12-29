@@ -3,6 +3,7 @@
     python3 -m model_senate.cli ask "Which of these two designs should we build?" --context-file designs.md
     python3 -m model_senate.cli veto 12 "It ignores the budget"
     python3 -m model_senate.cli recall 12 "It turned out wrong: the budget was cut"
+    python3 -m model_senate.cli followup 12 "Does that also hold for a smaller team?"
     python3 -m model_senate.cli status | roster | midterms
 
 Add ``--dry-run`` to any of them to see the procedure with scripted models.
@@ -282,8 +283,12 @@ def execute(options: argparse.Namespace) -> tuple[dict[str, Any], str, int]:
     if options.command in ("veto", "recall"):
         result = asdict(chamber.veto(options.bill_id, options.reason, late=options.command == "recall"))
         return result, veto_text(result), 0
+    if options.command == "followup":
+        result = asdict(chamber.follow_up(options.bill_id, options.question, lambda message: tell(f"{message} ...")))
+        return result, (f"{result['answer']}\n\nThis is {result['leader']}'s own view ({result['model']}). Nobody has "
+                        "voted on it."), 0
     if options.command == "status":
-        result = chamber.status(ask=True)
+        result = chamber.status(ask=True, past=options.past)
         return result, status_text(result), 0
     if options.command == "roster":
         result = roster_json(chamber.roster(refresh=options.refresh))
@@ -317,7 +322,11 @@ def build_parser() -> argparse.ArgumentParser:
         veto = command(name, help)
         veto.add_argument("bill_id", type=int, metavar="BILL")
         veto.add_argument("reason", metavar="REASON")
-    command("status", "show the merit of the senators, open bills, latest sessions, and what is ready to use")
+    followup = command("followup", "ask one leader about a ruling. It answers from the record, without a vote")
+    followup.add_argument("bill_id", type=int, metavar="BILL")
+    followup.add_argument("question", metavar="QUESTION")
+    status = command("status", "show the merit of the senators, open bills, latest sessions, and what is ready to use")
+    status.add_argument("--past", type=int, default=5, metavar="N", help="how many sessions to list (default: 5)")
     roster = command("roster", "show who is seated, who is on the bench, and who may not sit")
     roster.add_argument("--refresh", action="store_true",
                         help="fetch the model lists and the rankings even if the copies are fresh")
