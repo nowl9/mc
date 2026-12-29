@@ -506,7 +506,7 @@ const host = address => { try { return new URL(address).hostname.replace(/^www\.
 const sources = ({by, text, failed}) => {
   const found = [...new Set((text.match(/https?:\/\/(?:[^\s<>"()[\]]|\([^\s<>"()]*\))+/g) || []).map(each => each.replace(/[.,:;!?'*_]+$/, '')))].filter(host);
   return failed ? el('span', null, linked(failed)) : el('span', text ? null : {class: 'dim'},
-    text ? 'Check the notes and delete what is wrong, because every model will rely on them.' : `${by} searches the web for your question and gets the facts that you have written here, too. What it finds comes into this field, and you check it before you ask.`,
+    text ? 'Check the notes and delete what is wrong, because every model will rely on them.' : `${by}, or the next leader if that one finds nothing, searches the web for your question and gets the facts that you have written here, too. What it finds comes into this field, and you check it before you ask.`,
     found.length > 0 && [' Sources: ', found.map((address, at) => [at > 0 && ', ', link(host(address), address)])]);
 };
 

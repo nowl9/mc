@@ -998,14 +998,13 @@ class ClaudeCode(Leader):
 
     @staticmethod
     def _found(output: str) -> bool:
-        """Whether a search, its only tool, has brought an address. One that was denied or has failed leaves its call
-        there, too, with an error in the place of the result, or a result that only says "Web search error". The first
-        line of a result repeats the query, which can hold an address, too."""
+        """Whether a search, its only tool, has brought links. Its text for the model is no proof, because an address in
+        there can come from the query or from an error. So this reads the list that the documentation of the Agent SDK
+        calls WebSearchOutput. Between the links, that list can hold remarks, such as "Web search error"."""
         for line in output.split("\n"):
-            with contextlib.suppress(AttributeError, KeyError, TypeError, ValueError):  # it is no message with parts
-                if any(part["type"] == "tool_result" and not part.get("is_error")
-                       and "://" in str(part["content"]).replace("\\n", "\n").split("\n", 1)[-1]
-                       for part in json.loads(line)["message"]["content"]):
+            with contextlib.suppress(KeyError, TypeError, ValueError):  # it is no result of a search
+                if any(isinstance(found, dict) and found["content"]
+                       for found in json.loads(line)["tool_use_result"]["results"]):
                     return True
         return False
 

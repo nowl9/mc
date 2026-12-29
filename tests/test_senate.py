@@ -4619,6 +4619,7 @@ RULED = "\n\n## Majority Ruling\n\nYES\n\n## Minority Dissent\n\nNO"
         (False, "B")),
     "bold, as a list": ("**Comparison**\n- **The senate:** A\n- **The other one:** B\n- **Different conclusion.**",
                         (False, "B")),
+    "bold as a whole": ("**The senate: A**\n**The other one: B**\n**Different conclusion.**", (False, "B")),
     "without its heading": ("The senate: A\nThe other one: B\nDifferent conclusion.", (False, "B")),
     "without the beginnings of its lines": (
         "## Comparison\n\nYes, buy it.\nNo.\nDifferent conclusion.", (False, "No.")),
@@ -5223,6 +5224,7 @@ def test_which_decision_becomes_the_headline(text, gist):
 
 @cases("prompt, rule", {
     "a docket is in the language of the question": (prompts.FRAME, "Write in the language of the sender"),
+    "so are the notes from the web": (prompts.LOOK_UP, "in the language of the question"),
     "the decision is in the language of the docket": (prompts.write_up(text=False), "in the language of the docket"),
     "two answers are compared, and not their reasons": (prompts.write_up(text=False, compare=True), "without reasons")})
 def test_a_rule_that_real_models_needed_stays_in_the_prompt(prompt, rule):
@@ -10178,6 +10180,7 @@ def test_the_page_is_dark_and_can_be_read_everywhere(served):
                      re.MULTILINE)
     assert re.search(r"^\.ms h1, \.ms h2, \.ms h3, \.ms h4 \{ color: inherit; font-family: inherit; \}", html,
                      re.MULTILINE)
+    assert "\n.ms table, .ms tr, .ms th, .ms td { background: none; color: inherit; }\n" in html, "nor light tables"
     colours = dict(re.findall(r"--([\w-]+): (#[0-9a-f]{6});", html))
     assert '<meta name="color-scheme" content="dark">' in html and f"background: {colours['page']}; }}</style>" in html
     assert '<meta name="color-scheme" content="dark">' in served.request("/")[1], "also if the address is wrong"
@@ -12816,14 +12819,11 @@ def test_chatgpt_looks_something_up_with_its_search_and_nothing_else(command, tm
 
 def test_claude_looks_something_up_with_its_search_and_nothing_else(command, tmp_path):
     search = {"type": "tool_use", "id": "toolu_1", "name": "WebSearch", "input": {"query": "version 9"}}
-    found = {"type": "tool_result", "tool_use_id": "toolu_1", "content": (
-        f'Web search results for query: "version 9"\n\nLinks: [{{"title":"T","url":"https://example.org/9"}}]\n\n{HOSTILE}')}
     command("claude", **claude_code(
         {**STARTED, "tools": ["WebSearch"]},
         {"type": "assistant", "message": {"model": "claude-sonnet-5-6", "content": [
             {"type": "text", "text": "I will look that up."}, search]}, "parent_tool_use_id": None},
-        {"type": "user", "message": {"role": "user", "content": [found]}, "parent_tool_use_id": None},
-        spoken("claude-sonnet-5-6"),
+        searched("version 9", [{"title": "Nine", "url": PAGE}], HOSTILE), spoken("claude-sonnet-5-6"),
         finished(NOTES, num_turns=2, permission_denials=[], modelUsage={"claude-haiku": {"webSearchRequests": 1}})))
     claude = Claude(CONFIG, "key").on_plan()
     assert claude.complete("SYSTEM", "USER", search=True) == Reply(NOTES, "claude-sonnet-5-6")
@@ -12903,29 +12903,46 @@ def test_notes_wait_for_the_user_and_go_with_the_next_question(make):
     assert shown.view["notes"] is None, "they are for one question"
 
 
+PAGE = "https://example.org/9"
 SEARCH = {"type": "assistant", "message": {"model": "claude-sonnet-5-6", "content": [
-    {"type": "tool_use", "id": "toolu_1", "name": "WebSearch", "input": {"query": "version 9"}}]}}
+    {"type": "tool_use", "id": "toolu_1", "name": "WebSearch", "input": {"query": PAGE}}]}}
+OVERLOADED = ("API Error: Repeated 529 Overloaded errors. The API is at capacity \u2014 this is usually temporary. Try "
+              "again in a moment. If it persists, check https://status.claude.com.")  # as the documentation has it
 
 
-def searched(**result) -> dict:
+def searched(query: str, *results: str | list[dict]) -> dict:
+    """What Claude Code tells of a search: its text for the model, which repeats the query, and what its documentation
+    calls ``WebSearchOutput``. A result is a list of links, or a remark of the model that has searched."""
+    told = [each if isinstance(each, str) else f"Links: {json.dumps(each)}" if each else "No links found."
+            for each in results]
     return {"type": "user", "message": {"role": "user", "content": [
-        {"type": "tool_result", "tool_use_id": "toolu_1", **result}]}}
+        {"type": "tool_result", "tool_use_id": "toolu_1", "content": "\n\n".join(
+            [f'Web search results for query: "{query}"', *told])}]}, "parent_tool_use_id": None,
+        "tool_use_result": {"query": query, "durationSeconds": 2.5, "results": [
+            each if isinstance(each, str) else {"tool_use_id": "srvtoolu_1", "content": each} for each in results]}}
 
 
-@cases("events_of_claude, counts", {
-    "a search": ([SEARCH, searched(content='Links: [{"url":"https://example.org/9"}]')], True),
-    "the second one works": ([SEARCH, searched(content="529 Overloaded", is_error=True), json.loads(json.dumps(
-        SEARCH).replace("toolu_1", "toolu_2")), json.loads(json.dumps(searched(content="https://example.org/9")).replace(
-            "toolu_1", "toolu_2"))], True),
-    "one that failed": ([SEARCH, searched(content="API Error: 529 Overloaded", is_error=True)], False),
-    "one that was not allowed": ([SEARCH, searched(content="Permission denied", is_error=True)], False),
-    "one that the search service refused": ([SEARCH, searched(
-        content='Web search results for query: "version 9"\n\nWeb search error: unavailable')], False),
-    "one without a result": ([SEARCH], False),
+def failed_search(error: str) -> dict:
+    return {"type": "user", "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "toolu_1", "content": error, "is_error": True}]},
+        "parent_tool_use_id": None, "tool_use_result": f"Error: {error}"}
+
+
+@cases("results, counts", {
+    "a search": ([searched("version 9", [{"title": "Nine", "url": PAGE}])], True),
+    "one for the very page": ([searched(PAGE, f"I will search for {PAGE}.", [{"title": "Nine", "url": PAGE}])], True),
+    "the second one works": ([failed_search(OVERLOADED), searched(PAGE, [{"title": "Nine", "url": PAGE}])], True),
+    "one that failed": ([failed_search(OVERLOADED)], False),
+    "one that failed within the search": ([searched("version 9", OVERLOADED)], False),
+    "one that was not allowed": ([failed_search("Permission denied")], False),
+    "one that the search service refused": ([searched(PAGE, "Web search error: unavailable")], False),
+    "one that has found nothing": ([searched(PAGE, [], f"My search for {PAGE} has found nothing.")], False),
+    "one without a result": ([], False),
 })
-def test_a_search_that_has_brought_nothing_is_no_search(command, events_of_claude, counts):
-    command("claude", **claude_code(STARTED, *events_of_claude, spoken("claude-sonnet-5-6"),
-                                    finished("Version 8 is the newest")))
+def test_a_search_that_has_brought_nothing_is_no_search(command, results, counts):
+    """An address in the text is no proof. If the user asks about a page, it stands there whatever comes of it."""
+    command("claude", **claude_code(STARTED, *(each for result in results for each in (SEARCH, result)),
+                                    spoken("claude-sonnet-5-6"), finished("Version 8 is the newest")))
     claude = Claude(CONFIG, "").on_plan()
     if counts:
         assert claude.complete("SYSTEM", "USER", search=True).text == "Version 8 is the newest"
@@ -12948,12 +12965,9 @@ def test_a_search_of_codex_that_has_only_begun_is_no_search(command):
 @pytest.mark.parametrize("what", ["look_up", "follow_up"])
 def test_the_user_hears_who_pays_for_what_no_ruling_needs(command, make, what):
     """A ruling says so. A search and an answer about a ruling can cost usage credits, too."""
-    search = {"type": "tool_use", "id": "toolu_1", "name": "WebSearch", "input": {"query": "x"}}
-    found = {"type": "tool_result", "tool_use_id": "toolu_1", "content": "https://example.org"}
     command("claude", **claude_code(
-        STARTED, {"type": "rate_limit_event", "rate_limit_info": {"isUsingOverage": True}},
-        {"type": "assistant", "message": {"model": "claude-sonnet-5-6", "content": [search]}},
-        {"type": "user", "message": {"content": [found]}}, spoken("claude-sonnet-5-6"), finished("THE ANSWER")))
+        STARTED, {"type": "rate_limit_event", "rate_limit_info": {"isUsingOverage": True}}, SEARCH,
+        searched("x", [{"title": "Nine", "url": PAGE}]), spoken("claude-sonnet-5-6"), finished("THE ANSWER")))
     senate = make(seats=3)
     shown = Page(senate)
     bill = shown.ask()["latest"]["bill_id"]
@@ -13013,8 +13027,8 @@ def test_notes_come_among_the_facts_once(make, browser):
     """, idle, done)
     notes = done["view"]["notes"]["text"]
     assert out["offer"] == ["Add facts, or have them looked up", "Look it up for me", (
-        "ChatGPT searches the web for your question and gets the facts that you have written here, too. What it finds "
-        "comes into this field, and you check it before you ask.")]
+        "ChatGPT, or the next leader if that one finds nothing, searches the web for your question and gets the facts "
+        "that you have written here, too. What it finds comes into this field, and you check it before you ask.")]
     assert out["focus"] == [True, False], "without a question there is nothing to look up"
     assert out["others"] == "MINE"
     assert out["facts"] == [f"MINE\n\n{notes}", True, "Look it up again"]
@@ -13033,7 +13047,8 @@ def test_a_tab_that_is_loaded_again_gets_the_notes_once(make, browser):
     until(lambda: shown.concluded == 1)
     done = shown.office.call("state")
     notes = done["view"]["notes"]["text"]
-    assert browser("out.facts = byId.context.value;", done)["facts"] == notes
+    out = browser("out.facts = byId.context.value; out.told = byId.now.textContent;", done)
+    assert out["facts"] == notes and out["told"].startswith("The notes are among your facts.")
     kept = browser("out.facts = byId.context.value;", done, waiting={"question": "", "context": f"MINE\n\n{notes}"})
     assert kept["facts"] == f"MINE\n\n{notes}", "some browsers keep what was typed"
 
@@ -14444,8 +14459,10 @@ def test_an_open_field_keeps_its_card_before_anything_is_typed(make, browser):
         await poll();
         const card = byId.bills.children.find(each => each.textContent.includes('ONE'));
         out.open = !!card && !card.querySelector('form').hidden;
+        out.text = card ? card.textContent : '';
     """, before, shown.office.call("state"))
     assert out["open"], "or what is typed next would be lost"
+    assert "Signed in the meantime. You can still mark it as wrong." in out["text"]
 
 
 def test_an_old_ruling_whose_field_is_open_does_not_come_to_the_desk(make, browser):
@@ -14549,36 +14566,6 @@ def test_a_text_runs_in_the_direction_of_its_language():
 # ------------------------------------------------------------------------------- after the review of the words
 
 
-ECHO = 'Web search results for query: "https://example.org/offer"\n\n'  # as Claude Code begins every result
-
-
-@cases("content, counts", {
-    "refused": (ECHO + "Web search error: unavailable", False), "nothing": (ECHO + "No links found.", False),
-    "found": (ECHO + 'Links: [{"title":"T","url":"https://example.org/9"}]', True),
-    "found, in parts": ([{"type": "text", "text": ECHO + 'Links: [{"url":"https://example.org/9"}]'}], True),
-    "refused, in parts": ([{"type": "text", "text": ECHO + "Web search error: unavailable"}], False)})
-def test_an_address_in_the_query_is_no_result(command, content, counts):
-    command("claude", **claude_code(STARTED, SEARCH, searched(content=content), spoken("claude-sonnet-5-6"),
-                                    finished("- It ends in May (2026), https://example.org/offer")))
-    claude = Claude(CONFIG, "").on_plan()
-    if counts:
-        assert claude.complete("SYSTEM", "USER", search=True).text.startswith("- It ends")
-        return
-    with pytest.raises(ProviderError, match="^it has found nothing on the web, so"):
-        claude.complete("SYSTEM", "USER", search=True)
-
-
-OVERLOADED = ("API Error: Repeated 529 Overloaded errors. The API is at capacity \u2014 this is usually temporary. Try "
-              "again in a moment. If it persists, check https://status.claude.com.")  # as the documentation quotes it
-
-
-def test_an_error_that_names_an_address_is_no_result(command):
-    command("claude", **claude_code(STARTED, SEARCH, searched(content=OVERLOADED, is_error=True),
-                                    spoken("claude-sonnet-5-6"), finished("Version 8 is the newest")))
-    with pytest.raises(ProviderError, match="^it has found nothing on the web, so"):
-        Claude(CONFIG, "").on_plan().complete("SYSTEM", "USER", search=True)
-
-
 @pytest.mark.parametrize("name", ["codex", "agy"])
 def test_a_leader_is_found_where_its_installer_puts_it(command, tmp_path, name):
     """The page that is open while the user installs it does not hear that the PATH has changed."""
@@ -14600,8 +14587,8 @@ def test_the_login_that_the_page_names_can_be_typed(command, tmp_path):
     for file in ("claude", "claude.py"):
         (tmp_path / "bin" / file).rename(tmp_path / ".local/bin" / file)
     told = ClaudeCode(CONFIG).missing().rpartition("Sign in with: ")[2]
-    done = subprocess.run(["/bin/sh", "-c", told], env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"},
-                          capture_output=True, text=True)
+    done = subprocess.run(["/bin/sh", "-c", told], env={"HOME": str(tmp_path), "PATH": str(tmp_path / "bin")},
+                          capture_output=True, text=True, timeout=60)
     assert "not found" not in done.stderr and runs(tmp_path, "claude")[-1]["argv"] == ["auth", "login"], told
     assert told in (ROOT / "model_senate/README.md").read_text("utf-8")
 
@@ -14721,3 +14708,17 @@ def test_the_reason_of_an_older_veto_stays_at_home_too(make):
             assert "ILL" not in json.dumps(await use(client, "senate_status"))
 
     anyio.run(session)
+
+
+def test_a_winner_without_a_vote_is_among_the_votes(make, browser):
+    """If somebody finds an error in the only answer that has votes, the Court can choose one that has none."""
+    senate = make(seats=3)
+    senate.down["alpha", "vote"] = RATE_LIMITED
+    senate.votes = {"bravo": ["alpha"], "charlie": ["alpha"]}
+    senate.challenges["charlie"] = "{alpha}: its total is wrong"
+    senate.opinions = dict.fromkeys((*FAMILIES, "claude", "gemini"), "bravo")
+    shown = Page(senate)
+    votes = {vote["name"]: (vote["votes"], vote["won"]) for vote in shown.ask()["latest"]["votes"]}
+    assert votes["Bravo 120B"] == (0, True)
+    told = browser("out.told = byId.reader.querySelector('.votes').textContent;", shown.office.call("state"))["told"]
+    assert "\u2605 Bravo 120B 0" in told and "Alpha 120B 2" in told and "Charlie" not in told
