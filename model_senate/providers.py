@@ -609,7 +609,7 @@ class Leader:
         return self
 
 
-UNSEARCHED = "it did not search the web, so these would be memories"
+UNSEARCHED = "it has found nothing on the web, so these would be memories"
 
 
 def locate(command: str) -> str | None:
@@ -755,7 +755,7 @@ class ChatGPT(Leader):
                 if item.get("phase") == "final_answer":  # some models send the answer in parts
                     finals.append(newest)
             elif event.get("type") == "item.completed" and item.get("type") == "web_search":
-                searched |= (item.get("action") or {}).get("type") != "other"
+                searched = True
             elif item.get("type") == "error":
                 found = cls.REROUTED.search(str(item.get("message")))
                 other = found[1] if found else other
@@ -990,17 +990,14 @@ class ClaudeCode(Leader):
 
     @staticmethod
     def _found(output: str) -> bool:
-        """Whether a search has brought something. One that was denied or has failed leaves its call there, too, with an
-        error in the place of the result."""
-        asked, answered = set(), set()
+        """Whether a search, its only tool, has brought an address. One that was denied or has failed leaves its call
+        there, too, with an error in the place of the result, or a result that only says "Web search error"."""
         for line in output.split("\n"):
             with contextlib.suppress(AttributeError, KeyError, TypeError, ValueError):  # it is no message with parts
-                for part in json.loads(line)["message"]["content"]:
-                    if part["type"] == "tool_use" and part["name"] == "WebSearch":
-                        asked.add(part["id"])
-                    elif part["type"] == "tool_result" and not part.get("is_error"):
-                        answered.add(part["tool_use_id"])
-        return bool(asked & answered)
+                if any(part["type"] == "tool_result" and not part.get("is_error") and "://" in str(part["content"])
+                       for part in json.loads(line)["message"]["content"]):
+                    return True
+        return False
 
     @staticmethod
     def _read(output: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str, dict[str, Any]]:

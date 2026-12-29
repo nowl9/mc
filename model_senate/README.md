@@ -260,8 +260,9 @@ settle the merit of everyone involved:
 | It ranked a vetoed bill first, or called it the same answer as its first choice | -2 |
 | It challenged a vetoed bill, or its ballot does not name it at all | +2 |
 
-A veto does not leave you without an answer. The page then offers the best one that came to another conclusion, and
-**Ask again** puts the question back into its field, with your reason among the facts.
+A veto does not leave you without an answer: the best one that came to another conclusion follows, on the page, on the
+command line and in an app. On the page, **Ask again** puts the question back into its field, with your reason among the
+facts.
 
 **Current facts.** No model knows what has happened since its training, and the senators cannot search the web. The page
 can have it looked up for them: open **Add facts, or have them looked up** and press **Look it up for me**. ChatGPT or
@@ -273,7 +274,7 @@ plan's limit is reached, Claude tells, and the page says so. Gemini cannot do it
 
 **You can ask back about a ruling.** One leader answers from the record, in its own name: the one who wrote the ruling
 up, or the next. That is no vote. It changes nothing about the ruling, and signs nothing. A key that is billed is never
-used for it.
+used for it, and if usage credits pay, the page says so.
 
 ## Who gets a seat
 

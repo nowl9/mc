@@ -55,7 +55,8 @@ WITHHELD = "[name withheld]"
 ASIDE = 2  # how many models may recuse themselves from one seat in a round, before it stays empty
 UNUSUAL = 501  # the first label if the asker or an answer speaks of bills, because few of them have such a number
 # What nobody sees in a text field, or what turns the text around it. The user could not check such notes
-UNSEEN = re.compile("[\u00ad\u200b\u2028-\u202e\u2060-\u2069\ufeff\U000e0000-\U000e007f]")
+UNSEEN = re.compile("[\u00ad\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb"
+                    "\U000e0000-\U000e0fff]")
 STRIKES = 3  # how many models of one host may fail in a row because of the host, before it lends no more stand-ins
 
 log = logging.getLogger("model_senate")
@@ -1371,7 +1372,7 @@ class Task:
             self.error = str(exc)
         except Exception as exc:
             log.exception("the session failed")
-            self.error = f"The session failed with an unexpected {type(exc).__name__}. The server's log says more."
+            self.error = f"This broke off with an unexpected {type(exc).__name__}. The server's log says more."
         finally:
             self.done.set()
 

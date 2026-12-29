@@ -350,6 +350,9 @@ let shown = null;  // the ruling that is being read, also when newer ones have p
 let wondering = null;  // the ruling about which this tab has asked something, and how many answers it had then
 let ended = '', restored = '';  // what to say after Stop, and the question of a session that was cut off, once it is back in the box
 let searched = '', noted = '';  // the look-up that this tab has begun, until its notes are among the facts, and the notes that are there
+let real = null;  // the facts, and the notes among them, as they were before the demo has put something there. That is made up
+const keep = () => { if (view.demo) real ??= [$('context').value, noted]; };
+let back = 0;  // when "Ask the senate" has come back to the place of "Stop"
 const drafts = {};  // what is typed into the fields of a ruling. The demo's rulings are numbered from 1 as well
 const underway = new Set();
 const take = reply => {
@@ -358,11 +361,11 @@ const take = reply => {
     const place = node => node === document.body ? {} : node.getBoundingClientRect(), active = document.activeElement;
     const at = [active, $('person')].find(node => place(node).height && place(node).bottom > 0 && place(node).top < innerHeight), before = at && place(at).top;
     const opened = !view;
-    if (view && view.demo && !reply.view.demo) { $('context').value = typed(noted); noted = ''; }  // what the demo has looked up is made up
+    if (real && !reply.view.demo) { [$('context').value, noted] = real; real = null; }
     const did = view && view.task;
     view = reply.view;
     if (view.task && !(did && did.ticket === view.task.ticket)) ended = '';
-    if (did && !view.task && !ended) ended = did.kind === 'session' ? view.latest && view.latest.ruling ? 'The senate has ruled.' : 'There is no ruling.' : did.kind === 'look-up' && view.notes && view.notes.text ? 'The notes are among your facts.' : '';
+    if (did && did.kind === 'session' && !view.task) ended = view.latest && view.latest.ruling ? 'The senate has ruled.' : ended || 'There is no ruling.';  // also if it was too late for Stop
     render(); tick();
     if (opened) refill();
     const same = at === active && !active.isConnected ? document.activeElement : at;  // a card that is drawn again hands the focus on
@@ -448,6 +451,7 @@ const render = () => {
   const open = view.rulings.filter(ruling => ruling.veto_until);
   desk(open);
   $('ask').disabled = !!view.task || !usable && !hosts.some(row => row.state);  // a host that has a key and refuses may be ready the next time
+  if ($('ask').hidden && !view.task) back = Date.now();
   $('ask').hidden = !!view.task; $('stop').hidden = !view.task;
   if (asked && !view.in_session && view.latest && view.latest.ruling && view.latest.question === asked) {
     if ($('question').value === asked) $('question').value = '';
@@ -476,10 +480,11 @@ const lookup = () => {
   $('adding').textContent = searcher || notes ? 'Add facts, or have them looked up' : 'Add facts, code or documents';
   $('looking').hidden = !searcher && !notes;
   if (notes && notes.ticket === searched) {
+    keep();
     const place = [field.selectionStart, field.selectionEnd];
     if (notes.text) field.value = [typed(noted, notes.text), notes.text].filter(Boolean).join('\n\n');
     if (document.activeElement === field) field.setSelectionRange(...place);
-    field.closest('details').open = true; searched = ''; noted = notes.text || noted;
+    field.closest('details').open = true; searched = ''; noted = notes.text || noted; ended = notes.text ? 'The notes are among your facts.' : '';
   }
   $('look-up').textContent = view.task && view.task.kind === 'look-up' ? 'Looking it up …' : notes ? 'Look it up again' : 'Look it up for me';
   $('look-up').hidden = !searcher; $('look-up').disabled = !!view.task;
@@ -498,9 +503,10 @@ const sources = ({by, text, failed}) => {
 /* What the Speaker wants to know before the senate begins. This is within the form of the question, so Enter is told apart. */
 const first = ({key, asks, by}) => {
   const reply = el('textarea', {rows: 1, placeholder: 'Your answer. Every model gets it.', 'aria-label': asks,  // it can be a whole contract
-    onkeydown: event => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); go(); } }});
+    onkeydown: event => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); go(); } }});
   const go = () => {
     if (!reply.value.trim()) { reply.focus(); return; }
+    keep();
     $('context').value = [$('context').value.trim(), asks + ' ' + reply.value.trim()].filter(Boolean).join('\n\n');  // or Stop would lose it
     act('reply', key, reply.value);
   };
@@ -512,6 +518,7 @@ const first = ({key, asks, by}) => {
    was perhaps loaded again, or is a second one. */
 const refill = async (bill = 0, cutOff = false) => {
   const {question = $('question').value, context = $('context').value} = await call('again', bill, cutOff);
+  if (bill) keep();
   if (bill || cutOff || !$('question').value) $('question').value = question;
   if (bill || cutOff || !$('context').value) $('context').value = context;
   if ($('context').value) $('context').closest('details').open = true;
@@ -519,7 +526,7 @@ const refill = async (bill = 0, cutOff = false) => {
   if (bill || cutOff) return;
   if (view.in_session) asked = question;
   searched = view.task && view.task.kind === 'look-up' ? view.task.ticket : view.notes ? view.notes.ticket : '';  // this tab was loaded again
-  lookup();
+  render();
 };
 
 const link = (title, href, options) => el('a', {href, target: '_blank', rel: 'noopener noreferrer', ...options}, title);
@@ -558,9 +565,9 @@ const veto = ({bill_id, veto_until}, title) => field(bill_id, veto_until
   ? {title, hint: 'Why? This stays in your own record.', submit: 'Veto this ruling', send: reason => act('veto', bill_id, reason, false)}
   : {title: 'It turned out wrong', hint: 'What was wrong? This stays in your own record.', submit: 'Mark it as wrong', send: reason => act('veto', bill_id, reason, true)});
 const desk = open => {
-  /* A card with a half-typed reason stays when its ruling is signed meanwhile: the reason is as good for a recall. */
-  const here = [...$('bills').children].map(card => card.dataset.key), half = ({bill_id}) => drafts[(view.demo ? 'demo ' : '') + bill_id];
-  const cards = [...open, ...view.rulings.filter(each => each.status === 'signed' && here.includes(String(each.bill_id)) && half(each))];
+  /* A card whose field is open stays when its ruling is signed meanwhile: the reason is as good for a recall. */
+  const here = [...$('bills').children].map(card => card.dataset.key), typing = ({bill_id}) => drafts[(view.demo ? 'demo ' : '') + bill_id] !== undefined;
+  const cards = [...open, ...view.rulings.filter(each => each.status === 'signed' && here.includes(String(each.bill_id)) && typing(each))];
   $('desk').hidden = !view.veto_hours;
   $('desk').classList.toggle('waiting', open.length > 0);
   $('count').hidden = !open.length; $('count').textContent = open.length;
@@ -592,9 +599,10 @@ const reader = () => {
   const waits = !!view.task && !!bill_id && view.task.bill_id === bill_id, ours = wondering && wondering.mine === mine;
   const answered = ours && said.length > wondering.had, here = $('reader').contains(document.activeElement);
   if (answered) { delete drafts[mine]; wondering = null; }  // its field is free again
+  else if (ours) wondering.failed = waits ? '' : wondering.failed || view.problem;  // what goes wrong later is no answer to it
   draw($('reader'), [{...rest, demo: view.demo, busy: !!view.task, ours: !(ruling.asked_alone && ruling.author && ruling.author.name === ruling.asked_alone.leader), answers: bill_id ? answering(ruling) : '', author: ruling.author && `${ruling.author.name} from ${ruling.author.lab}` + (ruling.asked_alone && ruling.asked_alone.leader === ruling.author.name ? ` (${ruling.asked_alone.model})` : ''), key: ruling.id || 'latest'}], page);
   draw($('reader').querySelector('.talk'), [...said.map((each, at) => ({...each, key: at})),  // by itself, so that nothing else moves when an answer comes
-    ...waits ? [{key: 'now', doing: view.stage}] : wondering && ours && view.problem ? [{key: 'now', failed: view.problem}] : []], exchanged);
+    ...waits ? [{key: 'now', doing: view.stage}] : wondering && ours && wondering.failed ? [{key: 'now', failed: wondering.failed}] : []], exchanged);
   if (answered && here) { const [box] = [...$('reader').querySelector('.talk').children].slice(-1); box.tabIndex = -1; box.focus({preventScroll: true}); }
   const question = $('reader').querySelector('.asked'), whole = $('reader').querySelector('.whole');
   whole.hidden = !whole.open && question.scrollHeight <= question.clientHeight + 2;  // it can be read there
@@ -802,14 +810,13 @@ const ticket = () => Date.now() + '-' + Math.random();
 const today = () => { const day = new Date(); return [day.getFullYear(), day.getMonth() + 1, day.getDate()].map(part => String(part).padStart(2, '0')).join('-'); };
 $('form').addEventListener('submit', event => {
   event.preventDefault();
-  if ($('ask').disabled) return;  // Ctrl+Enter gets here all the same
+  if ($('ask').disabled || Date.now() - back < 600) return;  // Ctrl+Enter gets here all the same, and so does a click that was meant for Stop
   if (!$('question').value.trim()) { $('question').focus(); return; }
   asked = $('question').value;
   $('ask').disabled = true; version = '';  // until the next answer is drawn, so that a double click asks once
   reading = undefined; chosen = ''; ended = ''; searched = '';
   act('ask', ticket(), $('question').value, $('context').value, today());
 });
-$('ask').addEventListener('click', event => { if (event.detail > 1) event.preventDefault(); });  // the second half of a double click on Stop, which was here before
 $('question').addEventListener('keydown', event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) $('form').requestSubmit(); });
 $('demo').addEventListener('click', () => { settingUp = null; reading = undefined; chosen = ''; act('demo', !view.demo); });
 $('setup-button').addEventListener('click', () => { settingUp = $('setup').hidden; render(); });
@@ -824,7 +831,7 @@ $('look-up').addEventListener('click', () => {
 $('stop').addEventListener('click', ({detail}) => {
   if (detail > 1 || !view.task) return;  // the second half of a double click on the button that was here before
   ended = !view.in_session ? 'Stopped.' : 'Stopped. There is no ruling' + (asked && $('question').value === asked ? ', and your question is still here.' : '.');
-  if (view.task.kind === 'follow-up') wondering = null;  // or the next problem would be shown as its answer
+  if (view.task.kind === 'follow-up') wondering = null;
   act('stop', view.task.ticket);
 });
 /* A key that is held down clicks again and again. That is no second click. */

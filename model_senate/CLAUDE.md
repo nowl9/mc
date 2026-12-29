@@ -67,6 +67,8 @@ under a faked clock in another quarter. After a change to a rule, break the rule
 - **Every call of a model belongs to an errand** (`ERRAND` in `whip.py`), so that Stop reaches it. A thread that
   makes such calls is begun with `in_thread`. Whatever is recorded at the end comes after `settle`.
 - **The leaders are coding agents.** Every tool that a call does not need is switched off, and they get no key.
+- **Scripted models hide mistakes.** Whatever asks a leader what it can do is also tested with the real classes and
+  stand-ins for their commands, and what models write is tested with real replies.
 - **The ledger has a version.** Whoever adds to it converts older files when they are opened, in one transaction. Add
   tables, not columns: an app can keep its MCP server for weeks, and that older program must be able to go on writing
   into the ledger that a newer one has converted.

@@ -255,6 +255,7 @@ class Office:
     CALLS = frozenset("state ask stop reply again look_up veto prefer follow_up older midterms demo look use_key "
                       "connect".split())
     LOOKING = "Looking up the models, and what is ready to use"
+    WAIT = "Wait for the answer, or press Stop first."
 
     def __init__(self, live: Callable[[], Chamber], demo: Callable[[], Chamber], setup: Setup | None = None,
                  after: Callable[[Ledger], None] = lambda ledger: None, rules: Callable[[], Any] = lambda: None):
@@ -477,7 +478,7 @@ class Office:
             return False
         if self.at_work:
             raise SenateError(f"{'The senate is still in session' if self._deliberating() else 'A leader is at work'}. "
-                              "Wait for the answer, or press Stop first.")
+                              + self.WAIT)
         return True
 
     @staticmethod
@@ -614,6 +615,8 @@ class Office:
         task.done.wait()
         if task.stopped:
             self._attempt(task.forget)
+        if self.problem.endswith(self.WAIT):  # which somebody has read in another tab
+            self.problem = ""
         if task.error:
             self.problem = task.error.replace("The server's log says more.", self.setup.LOG)
         if task.warning:
