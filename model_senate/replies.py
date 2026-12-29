@@ -459,9 +459,11 @@ def parse_opinion(reply: str, justice: str, reviewed: Sequence[str]) -> Opinion:
 def compared(text: str) -> tuple[bool | None, str]:
     """Whether the other answer comes to the same conclusion, by the Speaker's word, and what it is in a few words. None
     if the Speaker does not tell: then nobody has compared them, and the Court does not sit for that."""
-    before = MAJORITY.split(text)[0]
-    said, other = VERDICT.findall(DECISION.split(COMPARISON.split(before)[-1])[0]), OTHER.search(before)
-    return said[-1].lower() == "same" if said else None, one_line(other[1], 100) if other else ""
+    part = DECISION.split(COMPARISON.split(MAJORITY.split(text)[0])[-1])[0]
+    lines = [line for line in part.split("\n") if in_words(line)]
+    said, other = VERDICT.findall(part), OTHER.search(part)
+    what = other[1] if other else lines[1] if len(lines) == 3 else ""  # some leave out "The other one:"
+    return said[-1].lower() == "same" if said else None, one_line(what, 100)
 
 
 def headline(text: str) -> str:

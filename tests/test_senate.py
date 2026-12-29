@@ -4429,6 +4429,8 @@ RULED = "\n\n## Majority Ruling\n\nYES\n\n## Minority Dissent\n\nNO"
     "bold, as a list": ("**Comparison**\n- **The senate:** A\n- **The other one:** B\n- **Different conclusion.**",
                         (False, "B")),
     "without its heading": ("The senate: A\nThe other one: B\nDifferent conclusion.", (False, "B")),
+    "without the beginnings of its lines": (
+        "## Comparison\n\nYes, buy it.\nNo.\nDifferent conclusion.", (False, "No.")),
     "in a sentence": ("## Comparison\nBoth come to the same conclusion." + RULED, (True, "")),
     "not told": (RULED, (None, "")),
     "in the ruling": ("## Majority Ruling\nTwo came to a different conclusion.\n## Minority Dissent\nNO", (None, "")),
