@@ -46,8 +46,9 @@ class ColabSetup(Setup):
     ADVICE = {
         "ChatGPT": "Press Connect ChatGPT under Set up, open the link that appears, and enter the code there. The "
                    "security settings of ChatGPT must allow the device code login.",
-        "Claude": "Once, on your own computer, make a token for a year with: claude setup-token. Save it in Colab's "
-                  "Secrets as CLAUDE_CODE_OAUTH_TOKEN, then press Look again under Set up"}
+        "Claude": "Once, on your own computer, install Claude Code (https://code.claude.com/docs/en/setup) and make a "
+                  "token for a year with: claude setup-token. Save it in Colab's Secrets as CLAUDE_CODE_OAUTH_TOKEN, "
+                  "then press Look again under Set up"}
     KEEPING = ("A key that you enter here is gone when Colab ends the session. To keep it, click the key icon at the "
                "left edge of Colab, save it there under its name, such as OPENROUTER_API_KEY, and allow this notebook "
                "to read it.")
