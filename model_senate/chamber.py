@@ -20,6 +20,7 @@ model that has nothing against a question.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import itertools
 import logging
 import queue
@@ -36,12 +37,13 @@ from typing import Any, Callable, Collection, Iterator, Mapping, Protocol, Seque
 from . import prompts
 from .config import LEADER_TITLES, LEADERS, ConstitutionConfig, Quarter, SenateError
 from .ledger import Ballot, Bill, Ledger, LedgerError, Midterms, Score, Seat, SessionRecord, Veto, stamp
-from .providers import ProviderError, Reply, clean, one_line
+from .providers import ProviderError, Reply, call_off, clean, one_line
 from .replies import (
     ALONE, LABEL, Docket, Malformed, Opinion, about_refusals, declines, heed, parse_ballot, parse_docket, parse_opinion,
     relabel, split_ruling)
 from .scout import Get, key
-from .whip import SEATED_HOSTS, Bench, Host, ModelCard, Roster, Whip, host_of, merit_order, quorum, series
+from .whip import (
+    ERRAND, SEATED_HOSTS, Bench, CalledOff, Errand, Host, ModelCard, Roster, Whip, host_of, merit_order, quorum, series)
 
 T = TypeVar("T")
 
@@ -165,6 +167,11 @@ def shorten(body: str, limit: int) -> str:
     if len(body) <= limit:
         return body
     return f"{body[:limit]}\n[cut: the bill goes on for another {len(body) - limit} characters]"
+
+
+def in_thread(work: Callable[[], None]) -> None:
+    """Do this in a daemon thread that is on the same errand as this one."""
+    threading.Thread(target=contextvars.copy_context().run, args=(work,), daemon=True).start()
 
 
 # -------------------------------------------------------------------- the outcome
@@ -426,7 +433,7 @@ class Session:
                     return
 
         for _ in range(min(self.chamber.workers, len(jobs))):
-            threading.Thread(target=work, daemon=True).start()
+            in_thread(work)
         results: dict[int, T] = {}
         for _ in jobs:
             index, result, error = finished.get()
@@ -463,6 +470,7 @@ class Session:
 
         def ask(prompt: str) -> str:
             nonlocal model
+            ERRAND.get().check()
             reply = leader.complete(system, prompt, court=court)
             model = reply.model
             if reply.note and reply.note not in self.warnings:
@@ -903,7 +911,7 @@ class Chamber:
     def consult(self, question: str, context: str = "", progress: Callable[[str], None] = lambda message: None, *,
                 today: date | None = None) -> Outcome:
         """Put a question to the senate. ``progress`` hears what happens while it deliberates. ``today`` is the date
-        where the asker is, if that is not this machine."""
+        where the asker is, if that is not this machine. Up to the ruling, the user can stop it without a trace."""
         question, context = clean(question), clean(context)
         if not question:
             raise SenateError("There is no question to put to the senate.")
@@ -922,11 +930,13 @@ class Chamber:
         if not {host_of(seat.model_id) for seat in (*roster.active, *roster.bench)} - closed.keys():
             raise SenateError(f"No senator can be reached: {'; '.join(closed.values())}")
 
-        self.ledger.pocket_sign(now, self.window, new_query=self.config.pocket_sign_on_next_query)
+        ERRAND.get().check()
+        self.ledger.pocket_sign(now, self.window)
         midterms = None
         if self.ledger.midterms_due(Quarter.of(now)) and not self.whip.absent():
             midterms, scouted = self.whip.hold_midterms(now, progress=progress)
             roster = replace(self.whip.convene(now), warnings=scouted.warnings)
+            ERRAND.get().check()  # that took a while, and the page can show the next session by now
         session = self.session = Session(self, roster, question, context, now, today or now.astimezone().date(),
                                          progress, closed)
         for text in (*(f"{self.floor.hosts[name].title}'s senators are out for this session: {reason}"
@@ -936,6 +946,8 @@ class Chamber:
             return self.record(session, replace(session.run(), midterms=midterms))
 
     def record(self, session: Session, outcome: Outcome) -> Outcome:
+        """Put the session on record, and sign what this question signs. From here on, nobody can stop it."""
+        ERRAND.get().settle()
         details = {name: value for name, value in asdict(outcome).items()
                    if name in ("docket", "framed_by", "written_by", "senators", "quorum", "stand_ins", "tally", "court",
                                "decision", "recusals", "warnings")}
@@ -947,7 +959,8 @@ class Chamber:
             bill_id = self.ledger.record_session(SessionRecord(
                 convened_at=session.now, enacted_at=enacted_at, question=session.question, context=session.context,
                 speaker=outcome.speaker, decided_by=outcome.decided_by, ruling=outcome.ruling, dissent=outcome.dissent,
-                bills=outcome.bills, ballots=outcome.ballots, enacted=outcome.enacted, details=details))
+                bills=outcome.bills, ballots=outcome.ballots, enacted=outcome.enacted, details=details),
+                sign=self.config.pocket_sign_on_next_query)
         except LedgerError as exc:  # the ruling is worth more than its record
             session.warn(f"This ruling is not on record, so it cannot be vetoed: {exc}")
             return replace(outcome, warnings=tuple(dict.fromkeys(session.warnings)))
@@ -1015,26 +1028,39 @@ class Chamber:
         }
 
 
-class Sitting:
-    """One session in a daemon thread. The thread only sets attributes, so it does not matter whether anybody still
-    listens, and the program can exit while a model is thinking."""
+class Task:
+    """Something that the user has asked for, in a daemon thread, until it is done or the user stops it. The thread only
+    sets attributes, so it does not matter whether anybody still listens, and the program can exit while a model is
+    thinking. ``work`` gets the task, and ``about`` is for whoever has begun it."""
 
-    def __init__(self, senate: Callable[[], Chamber], question: str, context: str, today: date | None = None):
-        self.asked = (question, context)
-        self.today = today
-        self.stage = "The senate is convening"
-        self.outcome: Outcome | None = None
+    def __init__(self, work: Callable[[Task], Any], stage: str, about: Mapping[str, Any] | None = None):
+        self.about = about or {}
+        self.stage = stage  # what is happening now
+        self.result: Any = None
         self.error = ""
-        self.delivered = False
         self.done = threading.Event()
-        threading.Thread(target=self._run, args=(senate,), daemon=True).start()
+        self._errand = Errand()
+        threading.Thread(target=self._run, args=(work,), daemon=True).start()
 
-    def _run(self, senate: Callable[[], Chamber]) -> None:
-        def report(stage: str) -> None:
-            self.stage = stage
+    @property
+    def stopped(self) -> bool:
+        return self._errand.called_off
 
+    def stop(self) -> None:
+        """It is done at once, whatever its thread still waits for. If its result is on record already, that stays."""
+        call_off(self._errand)
+        if self.stopped:
+            self.done.set()
+
+    def report(self, stage: str) -> None:
+        self.stage = stage
+
+    def _run(self, work: Callable[[Task], Any]) -> None:
+        ERRAND.set(self._errand)
         try:
-            self.outcome = senate().consult(*self.asked, report, today=self.today)
+            self.result = work(self)
+        except CalledOff:
+            pass
         except SenateError as exc:
             self.error = str(exc)
         except Exception as exc:
@@ -1042,3 +1068,18 @@ class Sitting:
             self.error = f"The session failed with an unexpected {type(exc).__name__}. The server's log says more."
         finally:
             self.done.set()
+
+
+class Sitting(Task):
+    """One session."""
+
+    def __init__(self, senate: Callable[[], Chamber], question: str, context: str, today: date | None = None,
+                 about: Mapping[str, Any] | None = None):
+        self.asked = (question, context)
+        self.delivered = False
+        super().__init__(lambda _: senate().consult(question, context, self.report, today=today),
+                         "The senate is convening", about)
+
+    @property
+    def outcome(self) -> Outcome | None:
+        return self.result

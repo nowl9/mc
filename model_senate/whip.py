@@ -14,6 +14,7 @@ import threading
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Collection, Iterable, Mapping, Protocol, Sequence
@@ -46,6 +47,53 @@ SEATED_HOSTS = "hosts in the latest session"  # whose models were on the roster
 
 class WhipError(SenateError):
     """No senate can be seated."""
+
+
+class CalledOff(BaseException):
+    """The user has stopped what this was for. It is no Exception, or it would pass for the failure of one model, and
+    another one would be asked: Claude's key instead of its login, the next leader, a stand-in from the bench."""
+
+
+class Errand:
+    """What calls are made for, such as a session. The user can call it off until its result goes on record."""
+
+    def __init__(self) -> None:
+        self._called_off = threading.Event()
+        self._settled = False
+        self._lock = threading.Lock()
+
+    @property
+    def called_off(self) -> bool:
+        return self._called_off.is_set()
+
+    def check(self) -> None:
+        if self.called_off:
+            raise CalledOff
+
+    def settle(self) -> None:
+        """Right before the result goes on record. From here on, it is too late to call the errand off."""
+        with self._lock:
+            self.check()
+            self._settled = True
+
+    def call_off(self) -> bool:
+        """Whether it was not too late. ``providers.call_off`` also ends the commands that work on it."""
+        with self._lock:
+            if not self._settled:
+                self._called_off.set()
+        return self.called_off
+
+    def pause(self, seconds: float) -> None:
+        self._called_off.wait(seconds)
+
+
+NOBODYS = Errand()  # what nobody can stop from here, such as a question on the command line
+ERRAND: ContextVar[Errand] = ContextVar("errand", default=NOBODYS)  # the one that this thread is on
+
+
+def pause(seconds: float) -> None:
+    """Sleep, but not on after the errand was called off."""
+    ERRAND.get().pause(seconds)
 
 
 def series(names: Iterable[str]) -> str:
@@ -367,7 +415,7 @@ class Pacer:
     across every process that shares it. Calls may overlap; only their starts are spaced."""
 
     def __init__(self, ledger: Ledger, config: ConstitutionConfig, host: str = OPENROUTER, *,
-                 clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep):
+                 clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = pause):
         self.ledger = ledger
         self.now = clock
         self._config = config
@@ -375,12 +423,17 @@ class Pacer:
         self._sleep = sleep
 
     def wait(self) -> None:
-        """Sleep until this call may start, and count it. Raises WhipError if today's requests are spent."""
+        """Sleep until this call may start, and count it. Raises WhipError if today's requests are spent, and CalledOff
+        if the user stops the errand. Then its slot is free again, or the next question would have to wait for it."""
+        errand, spacing = ERRAND.get(), self._config.spacing(self._host)
         while True:
-            delay = self.ledger.book_slot(self.now(), self._config.spacing(self._host), self._host) - self.now()
+            errand.check()
+            delay = self.ledger.book_slot(self.now(), spacing, self._host) - self.now()
             if delay > 0:
                 self._sleep(delay)
-            if not self._paused():  # a pause can begin while a call is waiting for its slot
+            if errand.called_off:
+                self.ledger.return_slot(spacing, self._host)
+            elif not self._paused():  # a pause can begin while a call is waiting for its slot
                 break
         if self._host == OPENROUTER and not self.ledger.count_request(self.now(),
                                                                       self._config.openrouter_daily_requests):

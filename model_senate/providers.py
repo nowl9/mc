@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence, TypeVar
 
 from .config import ConstitutionConfig, SenateError
-from .whip import ModelCard, Pacer
+from .whip import ERRAND, Errand, ModelCard, Pacer
 
 T = TypeVar("T")
 
@@ -489,7 +489,7 @@ PASSED_ON = frozenset(
     "CODEX_CA_CERTIFICATE".split())
 
 GRACE_SECONDS = 5  # how long a command that is told to end may take over it
-_running: set[subprocess.Popen] = set()
+_running: dict[subprocess.Popen, Errand] = {}  # with what they are for
 _rooms: set[str] = set()
 _door = threading.RLock()  # guards the next name, so that no command slips in after stop_all; a signal can re-enter it
 _closed = False
@@ -502,6 +502,15 @@ def stop(process: subprocess.Popen) -> None:
         with contextlib.suppress(subprocess.TimeoutExpired):
             process.wait(timeout=GRACE_SECONDS)
         os.killpg(process.pid, signal.SIGKILL)
+
+
+def call_off(errand: Errand) -> None:
+    """End the commands that work on this errand, unless it is too late for that. The page waits for this, so it returns
+    at once: some commands take a while to end."""
+    if errand.call_off():
+        for process, owner in list(_running.items()):
+            if owner is errand:
+                threading.Thread(target=stop, args=(process,), daemon=True).start()
 
 
 @atexit.register
@@ -549,6 +558,8 @@ def run(argv: Sequence[str], *, seconds: float, stdin: str = "", cwd: str = "/",
     process's stdin, which belongs to the MCP client when the senate runs as an MCP server.
     """
     environment = {**{name: value for name, value in os.environ.items() if name in PASSED_ON}, **(extra or {})}
+    errand = ERRAND.get()  # not in the threads below, which have none
+    errand.check()
 
     def start() -> subprocess.Popen:
         with _door:
@@ -562,19 +573,22 @@ def run(argv: Sequence[str], *, seconds: float, stdin: str = "", cwd: str = "/",
                 raise ProviderError("account", f"cannot start {argv[0]}: {exc.strerror}") from exc
             except ValueError as exc:  # an argument that holds a null byte or half an emoji
                 raise ProviderError("refused", f"cannot pass this prompt to {argv[0]}: {one_line(exc)}") from exc
-            _running.add(process)
+            _running[process] = errand
             return process
 
     # Python handles signals in the main thread. Because the start has a thread of its own, a signal that tells this
     # process to end has to wait at the door until the command is on the list.
     with within(seconds, start) as process:
         try:
+            if errand.called_off:  # before the command was on the list
+                stop(process)
             output, errors = process.communicate(stdin, timeout=seconds)
         except subprocess.TimeoutExpired:
             raise ProviderError("timeout", f"no answer within {seconds:g} s") from None
         finally:
             stop(process)  # if it has ended by itself, then what it left behind, such as an MCP server that agy started
-            _running.discard(process)
+            _running.pop(process, None)
+            errand.check()  # a command that the user has ended has not failed
     return process.returncode, output, errors
 
 

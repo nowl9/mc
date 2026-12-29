@@ -204,6 +204,9 @@ one connection open (in LangChain, with `async with client.session("senate") as 
    merit sits instead.
 5. **Ruling.** The Speaker writes up the majority ruling and the minority dissent.
 
+**Stop**, or Ctrl-C on the command line, ends a session at any moment before its ruling is on record. No further call is
+made, and nothing is recorded or signed. What a host has begun cannot be taken back.
+
 If a senator does not answer, a model from the bench stands in for it during that session, provided that its family
 holds no other seat. Otherwise the senator is asked once more. The bench also speaks for a senator that has been silent
 within the last day, and the ruling says so.
@@ -216,7 +219,7 @@ sits on the Court. The ruling names every model that recused itself, from what, 
 themselves from the answers or from the vote than take part, there is no ruling: the senate does not search for the one
 model that has nothing against a question.
 
-**You are the Executive.** A ruling is signed after 24 hours, or when the next question is asked. Until then you can
+**You are the Executive.** A ruling is signed after 24 hours, or by the ruling on your next question. Until then you can
 veto it. If a signed one turns out wrong, even after weeks, you can still recall it. Both settle the merit of everyone
 involved:
 

@@ -265,7 +265,7 @@ def start(keep_in_drive: bool = False) -> None:
         news = connected and (not _connected or replaced(work))
     except OSError:  # Drive has just failed, which the next copy will report
         news = False
-    if news and office and office.sitting and not office.sitting.done.is_set():
+    if news and office and office.at_work:
         told = "The senate is in session. When it has ruled, run the cell again to use your Google Drive."
     else:
         if office is None:

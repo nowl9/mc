@@ -25,7 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Collection, Mapping, Sequence
 
-from .chamber import RECUSED_FROM, Chamber, Desk, Session, Sitting
+from .chamber import RECUSED_FROM, Chamber, Desk, Session, Sitting, Task
 from .cli import DEFAULTS, midterms_text, open_chamber, price, roster_json, shared_options
 from .config import LEADER_TITLES, LEADERS, SenateError, load_constitution
 from .dryrun import IN_TURN
@@ -245,7 +245,7 @@ class Setup:
 class Office:
     """Answers the page. Its calls get plain JSON values and return a JSON object, always at once."""
 
-    CALLS = frozenset("state ask veto midterms demo look use_key connect".split())
+    CALLS = frozenset("state ask stop veto midterms demo look use_key connect".split())
     LOOKING = "Looking up the models, and what is ready to use"
 
     def __init__(self, live: Callable[[], Chamber], demo: Callable[[], Chamber], setup: Setup | None = None,
@@ -261,8 +261,8 @@ class Office:
         self.chamber: Chamber | None = None
         self._opened_by: Any = None  # the rules with which it was opened
         self._stale = False  # whether it has to be opened again as soon as its session has ended
-        self.sitting: Sitting | None = None
-        self._ticket = ""  # of the latest question, so that one click cannot start two sessions
+        self.sitting: Sitting | None = None  # the latest session
+        self.task: Task | None = None  # the latest thing that the user has asked for and can stop
         self._earlier: Session | None = None  # the chamber's session before the latest question
         self._overtaken: Session | None = None  # the one after which midterms were held
         self.busy = ""  # what a thread is doing now, besides a session
@@ -304,8 +304,7 @@ class Office:
         now = chamber.now() if chamber else None
         view = self.view(chamber, now)
         latest = hashlib.sha256(json.dumps(view, sort_keys=True).encode()).hexdigest()[:16]
-        session = self._session(chamber)
-        seconds = (now - session.now).total_seconds() if session and view["in_session"] else 0
+        seconds = (now - self.task.about["began"]).total_seconds() if view["task"] else 0
         return {"version": latest, "seconds": int(seconds), "now": stamp(now) if now else "",
                 **({} if latest == version else {"view": view})}
 
@@ -321,10 +320,8 @@ class Office:
     def ask(self, ticket: str, question: str, context: str = "", today: str = "") -> None:
         """``today`` is the date in the browser. In Colab, Python runs somewhere else."""
         with self._lock:
-            if ticket == self._ticket:
+            if not self._free(ticket):
                 return
-            if self._deliberating():
-                raise SenateError("The senate is still in session. Wait for its ruling, or it is lost.")
             if self._stale or self._rules() != self._opened_by:  # the user has changed the constitution
                 self._reopen()
             chamber = self._chamber()
@@ -332,9 +329,17 @@ class Office:
                 raise SenateError("There is no question yet.")
             if missing := chamber.floor.missing():
                 raise SenateError(missing)
-            self._ticket, self._earlier, self.problem, self.message = ticket, chamber.session, "", ""
-            self.sitting = Sitting(lambda: chamber, question, context, date.fromisoformat(today) if today else None)
-            threading.Thread(target=self._conclude, args=(self.sitting, chamber.ledger), daemon=True).start()
+            self._earlier = chamber.session
+            self.sitting = Sitting(lambda: chamber, question, context, date.fromisoformat(today) if today else None,
+                                   self._about(ticket, "session", chamber))
+            self._begin(self.sitting, chamber)
+
+    def stop(self, ticket: str) -> None:
+        """What the user has asked for with this click, and nothing that has begun since. This does not wait for the
+        lock, because ``ask`` holds it while the senate opens."""
+        task = self.task
+        if task and task.about["ticket"] == ticket:
+            task.stop()
 
     def veto(self, bill_id: int, reason: str) -> None:
         """At once: while it waited for a look at the model lists, the next question could sign the ruling, or Colab
@@ -361,8 +366,7 @@ class Office:
 
     def demo(self, on: bool) -> None:
         with self._lock:
-            if self._deliberating():
-                raise SenateError("The senate is still in session.")
+            self._free()
             self.is_demo, self.sitting, self._stale = bool(on), None, True  # or a question could reach the other one
         self._work(self.LOOKING, lambda: None, reopen=True)
 
@@ -382,6 +386,27 @@ class Office:
         self._connect(name)
 
     # ---- behind them
+
+    @property
+    def at_work(self) -> bool:
+        """Whether there is something to stop."""
+        return self.task is not None and not self.task.done.is_set()
+
+    def _free(self, ticket: str = "") -> bool:
+        """Whether this click may begin something: one does so once, and there is only one thing at a time."""
+        if self.task and self.task.about["ticket"] == ticket:
+            return False
+        if self.at_work:
+            raise SenateError("The senate is still in session. Wait for its ruling, or press Stop first.")
+        return True
+
+    @staticmethod
+    def _about(ticket: str, kind: str, chamber: Chamber) -> dict[str, Any]:
+        return {"ticket": ticket, "kind": kind, "began": chamber.now()}
+
+    def _begin(self, task: Task, chamber: Chamber) -> None:
+        self.task, self.problem, self.message = task, "", ""
+        threading.Thread(target=self._conclude, args=(task, chamber.ledger), daemon=True).start()
 
     def _connect(self, name: str) -> None:
         """The user may need minutes for a login. So it does not keep the rest of the page waiting."""
@@ -436,8 +461,9 @@ class Office:
         return self.sitting is not None and not self.sitting.done.is_set()
 
     def _session(self, chamber: Chamber | None) -> Session | None:
-        """The session on the page. None as long as the latest question has none yet."""
-        session = chamber.session if chamber and self.sitting else None
+        """The session on the page. None as long as the latest question has none yet, and none that was stopped, or some
+        senators would seem to be writing for ever."""
+        session = chamber.session if chamber and self.sitting and not self.sitting.stopped else None
         return None if session is self._earlier else session
 
     def _work(self, doing: str, work: Callable[[], None], *, reopen: bool = False, clicked: bool = True) -> None:
@@ -496,12 +522,12 @@ class Office:
         if not ledger.dry_run:
             self._after(ledger)
 
-    def _conclude(self, sitting: Sitting, ledger: Ledger) -> None:
+    def _conclude(self, task: Task, ledger: Ledger) -> None:
         """Bring the page up to date when a session has ended. The ruling is saved first, because a look at everything
         takes seconds, in which the user can go to the demo, or Colab can end."""
-        sitting.done.wait()
-        if sitting.error:
-            self.problem = sitting.error
+        task.done.wait()
+        if task.error:
+            self.problem = task.error
         self._attempt(lambda: self._save(ledger))
         if self._stale:
             self._attempt(self._reopen)
@@ -515,6 +541,7 @@ class Office:
         connecting = frozenset(self.setup.connecting)
         busy, status, scores, roster, sitting = self.busy, self.status, self.scores, self.roster, self.sitting
         session, deliberating = self._session(chamber), sitting is not None and not sitting.done.is_set()
+        task = self.task if self.at_work else None
         who = Directory(roster, scores)
         setup = self.setup.rows({**status["hosts"], **status["leaders"]} if status else {}, connecting)
         leaders = [row for row in setup if row["name"] in LABS]
@@ -526,7 +553,8 @@ class Office:
             "demo": self.is_demo, "in_turn": self.in_turn, "busy": busy, "problem": self.problem,
             "message": self.message,
             "caution": "" if self.is_demo else self.caution,
-            "in_session": deliberating, "stage": sitting.stage if deliberating else "",
+            "in_session": deliberating, "stage": task.stage if task else "",
+            "task": {name: task.about[name] for name in ("ticket", "kind")} if task else None,
             "quarter": status["quarter"] if status else "", "next_quarter": status["next_quarter"] if status else "",
             "midterms_due": bool(status and status["midterms_due"]),
             "midterms_held": last["held_at"] if last and last["quarter"] == status["quarter"] else "",

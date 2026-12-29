@@ -174,7 +174,7 @@
     <textarea id="ms-question" placeholder="Which of these two designs should we build, and why?"></textarea>
     <details class="small"><summary>Add facts, code or documents</summary>
       <textarea id="ms-context" aria-label="Facts, code or documents" placeholder="The models see nothing but your question and this."></textarea></details>
-    <div class="bar"><button class="main" id="ms-ask">Ask the senate</button><p class="small dim now"><span id="ms-now" role="status"></span> <span id="ms-clock"></span></p></div>
+    <div class="bar"><button class="main" id="ms-ask">Ask the senate</button><p class="small dim now"><span id="ms-now" role="status"></span> <span id="ms-clock"></span></p><button type="button" id="ms-stop" hidden>Stop</button></div>
   </form>
 </div>
 
@@ -342,7 +342,7 @@ const poll = async () => {
   try { await talk('state', version); }
   catch (error) { console.error(error); if (++failures > 4) lost(error); }
   finally { clearTimeout(slow); if (late) version = ''; }  // so that the next answer brings the whole view, and this text goes away
-  timer = setTimeout(poll, !view || view.in_session || view.busy ? 900 : 4000);
+  timer = setTimeout(poll, !view || view.task || view.busy ? 900 : 4000);
 };
 const act = async (...args) => {
   const print = JSON.stringify(args);
@@ -363,7 +363,7 @@ const notices = items => draw($('notices'), items, item => el('div', {class: ite
 const tick = () => {
   if (!view) return;
   const passed = Date.now() - heard, total = seconds + (view.demo ? 0 : Math.floor(passed / 1000));
-  $('clock').textContent = view.in_session ? Math.floor(total / 60) + ':' + String(total % 60).padStart(2, '0') : '';
+  $('clock').textContent = view.task ? Math.floor(total / 60) + ':' + String(total % 60).padStart(2, '0') : '';
   for (const node of document.querySelectorAll('.ms [data-until]')) {
     const minutes = Math.max(0, Math.ceil((Date.parse(node.dataset.until) - now - passed) / 60000)), hours = Math.floor(minutes / 60);
     node.querySelector('.left').textContent = [hours && hours + ' h', (minutes % 60 || !hours) && minutes % 60 + ' min'].filter(Boolean).join(' ') + ' left to veto';
@@ -386,7 +386,7 @@ const render = () => {
   const hosts = view.setup.filter(row => row.variable), usable = view.demo || hosts.some(row => row.ready), speaker = chair(), due = view.leaders.find(leader => leader.speaker);
   $('when').textContent = view.busy ? view.busy + ' …' : speaker ? `${view.quarter}. ` + (!speaker.ready ? 'No leader is set up, so there is no Speaker.' : `The Speaker is ${speaker.name}` + (speaker === due ? '.' : `, because ${due.name} is not set up.`)) : '';
   $('demo').textContent = view.demo ? 'End the demo' : 'Watch a demo';
-  $('demo').disabled = view.in_session || !!view.busy;
+  $('demo').disabled = !!view.task || !!view.busy;
   notices([
     view.demo && {key: 'demo', text: 'This is a demo with made-up models and scripted answers. Ask anything' + (view.in_turn ? ', and then ask again: every question goes another way.' : '.')},
     view.problem && {key: 'problem', bad: true, text: view.problem},
@@ -404,15 +404,16 @@ const render = () => {
 
   const open = view.rulings.filter(ruling => ruling.veto_until);
   desk(open);
-  $('ask').disabled = view.in_session || !usable && !hosts.some(row => row.state);  // a host that has a key and refuses may be ready the next time
+  $('ask').disabled = !!view.task || !usable && !hosts.some(row => row.state);  // a host that has a key and refuses may be ready the next time
   $('ask').textContent = view.in_session ? 'In session' : 'Ask the senate';
   if (asked && !view.in_session && view.latest && view.latest.ruling && view.latest.question === asked) {
     if ($('question').value === asked) $('question').value = '';
     if ($('context').value) $('context').closest('details').open = true;  // the next question may need the facts as well. If not, the reader sees them
     asked = null;
   }
-  $('now').classList.toggle('clamp', view.in_session);  // or a long message would push down what the reader is about to tap. The seat has it all
-  $('now').textContent = view.in_session ? (view.session && view.session.now || view.stage)
+  $('stop').hidden = !view.task;
+  $('now').classList.toggle('clamp', !!view.task);  // or a long message would push down what the reader is about to tap. The seat has it all
+  $('now').textContent = view.task ? (view.in_session && view.session && view.session.now || view.stage)
     : open.length && view.question_signs ? 'Your next question makes the ruling on your desk final.'
     : 'Leave out secrets and personal data. The hosts of free models may keep what you write and train on it.';
   reader();
@@ -655,6 +656,7 @@ $('question').addEventListener('keydown', event => { if (event.key === 'Enter' &
 $('demo').addEventListener('click', () => { settingUp = null; reading = undefined; chosen = ''; act('demo', !view.demo); });
 $('setup-button').addEventListener('click', () => { settingUp = $('setup').hidden; render(); });
 $('look').addEventListener('click', () => act('look'));
+$('stop').addEventListener('click', () => { if (view.task) act('stop', view.task.ticket); });
 /* What is copied leaves the colours of this page behind, or it would be a dark patch in a mail. Code, items of a list and cells of a table take along
    what is around them. A single item or cell does not, or a word out of it would arrive as a list. */
 document.getElementById('ms').addEventListener('copy', event => {

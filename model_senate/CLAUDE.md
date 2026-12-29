@@ -60,6 +60,8 @@ under a faked clock in another quarter. After a change to a rule, break the rule
 - **The reader never sees a label such as `Bill_4`,** because the ledger numbers its bills, too.
 - **A call of the page returns at once.** In Colab, one that waits blocks the notebook. What takes time runs in a
   thread.
+- **Every call of a model belongs to an errand** (`ERRAND` in `whip.py`), so that Stop reaches it. A thread that
+  makes such calls is begun with `in_thread`. Whatever is recorded at the end comes after `settle`.
 - **The leaders are coding agents.** Every tool that a call does not need is switched off, and they get no key.
 - **The ledger has a version.** Whoever adds to it converts older files when they are opened, in one transaction. Add
   tables, not columns: an app can keep its MCP server for weeks, and that older program must be able to go on writing

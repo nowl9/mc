@@ -56,7 +56,7 @@ from model_senate.chamber import (  # noqa: E402
 from model_senate.config import (  # noqa: E402
     LEADERS, ConfigError, ConstitutionConfig, SenateError, from_dict, load_constitution, resolve_db_path)
 from model_senate.hosts import Floor, Nvidia, Vercel  # noqa: E402
-from model_senate.ledger import Ballot, Bill, Ledger, LedgerError, Score, Seat, SessionRecord  # noqa: E402
+from model_senate.ledger import Ballot, Bill, Ledger, LedgerError, Score, Seat, SessionRecord, stamp  # noqa: E402
 from model_senate.providers import (  # noqa: E402
     ChatGPT, Claude, ClaudeAPI, ClaudeCode, Gemini, Leader, OpenRouter, ProviderError, Reply)
 from model_senate.replies import (  # noqa: E402
@@ -5506,6 +5506,25 @@ def test_a_ruling_that_turns_out_wrong_can_be_recalled(make):
             senate.chamber.veto(bill, "again", late=late)
 
 
+def test_a_recall_is_told_from_a_veto(make, browser):
+    """Also in a demo, where no time passes between two clicks, and on the page, whoever has recalled it."""
+    senate = make(seats=3)
+    shown = Page(senate)
+    bill = shown.ask("ONE")["latest"]["bill_id"]
+    shown.ask("TWO")
+    recalled_at = senate.clock.now() + timedelta(seconds=1)
+    senate.chamber.veto(bill, "It was wrong", late=True)
+    assert shown.state()["rulings"][1]["status"] == "recalled"
+    with pytest.raises(LedgerError, match=re.escape(f"already vetoed at {stamp(recalled_at)}")):
+        senate.chamber.veto(bill, "again", late=True)
+    out = browser("""
+        await click(byId['past-list'].children[1].children[0]);
+        out.text = byId.reader.textContent; out.past = byId['past-list'].textContent;
+    """, shown.office.call("state"))
+    assert out["text"].startswith("Turned out wrong") and "It turned out wrong: It was wrong" in out["text"]
+    assert "Alpha 120B, turned out wrong, " in out["past"]
+
+
 def test_what_is_recalled_in_time_is_vetoed(make):
     senate = make()
     bill = senate.ask().bill_id
@@ -6993,7 +7012,7 @@ def test_an_app_can_ask_again_if_it_was_the_line_that_failed(make):
 @cases("meanwhile, veto_until, signs_it", {
     "nothing": (None, "2026-12-25T12:00:45+00:00", True),
     "a question in another app signed its bill": (
-        lambda senate: senate.ledger.pocket_sign(senate.clock.now(), timedelta(days=1), new_query=True), None, False),
+        lambda senate: senate.ledger.pocket_sign(senate.clock.now(), timedelta(0)), None, False),
     "the ledger broke": (lambda senate: senate.ledger.close(), "2026-12-25T12:00:45+00:00", True),
 })
 def test_a_ruling_that_is_fetched_late_tells_whether_it_can_be_vetoed(
@@ -7394,7 +7413,7 @@ def test_a_ruling_says_how_to_veto_it(capsys, tmp_path, rules, by_the_next_quest
         (tmp_path / "rules.json").write_text(json.dumps(rules))
         options += ["--constitution", str(tmp_path / "rules.json")]
     code, output, _ = run_cli(capsys, *options, "ask", "What now?")
-    assert code == 0 and ("or as soon as the next question is asked" in output) is by_the_next_question
+    assert code == 0 and ("or by the ruling on your next question" in output) is by_the_next_question
     told = shlex.split(re.search(r"unless you veto it:\n  (.+)$", output, re.MULTILINE)[1])
     assert told[:3] == [Path(sys.executable).name, "-m", "model_senate.cli"] and told[3:-3] == options
     code, output, _ = run_cli(capsys, *told[3:])
@@ -7483,7 +7502,7 @@ All 3 other senators voted for this answer, and nobody challenged it.
 
 The Speaker who wrote this up is ChatGPT (chatgpt-routine).
 
-This is bill 2, by alpha/alpha-120b:free. It is signed on 2026-12-25 12:00 UTC, or as soon as the next question is asked, unless you veto it:
+This is bill 2, by alpha/alpha-120b:free. It is signed on 2026-12-25 12:00 UTC, or by the ruling on your next question, unless you veto it:
   {PYTHON} -m model_senate.cli veto 2 'your reason'
 """  # noqa: E501
     assert read("status") == f"""\
@@ -7591,7 +7610,7 @@ Midterms of 2027-Q1
   lost its seat          merit  why          gained it
   delta/delta-120b:free      0  least merit  echo/echo-120b:free
 
-This is bill 8, by alpha/alpha-120b:free. It is signed on 2027-01-03 12:00 UTC, or as soon as the next question is asked, unless you veto it:
+This is bill 8, by alpha/alpha-120b:free. It is signed on 2027-01-03 12:00 UTC, or by the ruling on your next question, unless you veto it:
   {PYTHON} -m model_senate.cli veto 8 'your reason'
 
 Warnings
@@ -7804,7 +7823,7 @@ def test_the_live_senate_gets_its_keys_its_leaders_its_rules_and_its_ledger(tmp_
     for name, host in chamber.floor.hosts.items():
         pacer = host._pacer
         assert host._config is pacer._config is chamber.config and pacer._host == name
-        assert (pacer.now, pacer._sleep, pacer.ledger) == (time.time, time.sleep, chamber.ledger), "a real pause"
+        assert (pacer.now, pacer._sleep, pacer.ledger) == (time.time, whip.pause, chamber.ledger), "a real pause"
         assert host._send is providers.send
     assert chamber.whip._get is providers.fetch
     assert chamber.clock is time.monotonic and chamber.workers >= chamber.config.max_seats
@@ -7877,7 +7896,8 @@ class Page:
         return do
 
     def ask(self, question: str = "QUESTION", ticket: str | None = None) -> dict:
-        sessions = self.concluded + (ticket is None or ticket != self.office._ticket)
+        latest = self.office.task and self.office.task.about["ticket"]
+        sessions = self.concluded + (ticket is None or ticket != latest)
         self.call("ask", ticket or f"{question} {time.monotonic()}", question)
         until(lambda: self.concluded == sessions)
         return self.state()
@@ -9968,6 +9988,224 @@ def test_the_panel_of_a_leader_stays_open_when_the_court_convenes(make, browser)
     assert "Claude" in out["before"] and "Votes for the answer of" in out["after"] and "Claude" in out["after"]
 
 
+# ------------------------------------------------------------------------------------------ Stop
+
+
+def hold(senate: Senate, stage: str) -> tuple[threading.Event, list[str]]:
+    """The models of this stage think until the event is set. The list holds those who have begun."""
+    gate, begun, usual = threading.Event(), [], senate.reply
+
+    def reply(who, system, *rest):
+        if system.startswith(STAGES[stage]):
+            begun.append(who)
+            assert gate.wait(20)
+        return usual(who, system, *rest)
+
+    senate.reply = reply
+    return gate, begun
+
+
+@pytest.mark.parametrize("stage, busy", [("frame", 1), ("propose", 4), ("vote", 4), ("review", 4), ("write_up", 1)])
+def test_a_session_can_be_stopped_at_every_stage(make, stage, busy):
+    """The page is free at once. What the models have begun goes on, but nothing else begins and nothing is recorded."""
+    senate = make(seats=4, bench=1, workers=8)
+    senate.challenges["bravo"] = "{alpha}: it adds up wrongly"
+    shown = Page(senate)
+    shown.ask("ONE")
+    desk, (gate, begun) = shown.desk, hold(senate, stage)
+    shown.call("ask", "two", "TWO")
+    until(lambda: len(begun) == busy)
+    view = shown.call("stop", "two")
+    assert (view["in_session"], view["task"], view["session"], view["latest"]) == (False, None, None, None)
+    until(lambda: shown.concluded == 2)
+    asked = len(senate.calls)
+    gate.set()
+    until(lambda: len(senate.calls) == asked + busy and senate.ledger.unfinished_sessions() == [])
+    assert [each["question"] for each in senate.ledger.recent_sessions()] == ["ONE"]
+    assert shown.desk == desk, "the question that was stopped has signed nothing"
+    assert shown.state()["problem"] == "" and shown.ask("THREE")["latest"]["ruling"]
+
+
+def test_a_session_can_be_stopped_before_it_has_begun(make):
+    """The whip can take a while, too. No midterms are held then, and the page never goes back to a stopped session."""
+    senate = make(seats=3, bench=2)
+    shown, whip = Page(senate), senate.chamber.whip
+    shown.ask("ONE")
+    senate.clock.moment += timedelta(days=100)  # midterms are due
+    for name, held in (("convene", False), ("hold_midterms", True)):
+        gate, begun, usual = threading.Event(), [], getattr(whip, name)
+        setattr(whip, name, lambda *args, begun=begun, gate=gate, usual=usual, **options: (
+            begun.append(1), gate.wait(20), usual(*args, **options))[-1])
+        asked, ticket = len(senate.calls), f"stopped while they {name}"
+        shown.call("ask", ticket, "TWO")
+        until(lambda begun=begun: begun)
+        assert not shown.call("stop", ticket)["in_session"]
+        setattr(whip, name, usual)
+        gate.set()
+        time.sleep(0.3)
+        assert (senate.ledger.last_midterms() is not None) is held and len(senate.calls) == asked
+    assert senate.chamber.session.question == "ONE"
+
+
+def test_a_ruling_is_either_on_record_or_stopped(make, monkeypatch):
+    """Whoever presses the button at the last moment gets one of the two, and never a ruling that nobody shows."""
+    senate = make(seats=2, pocket_sign_on_next_query=False)
+    shown, lot, met, last_moment = Page(senate), random.Random(7), Counter(), threading.Event()
+    settle, record = whip.Errand.settle, senate.ledger.record_session
+
+    def slowly(work, *args, **options):
+        last_moment.set()
+        time.sleep(lot.random() / 200)
+        return work(*args, **options)
+
+    monkeypatch.setattr(whip.Errand, "settle", lambda self: slowly(settle, self))
+    senate.ledger.record_session = lambda *args, **options: slowly(record, *args, **options)
+    for number in range(80):
+        last_moment.clear()
+        shown.office.call("ask", ticket := f"QUESTION {number}", ticket)
+        assert last_moment.wait(20)
+        time.sleep(lot.random() / 100)
+        shown.office.call("stop", ticket)
+        until(lambda sessions=number + 1: shown.concluded == sessions)
+        view = shown.state()
+        time.sleep(0.02)  # for a thread that would still write
+        recorded = ticket in [each["question"] for each in senate.ledger.recent_sessions(1)]
+        assert recorded == bool(view["session"]) == bool(view["latest"] and view["latest"]["question"] == ticket)
+        met[recorded] += 1
+    assert min(met[True], met[False]) > 5, "both have happened"
+
+
+def test_a_click_stops_only_what_it_was_meant_for(make):
+    senate = make(seats=3)
+    shown = Page(senate)
+    shown.ask("ONE", ticket="one")
+    assert shown.call("stop", "one")["latest"]["ruling"] and len(shown.desk) == 1, "it is too late for that"
+    with shown.in_session(senate, "TWO"):
+        assert shown.call("stop", "one")["in_session"], "the click comes from a tab that lags behind"
+    assert shown.view["latest"]["question"] == "TWO"
+
+
+def test_a_stopped_session_leaves_its_slots_to_the_next_one(make):
+    """Otherwise, the next question would wait for as long as the stopped one had planned to take."""
+    senate = make(seats=5, workers=8)
+    shown, pacer, waiting = Page(senate), senate.router._pacer, []
+    sleep, pacer._sleep = pacer._sleep, lambda seconds: (waiting.append(seconds), whip.pause(20))  # in real time
+    shown.call("ask", "one", "ONE")
+    until(lambda: len(waiting) == 4 and senate.asked("propose"))
+    shown.call("stop", "one")
+    until(lambda: senate.ledger.unfinished_sessions() == [] and shown.concluded == 1)
+    assert senate.ledger.booked_until() == senate.clock.time() + 3.5, "after the only call that was made"
+    assert len(senate.asked("propose")) == 1 == senate.ledger.requests_on(senate.clock.now())
+    pacer._sleep, senate.chamber.workers = sleep, 1
+    senate.calls.clear()
+    began = senate.clock.time()
+    assert shown.ask("TWO")["latest"]["question"] == "TWO"
+    assert next(call for call in senate.calls if call.stage == "propose").at == began + 3.5
+
+
+def test_the_note_of_a_session_stays_when_the_stopped_one_ends(make):
+    """Both belong to the same process, and a call that has begun can go on for minutes."""
+    senate = make(seats=3, workers=8)
+    shown = Page(senate)
+    gate, begun = hold(senate, "propose")
+    for number, question in enumerate(("ONE", "TWO"), 1):
+        shown.call("ask", question, question)
+        until(lambda number=number: len(begun) == 3 * number)
+        if question == "ONE":
+            shown.call("stop", question)
+            until(lambda: shown.concluded == 1)
+    held, _ = hold(senate, "vote")
+    gate.set()
+    until(lambda: shown.state()["session"]["stage"] == "vote")
+    time.sleep(0.2)
+    assert [each["question"] for each in senate.ledger.unfinished_sessions()] == ["TWO"]
+    held.set()
+    until(lambda: shown.concluded == 2 and senate.ledger.unfinished_sessions() == [])
+
+
+def test_a_command_that_is_ended_has_not_failed(anthropic_sdk, make, tmp_path):
+    """Or the key would be used, and billed, for an answer that nobody waits for, and then the next leader be asked. The
+    page does not wait for the command, which may not listen."""
+    python_script(tmp_path, "claude", f"""
+import json, signal, sys, time
+if sys.argv[1] == "auth":
+    print(json.dumps({{"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "any plan"}}))
+else:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    open({str(tmp_path / "begun")!r}, "w").close()
+    time.sleep(30)
+""")
+    senate = make(seats=3)
+    senate.chamber.leaders["chatgpt"] = Claude(CONFIG, "sk-ant-key")  # whoever is the Speaker
+    shown, patience = Page(senate), pytest.MonkeyPatch()
+    patience.setattr(providers, "GRACE_SECONDS", 1)
+    shown.call("ask", "one", "ONE")
+    until((tmp_path / "begun").exists)
+    (tmp_path / "begun").unlink()
+
+    def another() -> None:  # that has nothing to do with the session
+        with contextlib.suppress(ProviderError):
+            Claude(CONFIG, "").complete("", "")
+
+    threading.Thread(target=another, daemon=True).start()
+    until((tmp_path / "begun").exists)
+    started = time.monotonic()
+    assert not shown.call("stop", "one")["in_session"] and time.monotonic() - started < 0.5
+    until(lambda: len(providers._running) == 1)
+    time.sleep(0.2)
+    assert senate.calls == [] and anthropic_sdk.requests == [] and len(providers._running) == 1
+    providers.stop(*providers._running)
+    until(lambda: not providers._running)
+    patience.undo()
+
+
+def test_a_ruling_signs_what_was_there_when_the_question_came(make):
+    """Meanwhile, the user can still veto it. And another program can deliver a ruling that nobody has seen yet."""
+    senate = make(seats=3)
+    shown = Page(senate)
+    first = shown.ask("ONE")["latest"]["bill_id"]
+    with shown.in_session(senate, "TWO"):
+        assert shown.desk == [first]
+        another = make(seats=3, start=senate.clock.now() + HOUR)
+        theirs = another.ask("THEIRS").bill_id
+        senate.clock.moment = another.clock.moment
+    assert shown.desk == [shown.view["latest"]["bill_id"], theirs]
+
+
+def test_a_question_without_a_ruling_signs_nothing(make):
+    senate = make()
+    first = senate.ask().bill_id
+    senate.down = dict.fromkeys(FAMILIES, RATE_LIMITED)
+    assert senate.ask().decided_by == "nobody" and [bill["id"] for bill in senate.ledger.pending_bills()] == [first]
+
+
+def test_a_ruling_that_cannot_be_recorded_signs_nothing(make, tmp_path):
+    senate = make()
+    first = senate.ask().bill_id
+    with contextlib.closing(sqlite3.connect(tmp_path / "senate.db")) as db:
+        db.execute("CREATE TRIGGER full BEFORE INSERT ON bills BEGIN SELECT RAISE(FAIL, 'the disk is full'); END")
+    assert senate.ask().ruling and [bill["id"] for bill in senate.ledger.pending_bills()] == [first]
+
+
+def test_the_button_that_stops_a_session(make, browser):
+    senate = make(seats=3)
+    shown = Page(senate)
+    before = shown.office.call("state")
+    with shown.in_session(senate, "WHY?"):
+        during, ticket = shown.office.call("state"), shown.view["task"]["ticket"]
+        shown.call("stop", ticket)
+    out = browser("""
+        type(byId.question, 'WHY?');
+        out.before = byId.stop.hidden;
+        await submit(byId.form); out.during = [byId.stop.hidden, byId.ask.disabled];
+        await click(byId.stop);
+        out.after = [byId.stop.hidden, byId.ask.disabled, byId.question.value, byId.way.hidden];
+        out.sent = sent.filter(([name]) => name === 'stop');
+    """, before, during, during, shown.office.call("state"))
+    assert out == {"before": True, "during": [False, True], "after": [True, False, "WHY?", True],
+                   "sent": [["stop", ticket]]}, "the question stays in its field"
+
+
 # ------------------------------------------------------------------------------------------ Google Colab
 
 
@@ -10489,10 +10727,11 @@ def test_what_was_recorded_before_the_drive_was_connected_is_not_lost(google, tm
     with contextlib.closing(Senate(folder / "senate.db").ledger):
         pass
     assert colab.office.caution.startswith("Colab forgets this senate when the session ends.")
-    colab.office.sitting = SimpleNamespace(done=threading.Event(), stage="", outcome=None)
+    colab.office.task = SimpleNamespace(done=threading.Event(), stage="", about=colab.office._about(
+        "", "session", colab.office.chamber))
     colab.start(keep_in_drive=True)
     assert "When it has ruled, run the cell again" in colab.office.message and len(google.shown) == 2
-    colab.office.sitting = None
+    colab.office.task = None
     colab.start(keep_in_drive=True)
     assert colab.office.caution == ""
     aside, = (file for file in folder.iterdir() if file.name != "senate.db")

@@ -110,7 +110,7 @@ def ask_text(result: Mapping[str, Any], command: Sequence[str]) -> str:
     if result["midterms"]:
         parts.append(midterms_text(result["midterms"]))
     if result["bill_id"]:
-        sooner = ", or as soon as the next question is asked," if result["next_question_signs_it"] else ""
+        sooner = ", or by the ruling on your next question," if result["next_question_signs_it"] else ""
         parts.append(f"This is bill {result['bill_id']}, by {result['author']}. It is signed on "
                      f"{moment(result['veto_until'])}{sooner} unless you veto it:\n"
                      f"  {shlex.join([*command, 'veto', str(result['bill_id']), 'your reason'])}")

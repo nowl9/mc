@@ -467,6 +467,11 @@ class Ledger:
             self._set_meta(db, _of(host, "next_request_at"), repr(slot + spacing))
         return slot
 
+    def return_slot(self, spacing: float, host: str = OPENROUTER) -> None:
+        """Give back a slot that nobody will use, so that the next free one is earlier by as much."""
+        with self._transaction() as db:
+            self._set_meta(db, _of(host, "next_request_at"), repr(self.booked_until(host) - spacing))
+
     def booked_until(self, host: str = OPENROUTER) -> float:
         """The start of the next free slot."""
         return float(self._get_meta(_of(host, "next_request_at")) or 0)
@@ -584,9 +589,15 @@ class Ledger:
 
     # ---------------------------------------------------------------- sessions
 
-    def record_session(self, record: SessionRecord) -> int | None:
-        """Write a finished session in one transaction. Returns the enacted bill's id."""
+    def record_session(self, record: SessionRecord, *, sign: bool = False) -> int | None:
+        """Write a finished session in one transaction. Returns the enacted bill's id. With ``sign``, its ruling signs
+        the bills that the user could see when the question came. A session that is stopped before this signs nothing,
+        and neither does one without a ruling."""
         with self._transaction() as db:
+            if sign and record.enacted:
+                db.execute("UPDATE bills SET status = 'signed', closed_at = ? "
+                           "WHERE status = 'pending' AND enacted_at <= ?",
+                           (stamp(record.enacted_at), stamp(record.convened_at)))
             session = db.execute(
                 "INSERT INTO sessions (convened_at, quarter, question, context, speaker, decided_by, ruling, dissent, "
                 "record) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -636,12 +647,12 @@ class Ledger:
             for note in self._session_notes():
                 if not alive(note["process"]):
                     db.execute("DELETE FROM meta WHERE key = ?", (f"{SESSION_IN}{note['process']}",))
-            self._set_meta(db, key, json.dumps({"convened_at": stamp(now), "question": question}))
+            self._set_meta(db, key, note := json.dumps({"convened_at": stamp(now), "question": question}))
         try:
             yield
-        finally:
+        finally:  # the user can have stopped this one, and then the note can be the next one's by now
             with contextlib.suppress(LedgerError), self._transaction() as db:
-                db.execute("DELETE FROM meta WHERE key = ?", (key,))
+                db.execute("DELETE FROM meta WHERE key = ? AND value = ?", (key, note))
 
     def _session_notes(self) -> list[dict[str, Any]]:
         return [{"process": int(row["key"].removeprefix(SESSION_IN)), **json.loads(row["value"])}
@@ -685,15 +696,15 @@ class Ledger:
 
     # ---------------------------------------------------------------- the Executive
 
-    def pocket_sign(self, now: datetime, window: timedelta, *, new_query: bool = False) -> list[int]:
-        """Sign every pending bill whose veto window has closed, or every pending bill when a new query arrives. The
-        window closes at its time, even if nobody looks at the ledger for weeks."""
+    def pocket_sign(self, now: datetime, window: timedelta) -> list[int]:
+        """Sign every pending bill whose veto window has closed. It closes at its time, even if nobody looks at the
+        ledger for weeks. ``record_session`` signs the others."""
         with self._transaction() as db:
             ends = {row["id"]: datetime.fromisoformat(row["enacted_at"]) + window
                     for row in db.execute("SELECT id, enacted_at FROM bills WHERE status = 'pending'")}
-            due = [bill_id for bill_id, end in ends.items() if new_query or end <= now]
+            due = [bill_id for bill_id, end in ends.items() if end <= now]
             db.executemany("UPDATE bills SET status = 'signed', closed_at = ? WHERE id = ?",
-                           [(stamp(min(now, ends[bill_id])), bill_id) for bill_id in due])
+                           [(stamp(ends[bill_id]), bill_id) for bill_id in due])
         return due
 
     def pending_bills(self) -> list[dict[str, Any]]:
@@ -706,7 +717,8 @@ class Ledger:
         if not reason:
             raise LedgerError(f"a {'recall' if late else 'veto'} needs a reason")
         with self._transaction() as db:
-            bill = db.execute("SELECT bills.*, question FROM bills JOIN sessions ON sessions.id = session_id "
+            bill = db.execute("SELECT bills.*, question, vetoed_at FROM bills "
+                              "JOIN sessions ON sessions.id = session_id LEFT JOIN vetoes ON bill_id = bills.id "
                               "WHERE bills.id = ?", (bill_id,)).fetchone()
             if bill is None:
                 raise LedgerError(f"there is no bill {bill_id}")
@@ -714,11 +726,14 @@ class Ledger:
                 raise LedgerError(f"bill {bill_id} was defeated on the floor, so there is nothing to veto")
             signed = bill["status"] == "signed"
             if bill["status"] != "pending" and not (signed and late):
-                raise LedgerError(f"bill {bill_id} was already {bill['status']} at {bill['closed_at']}"
+                raise LedgerError(f"bill {bill_id} was already {bill['status']} at "
+                                  f"{bill['vetoed_at'] or bill['closed_at']}"
                                   + (". If it has turned out wrong, you can still recall it" if signed else ""))
             before = self.scores()
             db.execute("UPDATE bills SET status = 'vetoed', closed_at = ? WHERE id = ?",
                        (bill["closed_at"] if signed else stamp(now), bill_id))
+            if signed:  # a recall is told by that. In a demo, no time passes between two clicks
+                now = max(now, datetime.fromisoformat(bill["closed_at"]) + timedelta(seconds=1))
             db.execute("INSERT INTO vetoes VALUES (?, ?, ?)", (bill_id, reason, stamp(now)))
             changes = []
             for senator, after in sorted(self.scores().items()):
