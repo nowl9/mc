@@ -4,8 +4,8 @@ A senate of AI models from competing labs answers a hard question. The models an
 other's anonymous answers, and return one ruling with the strongest dissent. You can veto it. Use it as a page in your
 browser, in Google Colab, on the command line, or from any LLM app that speaks MCP.
 
-![The page after a demo session: your desk with an open decision, the senate in a half circle, the Speaker in front of
-it, and the Supreme Court](page.png)
+![The page after a demo session: your desk with an open decision, the ruling with its decision in one sentence, the
+senate in a half circle, the Speaker in front of it, and the Supreme Court](page.png)
 
 ## Open it in Google Colab
 
