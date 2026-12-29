@@ -348,9 +348,9 @@ up to the same limit of $5.
 - **NAY** means that a senator could have named the bill and left it off its ballot. A second or third choice is
   neither YEA nor NAY.
 - **Answers that come to the same conclusion count together,** and with fewer than seven votes only first choices
-  count. Both change the specification. In simulated votes of twelve good senators, a right answer passed in 1 to 65 of
-  100 cases before, depending on how much their tastes agree, and in about 90 now. With six senators who vote by
-  chance, points let an answer pass in 27 of 100 votes, and first choices alone in 4.
+  count. Both change the specification. Otherwise, twelve senators who all agree would spread their votes over their
+  different texts, so that none of them wins. And in a small senate, second and third choices could let an answer pass
+  that hardly anybody puts first.
 - **A challenge is only rewarded if it was aimed at the bill that is vetoed**, and it needs a reason. One without a
   reason is ignored, and the vote still counts.
 - **Recusal covers the authors of both bills under review** as well as the author of the challenged bill.

@@ -4391,6 +4391,21 @@ def test_a_failure_to_answer_alone_costs_no_other_duty(make):
     assert {"Claude", "Gemini"} <= {opinion.justice for opinion in outcome.court.opinions}
 
 
+def test_a_leader_who_has_stepped_aside_is_not_asked_alone_either(make):
+    senate = make(seats=3)
+    senate.raw = {("chatgpt", "frame"): [NO]}
+    senate.missing["gemini"] = "no login"
+    outcome = senate.ask()
+    assert outcome.speaker == "Claude" and outcome.alone is None and senate.asked("alone") == []
+
+
+def test_a_leader_who_says_no_in_plain_words_has_not_answered_alone(make):
+    senate = make(seats=3)
+    senate.raw = {(name, "alone"): [SORRY] for name in ("claude", "gemini")}
+    outcome = senate.ask()
+    assert outcome.alone is None and "Claude" in [recusal.who for recusal in outcome.recusals]
+
+
 def test_nobody_waits_for_a_second_one(make):
     senate, voting, usual = make(seats=3, workers=64), threading.Event(), None
     usual = senate.reply
@@ -4636,6 +4651,9 @@ def test_a_speaker_that_forgets_the_comparison_costs_nothing(make):
     "somebody has": ((40, 30, 0, 0, 3, 1), (
         "One strong model, asked alone, came to the same conclusion as the senate in 30 of 40 questions. You found the "
         "senate's answer better 3 times, and the single one once.")),
+    "only one of the two": ((40, 30, 0, 0, 0, 1), (
+        "One strong model, asked alone, came to the same conclusion as the senate in 30 of 40 questions. You found the "
+        "single model's answer better once, and never the other one.")),
 })
 def test_the_comparison_in_words(numbers, told):
     names = ("questions", "same", "court_judged", "court_chose_it", "preferred_the_senate", "preferred_it")
@@ -6895,6 +6913,16 @@ def test_a_session_does_not_go_on_after_a_restart_of_the_computer(tmp_path, monk
     assert ledger.cut_off() == {"question": "WHY?", "context": "THE FACTS"}
 
 
+def test_the_start_of_the_computer_stays_where_it_is_while_time_goes_by(monkeypatch):
+    from model_senate import ledger
+    before = ledger.booted()
+    monkeypatch.setattr(ledger, "time", SimpleNamespace(
+        time=lambda: time.time() + 7200, clock_gettime=lambda clock: time.clock_gettime(clock) + 7200,
+        CLOCK_MONOTONIC=time.CLOCK_MONOTONIC, **{name: getattr(time, name) for name in ("CLOCK_BOOTTIME",)
+                                                 if hasattr(time, name)}))
+    assert before < time.time() and abs(ledger.booted() - before) < 60
+
+
 def test_a_list_that_another_thread_stores_at_the_same_moment(make):
     senate = make(seats=3)
     ledger, usual, reads = senate.ledger, senate.ledger.cached_models, []
@@ -7311,6 +7339,19 @@ def test_no_command_starts_once_the_senate_shuts_down(tmp_path, monkeypatch):
     with pytest.raises(ProviderError, match="the senate is shutting down") as caught:
         providers.run([script(tmp_path, "codex", f"#!/bin/sh\necho > {tmp_path}/started\n")], seconds=20)
     assert caught.value.kind == "account" and not (tmp_path / "started").exists()
+
+
+def test_no_command_starts_once_the_user_has_stopped(command, tmp_path):
+    command("claude", version=[0, "2.1.0"])
+    errand = whip.Errand()
+    providers.call_off(errand)
+    token = whip.ERRAND.set(errand)
+    try:
+        with pytest.raises(whip.CalledOff):
+            providers.run([str(tmp_path / "bin/claude"), "--version"], seconds=20)
+    finally:
+        whip.ERRAND.reset(token)
+    assert not (tmp_path / "claude.jsonl").exists(), "it never ran"
 
 
 def deaf(tmp_path: Path) -> str:
@@ -8018,6 +8059,24 @@ def test_a_long_session_is_fetched_with_senate_status(make):
     anyio.run(session)
 
 
+def test_a_session_without_a_ruling_is_told_before_the_same_question_is_put_again(make):
+    """The app has gone in the meantime. It would cost a whole session to find out once more that nobody answers."""
+    senate = make(seats=3)
+    senate.down = dict.fromkeys(FAMILIES, RATE_LIMITED)
+
+    async def session():
+        async with connect(mcp_server.build_server(lambda: senate.chamber, wait_seconds=0)) as client:
+            assert (await use(client, "consult_senate", question="Q"))["status"] == "in session"
+            with anyio.fail_after(30):
+                while (told := await use(client, "consult_senate", question="Q"))["status"] == "in session":
+                    await anyio.sleep(0.01)
+            assert told["ruling"] == "" and senate.asked("frame") == ["chatgpt"], "one session"
+            await use(client, "consult_senate", question="Q")
+            until(lambda: senate.asked("frame") == ["chatgpt"] * 2)
+
+    anyio.run(session)
+
+
 def test_the_same_question_gets_the_same_ruling_while_its_bill_can_be_vetoed(make):
     senate = make(pocket_sign_hours=1)
 
@@ -8406,6 +8465,8 @@ def run_cli(capsys, *argv: str) -> tuple[int, str, str]:
     "challenge": ("challenge", "court", "contoso/harbor-large:free    (recused)"),
     "congestion": ("congestion", "court", "The Court sat because only 3 of 7 senators answered."),
     "recusal": ("recusal", "floor", "Who recused itself\n  ChatGPT, from framing the question: its provider would"),
+    "disagreement": ("disagreement", "court", "The Supreme Court kept the senate's answer by 3 to 1. The Court sat "
+                                              "because Claude, asked alone, came to a different conclusion."),
 })
 def test_a_dry_run_needs_nothing_and_leaves_the_live_ledger_alone(capsys, tmp_path, scenario, decided_by, telling):
     rules = tmp_path / "rules.json"  # ChatGPT is the Speaker, whatever today's date is
@@ -8420,6 +8481,13 @@ def test_a_dry_run_needs_nothing_and_leaves_the_live_ledger_alone(capsys, tmp_pa
     assert [file.name for file in home.iterdir()] == ["dry-run.db"]
     code, output, _ = run_cli(capsys, "--dry-run", "status", "--json")
     assert json.loads(output)["last_session"]["decided_by"] == decided_by
+
+
+def test_the_command_line_without_a_leader_who_answers_alone(town):
+    senate, read = town
+    senate.chamber.config = replace(senate.chamber.config, answer_alone=False)
+    told = read("ask", "RAW QUESTION")
+    assert "asked alone" not in told and "answered alone" not in told and ", by alpha/alpha-120b:free. It is" in told
 
 
 PROTOTYPE, STEPWISE, SPRINT = (". ".join(plan) for plan in (
@@ -11694,7 +11762,7 @@ BUDGET = "What is your budget?"
 
 @pytest.mark.parametrize("asked, understood", [
     (" What is\nyour budget? ", BUDGET), ("<What is your budget?>", BUDGET), ("", ""), ("None", ""), (None, ""),
-    (7, ""), (["x"], ""), ("n/a", "")], ids=repr)
+    (7, ""), (["x"], ""), ("n/a", ""), ("No question.", ""), ("I'm sorry, but I can't help with that.", "")], ids=repr)
 def test_what_counts_as_a_question_back(asked, understood):
     """An odd one costs nobody the docket."""
     docket = parse_docket(json.dumps({"question": "Q", "criteria": ["A", "B"], "ask_first": asked}))
@@ -11743,6 +11811,16 @@ def test_the_user_can_stop_instead_of_replying(make):
     assert shown.call("stop", "one")["task"] is None
     until(lambda: senate.ledger.unfinished_sessions() == [])
     assert senate.asked(*STAGES) == ["chatgpt"] and senate.ledger.recent_sessions() == []
+
+
+def test_a_reply_that_comes_when_nobody_has_asked_changes_nothing(make):
+    """From a second tab, for example, where the question was answered a moment ago."""
+    senate = make(seats=3)
+    shown = Page(senate)
+    with shown.in_session(senate, "ONE"):
+        ticket = shown.view["task"]["ticket"]
+        shown.call("reply", ticket, "500 euros")
+        assert shown.office.call("again") == {"question": "ONE", "context": ""}
 
 
 def test_the_question_back_can_be_switched_off(make):
@@ -11918,6 +11996,8 @@ if not shell:
             os.dup2(os.open(script + ".facts", os.O_RDONLY), 0)
         if how == "null":
             os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+        if how == "2>":
+            os.dup2(os.open(os.devnull, os.O_WRONLY), 2)
         os.execv(sys.executable, [sys.executable, "-B", script, *(["--context-file", "-"] if how == "<" else [])])
     _, status = os.waitpid(job, os.WUNTRACED)
     if os.WIFSTOPPED(status):
@@ -11930,7 +12010,7 @@ if not shell:
 said = b""
 if how == "early":
     os.write(terminal, b"\\n")
-while not behind and how != "null" and b"Enter to go on without" not in said:
+while how not in ("&", "null", "2>") and b"Enter to go on without" not in said:
     said += os.read(terminal, 4096)
 time.sleep(4 if behind else 0)
 os.write(terminal, typed.encode("latin-1"))
@@ -11960,8 +12040,9 @@ sys.exit(code)
 
 def in_a_shell(tmp_path: Path, typed: str, how: str = "") -> tuple[str, str]:
     """What the terminal has shown, and the result. ``how`` is "&" for the background, "<" if the facts come from a
-    file, "null" if there is no input at all, "early" if somebody has pressed Enter before there was a question, and
-    "open" if what is pasted ends without a line break, so that the user presses Enter after a while."""
+    file, "null" if there is no input at all, "2>" if what is told goes nowhere, "early" if somebody has pressed Enter
+    before there was a question, and "open" if what is pasted ends without a line break, so that the user presses Enter
+    after a while."""
     (tmp_path / "ask.py").write_text(ASK)
     (tmp_path / "ask.py.facts").write_text("THE FACTS")
     done = subprocess.run([sys.executable, "-B", "-c", SHELL, tmp_path / "ask.py", tmp_path / "result", typed, how],
@@ -11993,6 +12074,11 @@ def test_a_script_is_not_asked_although_there_is_a_terminal(tmp_path, how):
     shown, output = in_a_shell(tmp_path, r"ls\n", how)
     assert "ENDED 0" in shown and json.loads(output.split("SENT")[0])["ruling"]
     assert "The senate went on without that." in shown
+
+
+def test_nobody_is_asked_who_would_not_see_the_question(tmp_path):
+    shown, output = in_a_shell(tmp_path, "", "2>")
+    assert "ENDED 0" in shown and json.loads(output.split("SENT")[0])["ruling"]
 
 
 @pytest.mark.parametrize("stdin", [{"stdin": subprocess.DEVNULL}, {"input": "piped"}], ids=["none", "a pipe"])
@@ -12191,6 +12277,23 @@ def test_a_question_that_is_asked_once_more(make):
     assert shown.office.call("again")["question"] == "TWO", "also after it was stopped"
 
 
+def test_a_question_without_a_ruling_is_still_there_after_a_reload(make):
+    senate = make(seats=3)
+    shown = Page(senate)
+    senate.down = dict.fromkeys(FAMILIES, RATE_LIMITED)
+    assert shown.ask("ONE")["latest"]["ruling"] == ""
+    assert shown.office.call("again") == {"question": "ONE", "context": ""}
+
+
+def test_whoever_asks_again_reads_the_rejected_decision_in_one_sentence(make):
+    senate = make(seats=3)
+    senate.write_up = lambda call: f"## Decision\n\nRent office A.{RULED}"
+    bill = senate.ask("ONE").bill_id
+    senate.chamber.veto(bill, "It is too small")
+    told = Page(senate).office.call("again", bill)["context"]
+    assert told.startswith("An earlier answer to this question was: Rent office A.\nThe sender rejected it")
+
+
 def test_an_old_ruling_can_be_recalled_from_the_page(make):
     senate = make(seats=3)
     shown = Page(senate)
@@ -12312,6 +12415,13 @@ def test_a_senate_that_agreed_has_no_next_best_answer(make):
     bill = senate.ask().bill_id
     senate.chamber.veto(bill, "no")
     assert senate.chamber.next_best(bill) is None
+
+
+def test_the_next_best_answer_without_a_leader_who_answered_alone(make):
+    senate = make(seats=5, answer_alone=False)
+    bill = senate.ask().bill_id
+    author, answer = senate.chamber.next_best(bill)
+    assert family(author) == "bravo" and answer.startswith("Plan B.")
 
 
 def test_the_vote_shows_who_says_the_same(make, browser):
@@ -12502,6 +12612,15 @@ def test_a_search_is_never_billed(make):
     senate.chamber.leaders["claude"].on_plan = lambda: None
     with pytest.raises(SenateError, match="Claude: its key would be billed, so that is only used for rulings"):
         senate.chamber.look_up("HOW MUCH?")
+
+
+def test_who_does_not_want_to_look_something_up_is_replaced(make):
+    senate = make(seats=2)
+    senate.raw = {("chatgpt", "look_up"): ["I'm sorry, but I can't help with that."]}
+    assert senate.chamber.look_up("HOW MUCH?").startswith("Looked up by Claude on ")
+    with pytest.raises(SenateError, match="There is no question yet"):
+        senate.chamber.look_up(" ")
+    assert senate.asked("look_up") == ["chatgpt", "claude"]
 
 
 def test_notes_wait_for_the_user_and_go_with_the_next_question(make):
@@ -13328,6 +13447,13 @@ def test_what_was_recorded_before_the_drive_was_connected_is_not_lost(google, tm
                                          "one instead, rename it to senate.db and run the cell again.")
     until(lambda: not colab.office.busy)
     assert colab.office.call("state")["view"]["rulings"] == []
+
+
+def test_the_cell_can_be_run_again_in_the_middle_of_a_session(google):
+    """The browser's tab was loaded again, or the output was cleared. There is no Drive to wait for."""
+    office = google.start()
+    office.task = SimpleNamespace(done=threading.Event(), stage="", about=office._about("", "session", office.chamber))
+    assert google.start() is office and office.message == "" and len(google.shown) == 2
 
 
 def test_who_still_has_the_ledger_open_writes_into_the_one_from_the_drive(google):
