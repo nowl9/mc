@@ -509,7 +509,7 @@ def call_off(errand: Errand) -> None:
     at once: some commands take a while to end."""
     if errand.call_off():
         for process, owner in list(_running.items()):
-            if owner is errand:
+            if errand in (owner, owner.whole):
                 threading.Thread(target=stop, args=(process,), daemon=True).start()
 
 
@@ -778,6 +778,10 @@ class Gemini(Leader):
     def missing(self) -> str:
         return "" if self._in_colab() else self._command_missing()
 
+    def readiness(self) -> str:
+        small = self._in_colab() and self._command_missing()
+        return "ready, with the smaller model that comes with Colab" if small else super().readiness()
+
     def model(self, *, court: bool = False) -> str:
         return self._colabs_own()[0] if self._in_colab() and self._command_missing() else self._model
 
@@ -982,7 +986,7 @@ class ClaudeCode(Leader):
         return start, result, limits, author, declined
 
 
-class ClaudeAPI:
+class ClaudeAPI(Leader):
     """Claude through the Anthropic API. The key's account is billed for every token.
 
     The API offers to have a smaller model answer a question that Claude's safeguards stop (``fallbacks``). The senate
@@ -996,6 +1000,9 @@ class ClaudeAPI:
         self._key = api_key.strip()
 
     model = ClaudeCode.model
+
+    def on_plan(self) -> None:
+        return None
 
     def missing(self) -> str:
         if not self._key:
@@ -1062,7 +1069,7 @@ class Claude(Leader):
         return "ready, through ANTHROPIC_API_KEY, which is billed" if billed else "ready"
 
     def on_plan(self) -> Leader | None:
-        return next((route for route in self._routes if isinstance(route, ClaudeCode)), None)
+        return next(filter(None, (route.on_plan() for route in self._routes)), None)
 
     def complete(self, system: str, user: str, *, court: bool = False) -> Reply:
         why, failure = "", None  # why the login gave no answer, and what to raise if the key gives none either

@@ -264,6 +264,7 @@ class SessionRecord:
     ballots: Sequence[Ballot]
     enacted: str | None  # the label of the winning bill
     details: Mapping[str, Any]
+    alone: Mapping[str, Any] | None = None  # what one leader has answered without the senate
 
 
 @dataclass(frozen=True)
@@ -631,6 +632,10 @@ class Ledger:
                      ballot.problem))
                 db.executemany("INSERT INTO same_answers VALUES (?, ?)",
                                [(ids[label], ballot.senator) for label in ballot.same])
+            if record.alone:
+                db.execute("INSERT INTO answers_alone (session_id, leader, model, answer, agrees, difference) VALUES "
+                           "(:session, :leader, :model, :answer, :agrees, :difference)",
+                           {"session": session, **record.alone})
         return ids[record.enacted]
 
     def has_sat(self) -> bool:
@@ -687,6 +692,7 @@ class Ledger:
                     "warnings": record.get("warnings", []),
                     "recusals": record.get("recusals", []), "docket": record.get("docket"),
                     "framed_by": record.get("framed_by"), "follow_ups": self.follow_ups(row["id"]),
+                    "asked_alone": self.alone(row["id"]),
                     "written_by": (record.get("written_by") or {}).get("model"),
                     "floor_vote": [{"author": author[label], "votes": tally.get("votes", tally["first_choices"])[label],
                                     "first_choices": tally["first_choices"][label],
@@ -716,6 +722,30 @@ class Ledger:
     def follow_ups(self, session: int) -> list[dict[str, Any]]:
         return [dict(row) for row in self._rows("SELECT asked_at, question, leader, model, answer FROM follow_ups "
                                                 "WHERE session_id = ? ORDER BY id", (session,))]
+
+    def alone(self, session: int) -> dict[str, Any] | None:
+        """What one leader has answered to the question of this session without the senate."""
+        found = [dict(row) for row in self._rows("SELECT leader, model, answer, agrees, difference, preferred "
+                                                 "FROM answers_alone WHERE session_id = ?", (session,))]
+        return {**found[0], "agrees": {0: False, 1: True}.get(found[0]["agrees"])} if found else None
+
+    def prefer(self, session: int, preferred: str) -> None:
+        with self._transaction() as db:
+            changed = db.execute("UPDATE answers_alone SET preferred = ? WHERE session_id = ? AND agrees = 0",
+                                 (preferred, session)).rowcount
+        if not changed:
+            raise LedgerError("there are no two answers to choose from")
+
+    def compared(self) -> dict[str, int]:
+        """How the senate stands against one strong model that was asked alone: in how many questions somebody has
+        compared the two, in how many both came to the same conclusion, and where they did not, how often the Court has
+        chosen the single answer, and which one the user has found better."""
+        row, = self._rows("SELECT count(agrees) AS questions, count(*) FILTER (WHERE agrees) AS same, "
+                          "count(*) FILTER (WHERE EXISTS (SELECT 1 FROM bills WHERE bills.session_id = "
+                          "answers_alone.session_id AND author = leader AND status <> 'defeated')) AS court_chose_it, "
+                          "count(*) FILTER (WHERE preferred = 'senate') AS preferred_the_senate, "
+                          "count(*) FILTER (WHERE preferred = 'alone') AS preferred_it FROM answers_alone")
+        return dict(row)
 
     def add_follow_up(self, session: int, follow_up: FollowUp) -> None:
         with self._transaction() as db:

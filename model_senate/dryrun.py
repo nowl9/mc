@@ -31,10 +31,11 @@ SCENARIOS = {
     "consensus": "one senator is rate-limited, one votes for its own bill, and the floor still passes a bill",
     "challenge": "the Speaker asks back first, then the leading bill contains an error, a senator challenges it, and "
                  "its author has to recuse itself",
+    "disagreement": "a strong model that is asked alone says something else than the senate, and the Court decides",
     "recusal": "the Speaker and a senator recuse themselves because of safeguards, and others take their places",
     "congestion": "most free endpoints are rate-limited, so there is no quorum",
 }
-IN_TURN = "in turn"  # the first three of them, one with every question
+IN_TURN = "in turn"  # all but the last of them, one with every question
 
 # model -> the plan that it proposes, by the first word of its bill
 PLANS = {
@@ -57,7 +58,12 @@ PLANS = {
 }
 FLAWED = ("Sprint", "Change all six parts at once. At two weeks for each part, one after the other, everything is done "
                     "in ten weeks, well before the eleven-week deadline.")
-IN_SHORT = {"Stepwise": "Start small", "Prototype": "Start small"}  # the plans that come to the same conclusion
+SMALL = "Start small"
+IN_SHORT = {"Stepwise": SMALL, "Prototype": SMALL, "Hire": "Hire somebody for it"}  # two come to the same conclusion
+ALONE = ("Stepwise", "Begin with the part that can be undone, and look at the numbers after a month. Assumption: one "
+                     "part can be changed without the others.")
+OTHERWISE = ("Hire", "Have somebody do all of it who has done it before, at a fixed price. Assumption: the budget "
+                     "allows for that.")
 FLAW = "six parts at two weeks each take twelve weeks, not ten, so the plan misses the eleven-week deadline."
 EXCLUDED = ("openai/gpt-scripted:free", "google/gemma-scripted:free", "litware/quill-embed:free")
 
@@ -121,7 +127,7 @@ class Script:
         if self.chosen != IN_TURN:
             return self.chosen
         latest = self.ledger.recent_sessions(1)
-        return [*SCENARIOS][(latest[0]["id"] if latest else 0) % 3]
+        return [*SCENARIOS][(latest[0]["id"] if latest else 0) % (len(SCENARIOS) - 1)]
 
 
 @dataclass
@@ -227,7 +233,10 @@ def opinion(user: str, *, sound: bool) -> dict[str, str]:
         return {"vote": others[0], "opinion": f"The challenge is right: {FLAW} The other plan has no such error."}
     if flawed:
         return {"vote": flawed, "opinion": "The sum is wrong, but a week's delay costs less than a decision put off."}
-    vote = next((label for label, plan in bills.items() if plan in IN_SHORT), next(iter(bills)))
+    if OTHERWISE[0] in bills.values() and not sound:
+        return {"vote": next(label for label, plan in bills.items() if plan == OTHERWISE[0]),
+                "opinion": "A month of measuring costs time as well, and a fixed price leaves no surprise."}
+    vote = next((label for label, plan in bills.items() if IN_SHORT.get(plan) == SMALL), next(iter(bills)))
     return {"vote": vote, "opinion": "This plan can be corrected at little cost if its assumption proves wrong."}
 
 
@@ -259,14 +268,20 @@ class ScriptedLeader(Leader):
                 "It says what it assumes and what is uncertain"], "asks_for_text": False,
                 "ask_first": "In how many weeks must it be done?" if self.script.scenario == "challenge" else ""})
         if system == prompts.REVIEW:
-            return json.dumps(opinion(user, sound=self.name != "gemini"))
+            return json.dumps(opinion(user, sound=self.name != "gemini" or self.script.scenario == "disagreement"))
+        if system.startswith(prompts.ALONE):
+            return ". ".join(OTHERWISE if self.script.scenario == "disagreement" else ALONE)
 
         def quote(*titles: str) -> str:
             texts = dict.fromkeys(re.sub(r"\bBill_\d+: ", "", text) for title, text in printed(user) if title in titles)
             return "[scripted] " + ("\n\n".join(texts) or "None recorded.")
 
-        winner = next(text for title, text in printed(user) if title == "Winning bill")
-        return (f"## Decision\n\n{re.match(r'\w+[.] (.+?[.])', winner)[1]}\n\n"
+        texts = dict(printed(user))
+        said, *other = [IN_SHORT.get(plan := text.partition(".")[0], plan)
+                        for title, text in texts.items() if title in ("Winning bill", "Another answer, for comparison")]
+        comparison = f"## Comparison\n\nThe senate: {said}\nThe other one: {other[0]}\n" + (
+            "Same" if other == [said] else "Different") + " conclusion.\n\n" if other else ""
+        return (f"{comparison}## Decision\n\n{re.match(r'\w+[.] (.+?[.])', texts['Winning bill'])[1]}\n\n"
                 f"## Majority Ruling\n\n{quote('Winning bill', prompts.MAJORITY_OPINIONS)}\n\n"
                 f"## Minority Dissent\n\n{quote(prompts.MINORITY_OPINIONS, prompts.OBJECTIONS)}")
 

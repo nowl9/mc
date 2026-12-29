@@ -40,8 +40,8 @@ from .ledger import (
     Ballot, Bill, FollowUp, Ledger, LedgerError, Midterms, Score, Seat, SessionRecord, Veto, stamp)
 from .providers import ProviderError, Reply, call_off, clean, one_line
 from .replies import (
-    ALONE, LABEL, Docket, Malformed, Opinion, about_refusals, declines, heed, parse_ballot, parse_docket, parse_opinion,
-    relabel, split_ruling)
+    ALONE, LABEL, Docket, Malformed, Opinion, about_refusals, compared, declines, heed, parse_ballot, parse_docket,
+    parse_opinion, relabel, split_ruling)
 from .scout import Get, key
 from .whip import (
     ERRAND, SEATED_HOSTS, Bench, CalledOff, Errand, Host, ModelCard, Roster, Whip, host_of, merit_order, quorum, series)
@@ -185,10 +185,11 @@ class Court:
     reviewed: tuple[str, ...]  # the bill that led on the floor comes first
     recused: tuple[str, ...]
     opinions: tuple[Opinion, ...]
+    rival: str = ""  # the leader whose answer is under review, too, because it differs from the winner
 
 
 RECUSED_FROM = {"docket": "framing the question", "bills": "answering", "vote": "the vote", "court": "the Court",
-                "ruling": "writing the ruling"}  # in each stage
+                "ruling": "writing the ruling", "alone": "answering alone"}  # in each stage, and beside them
 
 
 @dataclass(frozen=True)
@@ -206,6 +207,17 @@ class Duty:
 
     leader: str  # the leader's title
     model: str  # the exact model that did it
+
+
+@dataclass(frozen=True)
+class Alone:
+    """What one leader has answered without the senate, and how it compares with what the senate has found by itself."""
+
+    leader: str  # the leader's title
+    model: str
+    answer: str
+    agrees: bool | None = None  # None if nobody has compared the two
+    difference: str = ""  # its answer in a few words, if that is another one
 
 
 class QuestionFirst(SenateError):
@@ -235,6 +247,7 @@ class Outcome:
     dissent: str
     warnings: tuple[str, ...]
     recusals: tuple[Recusal, ...] = ()
+    alone: Alone | None = None
     declined: bool = False  # whether most models recused themselves, so that there is no ruling
     bill_id: int | None = None
     veto_until: datetime | None = None  # None if there is no bill, or if it was signed or vetoed
@@ -271,6 +284,7 @@ class Outcome:
                       "votes": {opinion.justice: author[opinion.vote] for opinion in self.court.opinions},
                       "models": {opinion.justice: opinion.model for opinion in self.court.opinions},
                       "recused": list(self.court.recused)} if self.court else None,
+            "asked_alone": asdict(self.alone) if self.alone else None,
             "midterms": asdict(self.midterms) if self.midterms else None,
             "recusals": [asdict(recusal) for recusal in self.recusals],
             "warnings": list(self.warnings),
@@ -285,6 +299,13 @@ def describe(decided_by: str, enacted: str | None, tally: Tally, court: Court | 
     if decided_by == "nobody":
         return (f"{'More models recused themselves than took part' if declined else 'No senator answered'}, so the "
                 "senate adjourned without a ruling.")
+    if enacted not in tally.votes or court and court.rival:  # the winner of the vote against the answer of one leader
+        chosen = Counter(opinion.vote for opinion in court.opinions)
+        ayes, noes = chosen[enacted], chosen.total() - chosen[enacted]
+        said = (f"The Supreme Court chose {court.rival}'s answer over the senate's by {ayes} to {noes}."
+                if enacted not in tally.votes else f"The Supreme Court kept the senate's answer by {ayes} to {noes}."
+                if ayes != noes else f"The Supreme Court split {ayes} to {noes}, so the senate's answer stands.")
+        return f"{said} The Court sat because {series(court.why)}."
     votes, many, agreeing = tally.votes[enacted], len(tally.order), 1 + len(tally.alike[enacted])
     # "At least", because the voters overlook some of them, but hardly ever name one too many.
     together = "" if agreeing == 1 else (f" {'All' if agreeing == many else f'At least {agreeing} of the'} {many} "
@@ -377,6 +398,9 @@ class Session:
         self.left: set[str] = set()  # those of them who failed and will not decide
         self.tally: Tally | None = None
         self.enacted: str | None = None
+        self.single = ""  # the leader who is answering alone, or has done so
+        self.alone: Alone | None = None  # when the vote is over
+        self.rival: Bill | None = None  # that answer, once the Court has to choose between it and the winner
 
     # ---- plumbing
 
@@ -407,10 +431,10 @@ class Session:
         recused = sum(recusal.stage == self.stage for recusal in self.recusals)
         self.declined = recused > (taken_part or sum(desk.state == "silent" for desk in self.desks))
 
-    def recuse(self, who: str, why: ProviderError) -> None:
-        told = self.unmask(str(why))
-        self.recusals.append(Recusal(who, self.stage, told))
-        self.progress(f"{who} recused itself from {RECUSED_FROM[self.stage]}: {told}")
+    def recuse(self, who: str, why: ProviderError, stage: str = "") -> None:
+        stage, told = stage or self.stage, self.unmask(str(why))
+        self.recusals.append(Recusal(who, stage, told))
+        self.progress(f"{who} recused itself from {RECUSED_FROM[stage]}: {told}")
 
     def has_recused(self, senator: Seat) -> bool:
         """Whether this model has recused itself, here or at another host. Then nobody asks it again in this session."""
@@ -454,6 +478,34 @@ class Session:
             results[index] = result
         return [results[index] for index in range(len(jobs))]
 
+    @contextlib.contextmanager
+    def meanwhile(self, job: Callable[[], T | None]) -> Iterator[Callable[[], T | None]]:
+        """Do this beside what comes next, which gets a function that waits for the result. What is not done at the end
+        is given up. With one worker, as in a dry run, everything happens one after the other."""
+        if self.chamber.workers == 1:
+            result = job()
+            yield lambda: result
+            return
+        errand, found = Errand(ERRAND.get()), queue.SimpleQueue()
+
+        def work() -> None:
+            ERRAND.set(errand)
+            result = None  # also if the job fails in a way that nobody expects, or the session would wait for ever
+            try:
+                result = job()
+            except CalledOff:
+                pass
+            except Exception:
+                log.exception("a job beside the session failed")
+            finally:
+                found.put(result)
+
+        in_thread(work)
+        try:
+            yield found.get
+        finally:
+            call_off(errand)
+
     def insist(self, who: str, ask: Callable[[str], str], prompt: str, parse: Callable[[str], T]) -> T:
         """Ask, and send a reply that breaks the rules back with the reason. One that keeps them counts, whatever the
         model has written around it. Any other one can be a recusal."""
@@ -474,11 +526,14 @@ class Session:
         return clean(self.chamber.floor.complete(self.roster.cards[seat.model_id], system, user,
                                                  json_reply=json_reply))
 
-    def ask_leader(self, name: str, system: str, user: str, parse: Callable[[str], T], *,
-                   court: bool = False) -> tuple[T, str] | None:
+    def ask_leader(self, name: str, system: str, user: str, parse: Callable[[str], T], *, court: bool = False,
+                   alone: bool = False) -> tuple[T, str] | None:
         """The leader's answer and the model that gave it, or None. A leader who fails once is absent for the rest of
-        the session."""
-        leader, model = self.chamber.leaders[name], ""
+        the session. Not so if it was to answer ``alone``: no ruling needs that, so it costs the leader no other duty,
+        and it never costs money."""
+        leader, title, model = self.chamber.leaders[name], LEADER_TITLES[name], ""
+        if alone:
+            leader = leader.on_plan()
 
         def ask(prompt: str) -> str:
             nonlocal model
@@ -493,14 +548,18 @@ class Session:
             missing = leader.missing()
             if missing:
                 raise ProviderError("account", missing)
-            return self.insist(LEADER_TITLES[name], ask, user, parse), model
+            return self.insist(title, ask, user, parse), model
         except (ProviderError, Malformed) as exc:
-            self.absent[name] = str(exc)
-            if getattr(exc, "kind", "") == "recused":
-                self.recuse(LEADER_TITLES[name], exc)
+            recused = getattr(exc, "kind", "") == "recused"
+            if recused or not alone:
+                self.absent[name] = str(exc)
+            if recused:
+                self.recuse(title, exc, "alone" if alone else "")
+            elif alone:
+                self.warn(f"{title} was to answer alone, too, but gave no answer: {exc}")
             else:
-                self.left.add(LEADER_TITLES[name])
-                self.warn(f"{LEADER_TITLES[name]} is absent: {exc}")
+                self.left.add(title)
+                self.warn(f"{title} is absent: {exc}")
             return None
 
     def unfit(self) -> set[str]:
@@ -614,12 +673,15 @@ class Session:
         self.about |= about_refusals(docket.question)
         brief = prompts.docket(docket.question, docket.criteria, self.context, self.today,
                                self.question if docket.own_words else "")
-        self.propose(brief)
-        # In the order of merit, which decides between bills that tie.
-        public = {desk.bill.label: self.published(desk, brief) for desk in self.leaderboard() if desk.bill}
-        ballots = self.vote(brief, public) if len(public) > 1 else []
-        tally = self.tally = count_votes(tuple(public), ballots, self.config.supermajority,
-                                         self.config.points_from_ballots)
+        with self.meanwhile(partial(self.ask_alone, brief)) as answered_alone:
+            self.propose(brief)
+            # In the order of merit, which decides between bills that tie.
+            public = {desk.bill.label: self.published(desk, brief) for desk in self.leaderboard() if desk.bill}
+            ballots = self.vote(brief, public) if len(public) > 1 else []
+            tally = self.tally = count_votes(tuple(public), ballots, self.config.supermajority,
+                                             self.config.points_from_ballots)
+            if not self.declined:  # or the user would wait for an answer that nobody gets to see
+                self.alone = answered_alone()
         ballots = aim(ballots, tally.order)
 
         present = sum(desk.asked for desk in self.desks)
@@ -633,33 +695,51 @@ class Session:
             else:
                 decided_by, enacted = "floor", tally.winner
         self.enacted = enacted
-        decision = describe(decided_by, enacted, tally, court, present, self.declined)
+        decision = told = describe(decided_by, enacted, tally, court, present, self.declined)
         if decided_by in ("plurality", "nobody"):
-            self.warn(decision)
-        (gist, ruling, dissent), written_by = ("", "", ""), None
-        if enacted:  # the vote is over, so the bill is quoted whole, and with whatever name it mentions
-            winner = next(desk.bill.body for desk in self.desks if desk.bill and desk.bill.label == enacted)
-            self.stage = "ruling"
-            (gist, ruling, dissent), written_by = self.write_up(brief, enacted, winner, decision, ballots, court)
+            self.warn(told)
+        written, written_by = ("", "", ""), None
+        if enacted:
+            written, written_by = self.write_up(brief, enacted, decision, ballots, court)
+            if written is None:  # the leader who was asked alone says something else than the winner of the vote
+                self.rival = Bill(self.spare_label(brief), self.alone.leader, self.alone.answer)
+                court = self.hold_court(brief, public, tally, ballots,
+                                        (f"{self.alone.leader}, asked alone, came to a different conclusion",))
+                if court.opinions:  # otherwise, the vote stands
+                    decided_by, enacted = self.verdict(court)
+                    self.enacted, decision = enacted, describe(decided_by, enacted, tally, court, present)
+                else:
+                    court = None
+                    self.warn(f"No justice could sit, so nobody has decided between the senate's answer and "
+                              f"{self.alone.leader}'s.")
+                written, written_by = self.write_up(brief, enacted, decision, ballots, court)
             self.written_by = written_by
+        gist, ruling, dissent = written
+        if self.alone and self.alone.agrees:
+            decision += f" {self.alone.leader}, asked alone, came to the same conclusion."
         self.stage = "done"
         return Outcome(
             question=self.question, quarter=str(Quarter.of(self.now)), docket=docket, framed_by=framed_by,
             written_by=written_by,
             speaker=LEADER_TITLES.get(self.speaker, "none"), quorum=needed,
             senators=tuple(desk.senator.model_id for desk in self.desks),
-            bills=tuple(sorted((desk.bill for desk in self.desks if desk.bill), key=lambda bill: int(bill.label[5:]))),
+            bills=tuple(sorted(self.bills(), key=lambda bill: int(bill.label[5:]))),
             ballots=tuple(ballots), tally=tally, court=court, decided_by=decided_by, decision=decision, enacted=enacted,
-            gist=gist, ruling=ruling, dissent=dissent, warnings=tuple(dict.fromkeys(self.warnings)),
-            recusals=tuple(self.recusals), declined=self.declined,
+            gist=gist, ruling=ruling, dissent=dissent,
+            warnings=tuple(dict.fromkeys(decision if text == told else text for text in self.warnings)),
+            recusals=tuple(self.recusals), alone=self.alone, declined=self.declined,
             stand_ins={desk.senator.model_id: desk.voice.model_id for desk in self.desks if desk.voice != desk.senator})
 
+    def bills(self) -> list[Bill]:
+        return [bill for bill in (*(desk.bill for desk in self.desks), self.rival) if bill]
+
     def ask_speaker(self, first: str, duty: str, system: str, user: str, parse: Callable[[str], T], *,
-                    court: bool = False) -> tuple[T, Duty] | None:
-        """Ask this leader to do a Speaker's duty. If it is absent, the next one takes the chair. None if all are."""
+                    court: bool = False, but: str = "") -> tuple[T, Duty] | None:
+        """Ask this leader to do a Speaker's duty. If it is absent, the next one takes the chair. None if all are.
+        ``but`` is a leader who is not to do it."""
         place = LEADERS.index(first)
         for name in (*LEADERS[place:], *LEADERS[:place]):
-            if name in self.absent:
+            if name in self.absent or LEADER_TITLES[name] == but:
                 continue
             self.progress(f"{LEADER_TITLES[name]} is {duty}")
             self.presiding = LEADER_TITLES[name]
@@ -695,9 +775,39 @@ class Session:
             self.warn(f"{who} would have liked to know: {docket.ask_first} The senate went on without that.")
         return replace(docket, reply=reply)
 
+    def ask_alone(self, brief: str) -> Alone | None:
+        """The answer of one strong model without the senate: that of the first leader after the Speaker who can give it
+        on its plan. If one fails, another is only asked as long as the senators still write, so that nobody waits for
+        more than one. The senators never hear of it."""
+        if not self.config.answer_alone or self.docket.text or not self.speaker:  # nothing to compare, or nobody
+            return None
+        place = LEADERS.index(self.speaker)
+        for name in (*LEADERS[place + 1:], *LEADERS[:place]):
+            leader = self.chamber.leaders[name].on_plan()
+            if name in self.absent or leader is None or leader.readiness() != "ready":
+                continue
+            self.single = LEADER_TITLES[name]
+            self.progress(f"{self.single} is answering alone")
+            answer = self.ask_leader(name, prompts.alone(self.config.max_bill_chars), brief,
+                                     partial(heed, free=True, about=self.about), court=True, alone=True)
+            if answer:
+                self.progress(f"{self.single} has answered alone")
+                return Alone(self.single, answer[1], answer[0])
+            self.single = ""
+            if self.stage not in ("docket", "bills"):
+                break
+        return None
+
+    def spare_label(self, brief: str) -> str:
+        """A label for one more bill, with a number that nobody speaks of."""
+        texts = (brief, self.alone.answer, *(bill.body for bill in self.bills()))
+        spoken = {int(number) for text in texts for number in re.findall(r"\d+", text) if len(number) < 5}
+        last = max(int(bill.label[5:]) for bill in self.bills())
+        return f"Bill_{next(number for number in itertools.count(last + 1) if number not in spoken)}"
+
     def propose(self, brief: str) -> None:
         self.enter("bills")
-        self.progress(f"{len(self.desks)} senators are writing their bills")
+        self.progress(f"{len(self.desks)} senators are writing their answers")
         system = prompts.propose(self.config.max_bill_chars)
 
         def draft(desk: Desk) -> str | None:
@@ -705,7 +815,7 @@ class Session:
                                                      about=self.about))
             if text:
                 desk.draft = text
-                self.progress(f"{desk.voice.model_id} filed a bill")
+                self.progress(f"{desk.voice.model_id} has answered")
             return text
 
         drafts = self.together([partial(draft, desk) for desk in self.desks])
@@ -734,7 +844,7 @@ class Session:
     def vote(self, brief: str, public: Mapping[str, str]) -> list[Ballot]:
         """Every seat votes, also one that filed no bill of its own."""
         self.enter("vote")
-        self.progress(f"Roll call on {len(public)} bills")
+        self.progress(f"The senators vote on {len(public)} answers")
 
         def cast(desk: Desk, others: Sequence[str]) -> Ballot | None:
             own = desk.bill.label if desk.bill else None
@@ -783,13 +893,22 @@ class Session:
     def hold_court(self, brief: str, public: Mapping[str, str], tally: Tally, ballots: Sequence[Ballot],
                    why: tuple[str, ...]) -> Court:
         """The senators with the most merit and the leaders who are not Speaker review the leading bill and the best one
-        that comes to another conclusion. If there is none, it is the second.
+        that comes to another conclusion. If there is none, it is the second. If a leader who was asked alone disagrees
+        with the winner of the vote, its answer takes the other's place. The justices are not told whose it is.
 
         A senator recuses itself if it wrote a bill under review or a challenged bill, and the next on the leaderboard
-        sits instead. The same goes for a senator that does not answer, and for a stand-in in the seat of an author.
+        sits instead. The same goes for a senator that does not answer, and for a stand-in in the seat of an author. A
+        leader whose answer is under review does not sit either.
         """
         leading, *others = tally.order
         reviewed = (leading, *sorted(others, key=lambda label: label in tally.alike[leading])[:1])
+        reason = series(why)
+        if self.rival:
+            reviewed = (leading, self.rival.label)
+            reason = "an answer from outside this vote comes to another conclusion"
+            body = re.sub(rf"\b{self.rival.author}\b", WITHHELD, self.rival.body) if (
+                self.rival.author not in brief) else self.rival.body
+            public = {**public, self.rival.label: shorten(body, self.config.max_bill_chars)}
         challenges = [ballot for ballot in ballots if ballot.challenged]
         contested = {*reviewed, *(ballot.challenged for ballot in challenges)}
         authors = {desk.bill.author for desk in self.desks if desk.bill and desk.bill.label in contested}
@@ -802,22 +921,24 @@ class Session:
                 fit.append(seat)
             elif len(fit) < places:
                 recused.append(seat.model_id)
-        self.stage, self.court = "court", Court(why, reviewed, tuple(recused), ())
+        recused += [self.rival.author] if self.rival else []
+        court = self.court = Court(why, reviewed, tuple(recused), (), self.rival.author if self.rival else "")
+        self.stage = "court"
         self.progress(f"The Supreme Court convenes, because {series(why)}")
-        for model_id in recused:
-            self.progress(f"{model_id} is recused: its own bill is before the Court")
+        for who in recused:
+            self.progress(f"{who} is recused: its own answer is before the Court")
 
         briefs = [(ballot.challenged, anonymise(charge(ballot), self.roster.cards[ballot.senator], brief))
                   for ballot in challenges]
         # Sorted by their random labels, so that the order does not tell which bill led. Models favour what they read
         # first, so every second justice reads the two in the other order.
         files = itertools.cycle([prompts.case_file(brief, {label: public[label] for label in labels}, briefs,
-                                                   f"The Court sits because {series(why)}.", self.key(), tally.alike)
+                                                   f"The Court sits because {reason}.", self.key(), tally.alike)
                                  for labels in (sorted(reviewed), sorted(reviewed, reverse=True))])
         next_in_line, lock = iter(fit), threading.Lock()
 
         def deliver(opinion: Opinion) -> Opinion:
-            self.progress(f"{opinion.justice} filed an opinion")
+            self.progress(f"{opinion.justice} has decided")
             with lock:
                 self.court = replace(self.court, opinions=(*self.court.opinions, opinion))
             return opinion
@@ -852,10 +973,11 @@ class Session:
             answer = self.ask_leader(name, prompts.REVIEW, file, read, court=True)
             return deliver(replace(answer[0], model=answer[1])) if answer else None
 
-        leaders = [name for name in LEADERS if name != self.speaker and name not in self.absent]
+        leaders = [name for name in LEADERS if name != self.speaker and name not in self.absent
+                   and LEADER_TITLES[name] not in recused]
         self.sitting = tuple(LEADER_TITLES[name] for name in leaders)
         opinions = self.together([senator] * min(places, len(fit)) + [partial(leader, name) for name in leaders])
-        self.court = Court(why, reviewed, tuple(recused), tuple(opinion for opinion in opinions if opinion))
+        self.court = replace(court, opinions=tuple(opinion for opinion in opinions if opinion))
         return self.court
 
     def verdict(self, court: Court) -> tuple[str, str]:
@@ -865,17 +987,21 @@ class Session:
         votes = Counter(opinion.vote for opinion in court.opinions)
         return "court", max(court.reviewed, key=lambda label: votes[label])
 
-    def write_up(self, brief: str, enacted: str, winner: str, decision: str, ballots: Sequence[Ballot],
-                 court: Court | None) -> tuple[tuple[str, str, str], Duty | None]:
+    def write_up(self, brief: str, enacted: str, decision: str, ballots: Sequence[Ballot],
+                 court: Court | None) -> tuple[tuple[str, str, str] | None, Duty | None]:
         """The Speaker's text: the decision in one sentence, the ruling and the dissent. Or the raw material if there is
-        no Speaker."""
+        no Speaker. The first time, the Speaker compares the answer that a leader has given alone. There is no text yet
+        if that says something else than the winner of the vote, because the Court has to choose between the two."""
+        self.stage = "ruling"
+        # The vote is over, so the bill is quoted whole, and with whatever name it mentions
+        winner = next(bill.body for bill in self.bills() if bill.label == enacted)
         opinions = court.opinions if court else ()
         majority = [opinion.opinion for opinion in opinions if opinion.vote == enacted]
         minority = [opinion.opinion for opinion in opinions if opinion.vote != enacted]
         notes = [charge(ballot) for ballot in ballots if ballot.challenged]
         # The author of the winning bill had only the others in front of it.
         notes += [ballot.dissent_note for ballot in ballots if ballot.dissent_note and ballot.barred != enacted]
-        labels = {desk.bill.label for desk in self.desks if desk.bill}
+        labels = {bill.label for bill in self.bills()}
         # What only names bills that lost is no objection to the ruling, and the Speaker does not even see those bills.
         notes = [text for text in notes if not (named := labels.intersection(LABEL.findall(text))) or enacted in named]
 
@@ -892,19 +1018,28 @@ class Session:
 
             return LABEL.sub(words, text)
 
-        def read(reply: str) -> tuple[str, str, str]:
+        def read(reply: str, other: str) -> tuple[str, str, str] | None:
             """The parts. A refusal under the right heading must not take the place of the senate's answer."""
+            if other:
+                agrees, difference = compared(reply)
+                self.alone = replace(self.alone, agrees=agrees, difference="" if agrees else plain(difference))
+                if agrees is False and not court:
+                    return None
             gist, ruling, dissent = split_ruling(reply)
             return gist, heed(ruling, free=True, about=self.about or declines(winner)), dissent
 
         if self.speaker:
-            request = prompts.decision(brief, winner, f"The winning bill was {enacted}. {decision}", majority, minority,
-                                       notes, self.key())
-            answer = self.ask_speaker(self.speaker, "writing up the ruling", prompts.write_up(self.docket.text),
-                                      request, read, court=court is not None)
-            if answer:
-                texts, duty = answer
-                return tuple(map(plain, texts)), duty
+            # Nobody compares its own answer. If only its author is left, it writes the ruling without a comparison.
+            single = self.alone if self.alone and self.alone.agrees is None else None
+            for other, author in ([(single.answer, single.leader)] if single else []) + [("", "")]:
+                request = prompts.decision(brief, winner, f"The winning bill was {enacted}. {decision}", majority,
+                                           minority, notes, self.key(), other)
+                answer = self.ask_speaker(
+                    self.speaker, "writing up the ruling", prompts.write_up(self.docket.text, bool(other), not court),
+                    request, partial(read, other=other), court=court is not None, but=author)
+                if answer:
+                    texts, duty = answer
+                    return texts and tuple(map(plain, texts)), duty
             self.speaker = ""
             self.warn("No leader could write up the ruling, so this is the winning answer as it was filed.")
 
@@ -981,6 +1116,7 @@ class Chamber:
         details = {name: value for name, value in asdict(outcome).items()
                    if name in ("docket", "framed_by", "written_by", "senators", "quorum", "stand_ins", "tally", "court",
                                "decision", "gist", "recusals", "warnings")}
+        alone = asdict(outcome.alone) if outcome.alone else None
         enacted_at = self.now()
         with contextlib.suppress(LedgerError):
             self.ledger.take_note(SEATED_HOSTS, " ".join(sorted({host_of(seat.model_id)
@@ -989,7 +1125,7 @@ class Chamber:
             bill_id = self.ledger.record_session(SessionRecord(
                 convened_at=session.now, enacted_at=enacted_at, question=session.question, context=session.context,
                 speaker=outcome.speaker, decided_by=outcome.decided_by, ruling=outcome.ruling, dissent=outcome.dissent,
-                bills=outcome.bills, ballots=outcome.ballots, enacted=outcome.enacted, details=details),
+                bills=outcome.bills, ballots=outcome.ballots, enacted=outcome.enacted, details=details, alone=alone),
                 sign=self.config.pocket_sign_on_next_query)
         except LedgerError as exc:  # the ruling is worth more than its record
             session.warn(f"This ruling is not on record, so it cannot be vetoed: {exc}")
@@ -1011,6 +1147,11 @@ class Chamber:
         now = self.now()
         self.ledger.pocket_sign(now, self.window)  # a bill whose window has closed is signed, not pending
         return self.ledger.veto(bill_id, clean(reason), now, late=late)
+
+    def prefer(self, bill_id: int, preferred: str) -> None:
+        """Which answer the user finds better, where the senate and the leader who was asked alone differ: "senate" or
+        "alone". It is only counted."""
+        self.ledger.prefer(self.ledger.session_of(bill_id)["id"], preferred)
 
     def follow_up(self, bill_id: int, question: str, progress: Callable[[str], None] = lambda message: None, *,
                   today: date | None = None) -> FollowUp:
@@ -1038,6 +1179,9 @@ class Chamber:
         session = self.ledger.session_of(bill_id)
         bills, tally = {bill["label"]: bill for bill in session["bills"]}, session["record"].get("tally") or {}
         won = next(label for label, bill in bills.items() if bill["won"])
+        alone = self.ledger.alone(session["id"])
+        if alone and alone["agrees"] is False and alone["leader"] != bills[won]["author"]:
+            return alone["leader"], alone["answer"]
         same = {won, *tally.get("alike", {}).get(won, ())}
         label = next((label for label in tally.get("order", ()) if label not in same), None)
         return (bills[label]["author"], bills[label]["body"]) if label else None
@@ -1045,13 +1189,17 @@ class Chamber:
     def _told(self, session: Mapping[str, Any]) -> dict[str, str]:
         """What a leader gets to read about a session. Only the answer that won is whole: a dozen of them would be too
         long for some leaders."""
-        long = self.config.max_bill_chars
+        long, alone = self.config.max_bill_chars, self.ledger.alone(session["id"])
+        if alone and alone["leader"] in {bill["author"] for bill in session["bills"]}:
+            alone = None  # it was before the Court, so it is among the others
         return {"Question": session["question"], "Context": shorten(session["context"], long),
                 "Result": session["ruling"], "Objections to it": session["dissent"],
                 "How it was decided": session["record"].get("decision", ""),
                 "Why the user has rejected it": session["veto_reason"] or "",
                 **{f"Answer of {bill['author']}" + ", which won" * bill["won"]:
                    bill["body"] if bill["won"] else shorten(bill["body"], long // 4) for bill in session["bills"]},
+                **({f"What {alone['leader']} has answered alone, without a vote": shorten(alone["answer"], long // 4)}
+                   if alone else {}),
                 **{f"Opinion of {each['justice']}": each["opinion"]
                    for each in (session["record"].get("court") or {}).get("opinions", ())},
                 **{f"Further question {number}, answered by {each['leader']}": f"{each['question']}\n\n{each['answer']}"
@@ -1114,8 +1262,10 @@ class Chamber:
                               for bill in self.ledger.pending_bills()],
             "last_session": latest,
             "earlier_sessions": [{name: value for name, value in session.items() if name not in (
-                "ruling", "dissent", "decision", "recusals", "warnings", "written_by", "floor_vote", "follow_ups")}
+                "ruling", "dissent", "decision", "recusals", "warnings", "written_by", "floor_vote", "follow_ups",
+                "asked_alone")}
                                  for session in earlier],
+            "compared": self.ledger.compared(),
             "last_midterms": asdict(last) if last else None,
             "midterms_due": self.ledger.midterms_due(quarter) and not self.whip.absent(),
             "next_quarter": stamp(quarter.next_start()),

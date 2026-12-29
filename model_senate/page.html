@@ -203,7 +203,7 @@
 </section>
 
 <details class="block" id="ms-more" hidden><summary><b>Bench, rankings and midterms</b></summary><div id="ms-elections"></div></details>
-<section class="block" id="ms-past" hidden><h2>Past rulings</h2><ul class="past" id="ms-past-list"></ul><button type="button" id="ms-older" style="margin-top:12px" hidden>Show older ones</button></section>
+<section class="block" id="ms-past" hidden><h2>Past rulings</h2><p class="small dim" id="ms-compared" style="max-width:74ch;margin-bottom:6px"></p><ul class="past" id="ms-past-list"></ul><button type="button" id="ms-older" style="margin-top:12px" hidden>Show older ones</button></section>
 <details class="block" id="ms-move" hidden><summary><b>Move to Google Colab</b></summary><div id="ms-moving"></div></details>
 </div>
 <script>
@@ -448,7 +448,7 @@ const render = () => {
   reader();
   chamber();
   elections();
-  $('past').hidden = !view.rulings.length; $('older').hidden = !view.older;
+  $('past').hidden = !view.rulings.length; $('older').hidden = !view.older; $('compared').textContent = view.compared;
   draw($('past-list'), view.rulings.map(({id, question, author, status, convened_at}) => ({key: id, question, author, status, convened_at})), each =>
     el('li', null, button([el('span', {class: 'clamp'}, each.question), el('span', {class: 'small dim'}, `${each.author ? each.author.name + ', ' + STATUS[each.status].toLowerCase() : 'No ruling'}, ${when(each.convened_at)}`)],
       () => read(each.key))));
@@ -541,7 +541,7 @@ const reader = () => {
   const waits = !!view.task && !!bill_id && view.task.bill_id === bill_id, ours = wondering && wondering.mine === mine;
   const answered = ours && said.length > wondering.had, here = $('reader').contains(document.activeElement);
   if (answered) { delete drafts[mine]; wondering = null; }  // its field is free again
-  draw($('reader'), [{...rest, demo: view.demo, busy: !!view.task, answers: bill_id ? answering(ruling) : '', author: ruling.author && `${ruling.author.name} from ${ruling.author.lab}`, key: ruling.id || 'latest'}], page);
+  draw($('reader'), [{...rest, demo: view.demo, busy: !!view.task, ours: !(ruling.asked_alone && ruling.author && ruling.author.name === ruling.asked_alone.leader), answers: bill_id ? answering(ruling) : '', author: ruling.author && `${ruling.author.name} from ${ruling.author.lab}`, key: ruling.id || 'latest'}], page);
   draw($('reader').querySelector('.talk'), [...said.map((each, at) => ({...each, key: at})),  // by itself, so that nothing else moves when an answer comes
     ...waits ? [{key: 'now', doing: view.stage}] : wondering && ours && view.problem ? [{key: 'now', failed: view.problem}] : []], exchanged);
   if (answered && here) { const [box] = [...$('reader').querySelector('.talk').children].slice(-1); box.tabIndex = -1; box.focus({preventScroll: true}); }
@@ -568,8 +568,20 @@ const parted = (source, end) => { const at = source.search(end); return at < 0 ?
 const SENTENCE = /(?<=\.)\s/, BLOCK = /\n(?=\s*\n|\s*(?:[-*+]|\d+[.)])\s)/;  // the ends of the first sentence, and of the first paragraph or item of a list
 const HEADING = /^(?:#.*|\*\*.*\*\*|.*:)\s*\n\s*/, NUMBER = /(\d+ (?:of(?: the)?|to) \d+|All \d+)/;
 const DECIDED = {floor: 'of-senate', court: 'of-court'};
+const VIEW = 'One model’s own view. Nobody has voted on it.';
+/* The answer of the leader who was asked alone, or the senate's if the Court has preferred that one. Whoever is to say which one is better has read both
+   by then, because the buttons stand below it. */
+const single = ({bill_id, asked_alone: alone, ours, next_best: other}) => {
+  const {leader, answer, agrees, preferred} = alone, choice = (which, title) => button(title, () => act('prefer', bill_id, which), {'aria-pressed': String(preferred === which)});
+  if (agrees !== false) return el('details', null, el('summary', null, `What ${leader} answered alone`), el('div', {class: 'box', style: 'margin-top:10px'}, el('p', {class: 'small dim'}, VIEW), text(answer)));
+  return el('details', null, el('summary', null, ours ? `Read ${leader}’s answer, and say which one is better` : 'Read what the senate had chosen, and say which one is better'),
+    el('div', {class: 'box', style: 'margin-top:10px'}, ours ? text(answer) : other && text(other.answer),
+      bill_id && [el('h3', {style: 'margin-top:14px'}, 'Which one do you find better?'), el('div', {class: 'bar'}, choice('senate', ours ? 'The ruling' : 'The senate’s answer'), choice('alone', ours ? `${leader}’s answer` : 'The ruling')),
+        el('p', {class: 'small dim'}, 'This only counts for the comparison above your past rulings.')]));
+};
 const page = ruling => {
-  const {bill_id, question, gist, status, next_best: other} = ruling, dissent = ruling.dissent || '', rejected = ['vetoed', 'recalled'].includes(status);
+  const {bill_id, question, gist, status, next_best: other, asked_alone: alone} = ruling, dissent = ruling.dissent || '', rejected = ['vetoed', 'recalled'].includes(status);
+  const differs = !!ruling.ruling && alone && alone.agrees === false;
   const votes = [...ruling.votes].sort((one, two) => two.won - one.won || two.votes - one.votes || two.points - one.points), most = Math.max(1, ...votes.map(seat => seat.votes));
   const [sure, more] = parted(ruling.decision || '', SENTENCE), none = /^none( recorded)?\W*$/i.test(dissent.trim());
   // Whoever has not read the answer yet, because there is no short one, cannot make sense of an objection to it
@@ -588,10 +600,14 @@ const page = ruling => {
       rejected && el('div', {class: 'bar'}, again(bill_id)),
       rejected && other && el('details', {class: 'void'}, el('summary', null, `Read the next best answer, by ${other.name}`), el('div', {class: 'box', style: 'margin-top:10px'}, text(other.answer))),
       sure && el('p', {class: 'by ' + (DECIDED[ruling.decided_by] || '')}, sure.split(NUMBER).map((part, at) => at % 2 ? el('b', null, part) : part), more && el('span', {class: 'dim'}, ' ' + more), none && gist && el('span', {class: 'dim'}, ' No objection is on record.')),
+      differs && ruling.ours && el('p', null, el('b', null, `${alone.leader}, asked alone, says something else`), alone.difference ? ': ' + alone.difference.replace(/[.]?$/, '.') : '.'),
+      differs && single(ruling),
       strongest && el('p', null, el('b', null, 'Strongest objection: '), inline(strongest.replace(ITEM, '')))),
     el('div', {class: 'columns'},
       el('div', null, ruling.ruling ? text(ruling.ruling) : el('p', null, 'The senate gave no ruling.'),
+        !ruling.ruling && alone && el('div', {class: 'box'}, el('h3', null, `${alone.leader}, asked alone, says`), el('p', {class: 'small dim by of-speaker'}, VIEW), text(alone.answer)),
         objections && el('div', {class: 'box'}, el('h3', null, gist ? 'Further objections' : 'Objections'), text(objections)),
+        !!ruling.ruling && alone && !differs && single(ruling),
         el('div', {class: 'talk', role: 'log', 'aria-label': 'Questions about this ruling'}),
         acts.length > 0 && el('div', {class: 'acts'}, acts.map(([, form]) => form), el('div', {class: 'bar'}, acts.map(([opener]) => opener)))),
       el('div', null,
@@ -619,12 +635,13 @@ const chamber = () => {
   const presiding = session && (session.presiding || session.written_by && session.written_by.leader || session.framed_by && session.framed_by.leader);
   const speaker = presiding ? view.leaders.find(leader => leader.name === presiding) : chair(), recused = session ? session.recused : {};
   const lead = (leader, chamber) => {
-    const duties = !session ? [] : [[session.framed_by, 'framed the question'], [session.written_by, 'wrote the ruling']].filter(([duty]) => duty && duty.leader === leader.name);
-    const absent = session && session.absent[leader.name], working = session && session.presiding === leader.name, ready = leader.ready || duties.length > 0;
+    const single = session && session.alone && session.alone.leader === leader.name && session.alone, writes = single && !single.answer && view.in_session;
+    const duties = !session ? [] : [[session.framed_by, 'framed the question'], [single && single.answer && single, 'answered alone, without a vote'], [session.written_by, 'wrote the ruling']].filter(([duty]) => duty && duty.leader === leader.name);
+    const absent = session && session.absent[leader.name], working = writes || session && session.presiding === leader.name, ready = leader.ready || duties.length > 0;
     return {key: leader.name, chamber, kind: 'leader', name: leader.name, lab: leader.lab, id: duties.length ? duties[duties.length - 1][0].model : leader.model,
       facts: ready && absent && !recused[leader.name] ? absent : unready(leader.state), did: duties.map(([, what]) => what), recused: recused[leader.name],
-      look: working ? 'working' : absent || !ready ? 'off' : '',
-      line: working ? (stage === 'ruling' ? 'is writing the ruling' : 'is framing the question') : !ready ? 'not set up' : recused[leader.name] ? 'recused' : absent ? 'did not answer' : chamber === 'speaker' ? 'Speaker' : 'ready'};
+      look: working ? 'working' : absent || !ready ? 'off' : '', answer: single ? single.answer : '',
+      line: writes ? 'is answering alone' : working ? (stage === 'ruling' ? 'is writing the ruling' : 'is framing the question') : !ready ? 'not set up' : recused[leader.name] ? 'recused' : absent ? 'did not answer' : chamber === 'speaker' ? 'Speaker' : single && single.answer ? 'answered alone' : 'ready'};
   };
   const senators = (session ? session.seats : view.senate ? view.senate.seats : []).map(seat => ({...seat, key: seat.id, chamber: 'senate', kind: 'senator', stage,
     look: seat.won ? 'won' : !stage ? '' : over ? (seat.bill || seat.ranking.length ? '' : 'silent') : stage === 'docket' ? 'waiting' : {done: '', replaced: 'recused'}[seat.state] ?? seat.state,
@@ -645,7 +662,8 @@ const chamber = () => {
   draw($('dais'), seats('speaker'), seat); draw($('seats'), seats('senate'), seat); draw($('justices'), seats('court'), seat);
   $('seats').hidden = !senators.length;
 
-  const here = STAGES.findIndex(([name]) => name === stage), able = justices.filter(each => !each.look).map(each => each.name), {rules} = view;
+  const here = STAGES.findIndex(([name]) => name === stage), able = justices.filter(each => each.look !== 'off').map(each => each.name), {rules} = view;
+  const place = view.leaders.indexOf(speaker), next = rules.answer_alone && speaker && speaker.ready && [...view.leaders.slice(place + 1), ...view.leaders.slice(0, place)].find(({state}) => state === 'ready');
   $('way').hidden = !session;
   const voted = senators.some(seat => seat.ranking && seat.ranking.length || seat.problem), end = stage === 'done' && view.latest;
   $('way').replaceChildren(...STAGES.map(([name, title], place) => over && (name === 'court' && !sits || name === 'vote' && !voted) ? null
@@ -654,7 +672,7 @@ const chamber = () => {
   $('court-text').textContent = sits ? `Sits because ${sits.why}. It chooses between ${sits.reviewed.join(' and ')}.` + (sits.recused.length ? ` Recused as authors: ${sits.recused.join(', ')}.` : '')
     : over ? senators.some(seat => seat.won) ? 'Not needed this time. One answer won the floor, and nobody challenged it.' : 'There was nothing to decide.'
     : !rules.supermajority ? ''  // they cannot be read, and a message says so
-    : `Convenes if no answer wins ${Math.round(100 * rules.supermajority)}% of the vote, or if a senator finds an error in one. The ${rules.merit_justices === 1 ? 'senator' : word(rules.merit_justices) + ' senators'} with the most merit then ${able.length ? 'join' : 'decide'}${rules.merit_justices === 1 ? 's' : ''}${able.length ? ' ' + able.join(' and ') : ''}.`;
+    : `Convenes if no answer wins ${Math.round(100 * rules.supermajority)}% of the vote, ${next ? '' : 'or '}if a senator finds an error in one${next ? `, or if ${next.name}, asked alone, disagrees with the winner` : ''}. The ${rules.merit_justices === 1 ? 'senator' : word(rules.merit_justices) + ' senators'} with the most merit then ${able.length ? 'join' : 'decide'}${rules.merit_justices === 1 ? 's' : ''}${able.length ? ' ' + able.join(' and ') : ''}.`;
   person();
   arrange();
 };
@@ -695,6 +713,7 @@ const person = () => {
       facts && el('p', {class: 'small', style: 'margin-top:12px'}, linked(facts)),
       each.stands_in && el('p', {class: 'small', style: 'margin-top:6px'}, linked(`It stands in for ${each.stands_in}`)),
       each.kind === 'leader' && each.did.length > 0 && el('p', {style: 'margin-top:12px'}, `It ${each.did.join(' and ')}.`),
+      each.kind === 'leader' && each.answer && el('div', {class: 'block'}, el('h3', {style: 'margin-bottom:8px'}, 'What it answered alone'), text(each.answer)),
       each.recused && el('p', {style: 'margin-top:12px'}, linked(`It recused itself from ${each.recused}`)),
       each.kind === 'justice' && (each.vote || !each.recused) && el('div', {class: 'block'}, el('h3', null, each.vote ? `Votes for the answer of ${each.vote}` : each.look === 'working' ? 'No opinion yet' : 'No opinion'), text(each.opinion)),
       each.kind === 'senator' && (each.bill || each.ranking && each.ranking.length || each.problem) && el('div', {class: 'columns'},

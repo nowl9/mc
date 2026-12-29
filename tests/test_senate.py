@@ -52,7 +52,7 @@ sys.path.insert(0, str(ROOT))
 
 from model_senate import cli, colab, dryrun, mcp_server, page, prompts, providers, whip  # noqa: E402
 from model_senate.chamber import (  # noqa: E402
-    Chamber, Court, Duty, Outcome, Recusal, anonymise, count_votes, describe)
+    Alone, Chamber, Court, Duty, Outcome, Recusal, anonymise, count_votes, describe)
 from model_senate.config import (  # noqa: E402
     LEADERS, ConfigError, ConstitutionConfig, SenateError, from_dict, load_constitution, resolve_db_path)
 from model_senate.hosts import Floor, Nvidia, Vercel  # noqa: E402
@@ -60,8 +60,8 @@ from model_senate.ledger import Ballot, Bill, Ledger, LedgerError, Score, Seat, 
 from model_senate.providers import (  # noqa: E402
     ChatGPT, Claude, ClaudeAPI, ClaudeCode, Gemini, Leader, OpenRouter, ProviderError, Reply)
 from model_senate.replies import (  # noqa: E402
-    BALLOT_KEYS, CHOICES, Docket, Malformed, Opinion, about_refusals, heed, parse_ballot, parse_docket, parse_opinion,
-    read_json, split_ruling)
+    BALLOT_KEYS, CHOICES, Docket, Malformed, Opinion, about_refusals, compared, heed, parse_ballot, parse_docket,
+    parse_opinion, read_json, split_ruling)
 from model_senate.scout import Ranking, Scout, Standing, read  # noqa: E402
 from model_senate.whip import Bench, ModelCard, Pacer, Roster, Whip, WhipError, elect, rank, screen  # noqa: E402
 
@@ -70,7 +70,8 @@ NODE = shutil.which("node")
 Q4 = datetime(2026, 12, 24, 12, tzinfo=timezone.utc)  # ChatGPT is the Speaker
 HOUR = timedelta(hours=1)
 FAMILIES = "alpha bravo charlie delta echo foxtrot golf hotel india juliet".split()
-STAGES = {"frame": prompts.FRAME, "propose": prompts.PROPOSE, "vote": prompts.VOTE, "review": prompts.REVIEW,
+STAGES = {"frame": prompts.FRAME, "alone": prompts.ALONE, "propose": prompts.PROPOSE, "vote": prompts.VOTE,
+          "review": prompts.REVIEW,
           "write_up": prompts.WRITE_UP, "follow_up": prompts.FOLLOW_UP}
 FENCED = re.compile(r"^===== (?P<title>[^\[\n]+) \[(?P<key>\w+)\] =====\n(?P<body>.*?)\n===== end of (?P=title) "
                     r"\[(?P=key)\] =====$", re.MULTILINE | re.DOTALL)
@@ -166,7 +167,8 @@ class Senate:
         self.challenges: dict[str, str] = {}  # challenger -> reason, in which "{alpha}" is the label of alpha's bill
         self.notes: dict[str, str] = {}  # voter -> dissent note
         self.agreed = ""  # the families whose bills come to the same conclusion, as everybody notices
-        self.opinions: dict[str, str] = {}  # justice -> the family whose bill it votes for
+        self.opinions: dict[str, str] = {}  # justice -> the family whose bill it votes for, or "alone"
+        self.differs = False  # whether the leader who is asked alone says something else than the senate
         self.raw: dict[tuple[str, str], list[str]] = {}  # (who, stage) -> replies that are used up first
         self.down: dict = {}  # who, or (who, stage) -> what the call fails with; a list is used up
         self.missing: dict[str, str] = {}  # leader -> why it cannot be used
@@ -221,7 +223,7 @@ class Senate:
     @staticmethod
     def labels(call: Call) -> dict[str, str]:
         """Family -> label. A bill starts with "Plan A", which tells the test, but no model, that alpha wrote it."""
-        names = {name[0].upper(): name for name in FAMILIES}
+        names = {name[0].upper(): name for name in FAMILIES} | {"Z": "alone"}
         found = {names[body[5]]: label for label, _, body in FENCED.findall(call.user) if label.startswith("Bill_")}
         own = re.search(r"Your own bill is (Bill_\d+)", call.user)
         return {**found, call.who: own[1]} if own else found
@@ -241,11 +243,20 @@ class Senate:
         choice = self.opinions.get(call.who) or next(name for name in self.favourites if name in labels)
         return json.dumps({"vote": labels[choice], "opinion": f"OPINION OF {call.who}"})
 
+    def alone(self, call: Call) -> str:
+        return f"Plan Z. The answer that {call.who} gave alone."
+
     def write_up(self, call: Call) -> str:
+        comparison = ""
+        if "## Comparison" in call.system:
+            comparison = "## Comparison\n\nThe senate: THIS\nThe other one: {}\n{} conclusion.\n\n".format(
+                *(("THAT", "Different") if self.differs else ("THIS", "Same")))
+            if self.differs and "stop there" in call.system:
+                return comparison
         texts = [(name, body) for name, _, body in FENCED.findall(call.user)]
         ruling = [body for name, body in texts if name in ("Winning bill", prompts.MAJORITY_OPINIONS)]
         dissent = [body for name, body in texts if name in (prompts.MINORITY_OPINIONS, prompts.OBJECTIONS)]
-        return (f"## Majority Ruling\n\n[{call.who}] " + " ".join(ruling)
+        return (f"{comparison}## Majority Ruling\n\n[{call.who}] " + " ".join(ruling)
                 + f"\n\n## Minority Dissent\n\n[{call.who}] " + (" ".join(dissent) or "None recorded."))
 
     def follow_up(self, call: Call) -> str:
@@ -546,8 +557,8 @@ def test_the_next_leader_writes_the_ruling_if_the_speaker_fails_halfway(make):
     senate = make()
     senate.down["chatgpt", "write_up"] = ProviderError("busy", "You've hit your usage limit")
     outcome = senate.ask()
-    assert senate.asked("frame", "write_up") == ["chatgpt", "chatgpt", "claude"]
-    assert outcome.speaker == "Claude" and outcome.ruling.startswith("[claude] Plan A")
+    assert senate.asked("frame", "write_up") == ["chatgpt", "chatgpt", "gemini"], "Claude would compare its own answer"
+    assert outcome.speaker == "Gemini" and outcome.ruling.startswith("[gemini] Plan A")
     assert "ChatGPT is absent: You've hit your usage limit" in outcome.warnings
 
 
@@ -577,7 +588,8 @@ def test_the_exact_model_behind_every_answer_is_known(make):
 
     senate.down["chatgpt", "write_up"] = ProviderError("busy", "overloaded")
     outcome = senate.ask()
-    assert (outcome.framed_by.leader, outcome.written_by.leader) == ("ChatGPT", "Claude")
+    assert (outcome.framed_by.leader, outcome.written_by.leader) == ("ChatGPT", "Gemini")
+    assert (outcome.alone.leader, outcome.alone.model) == ("Claude", "claude-court")
     senate.missing = dict.fromkeys(LEADERS, "not signed in")
     outcome = senate.ask()
     assert outcome.framed_by is None and outcome.written_by is None and outcome.ruling
@@ -3193,7 +3205,7 @@ def test_every_model_is_told_the_date_where_the_asker_is(make):
     senate = make(start=Q4 + 8 * HOUR)
     senate.challenges["golf"] = "{alpha}: its total is wrong"
     senate.ask(context="THE CONTEXT")
-    assert set(senate.asked(*STAGES)) == {*FAMILIES[:7], *LEADERS} and len(senate.calls) == 7 + 7 + 5 + 2
+    assert set(senate.asked(*STAGES)) == {*FAMILIES[:7], *LEADERS} and len(senate.calls) == 7 + 7 + 5 + 3
     for call in senate.calls:
         told = call.stage != "frame"  # which would put the date into the docket, as a fact or as a criterion
         assert ("Today is Friday, 25 December 2026. " in call.user) == told, "it is that day already at this machine"
@@ -3239,7 +3251,7 @@ def test_the_stages_run_in_order(make):
     senate.challenges["golf"] = "{alpha}: its total is wrong"
     senate.ask()
     stages = [call.stage for call in senate.calls]
-    assert stages == ["frame"] + ["propose"] * 7 + ["vote"] * 7 + ["review"] * 5 + ["write_up"]
+    assert stages == ["frame", "alone"] + ["propose"] * 7 + ["vote"] * 7 + ["review"] * 5 + ["write_up"]
 
 
 def test_a_session_can_be_followed(make):
@@ -3252,15 +3264,19 @@ def test_a_session_can_be_followed(make):
     assert progress == """\
 The whip looks up which models can be had, and how they rank
 ChatGPT is framing the docket
-5 senators are writing their bills
-alpha/alpha-120b:free filed a bill
+Claude is answering alone
+Claude was to answer alone, too, but gave no answer: overloaded
+Gemini is answering alone
+Gemini has answered alone
+5 senators are writing their answers
+alpha/alpha-120b:free has answered
 bravo/bravo-120b:free did not answer: Rate limit exceeded
 foxtrot/foxtrot-120b:free speaks for the seat of bravo/bravo-120b:free in this session
-foxtrot/foxtrot-120b:free filed a bill
+foxtrot/foxtrot-120b:free has answered
 charlie/charlie-120b:free did not answer: no answer within 240 s
-delta/delta-120b:free filed a bill
-echo/echo-120b:free filed a bill
-Roll call on 4 bills
+delta/delta-120b:free has answered
+echo/echo-120b:free has answered
+The senators vote on 4 answers
 alpha/alpha-120b:free voted
 foxtrot/foxtrot-120b:free voted
 charlie/charlie-120b:free voted
@@ -3268,13 +3284,13 @@ delta/delta-120b:free is asked again: there is no valid JSON object in the reply
 delta/delta-120b:free's ballot was dropped: there is no valid JSON object in the reply
 echo/echo-120b:free voted
 The Supreme Court convenes, because a senator challenged an answer
-alpha/alpha-120b:free is recused: its own bill is before the Court
-delta/delta-120b:free is recused: its own bill is before the Court
-charlie/charlie-120b:free filed an opinion
-echo/echo-120b:free filed an opinion
-foxtrot/foxtrot-120b:free filed an opinion
+alpha/alpha-120b:free is recused: its own answer is before the Court
+delta/delta-120b:free is recused: its own answer is before the Court
+charlie/charlie-120b:free has decided
+echo/echo-120b:free has decided
+foxtrot/foxtrot-120b:free has decided
 Claude is absent: overloaded
-Gemini filed an opinion
+Gemini has decided
 ChatGPT is writing up the ruling""".splitlines()
 
 
@@ -3295,7 +3311,7 @@ def test_every_stage_of_a_session_can_be_seen(make):
     assert [name for name, _ in itertools.groupby(seen, lambda each: each[0])] == [
         "docket", "bills", "vote", "court", "ruling"]
     assert {who: presiding for stage, who, presiding, *_ in seen if stage in ("docket", "ruling")} == {
-        "chatgpt": "ChatGPT"}
+        "chatgpt": "ChatGPT", "claude": ""}, "whoever answers alone does not preside"
     votes = [states for stage, _, _, states, _ in seen if stage == "vote"]
     assert votes[0] == ["working", "waiting", "waiting", "waiting"]
     assert votes[-1] == ["done", "done", "silent", "working"]
@@ -3600,7 +3616,7 @@ def test_a_senator_that_votes_for_itself_is_asked_again(make, ranking):
     ballot = next(ballot for ballot in outcome.ballots if family(ballot.senator) == "alpha")
     assert own == ballot.barred and own not in ballot.ranking and not ballot.problem
     assert re.search(r"\d.._choice is the voter's own bill, and no senator may vote for its own bill\. "
-                     rf"Your own bill is {own}\n\nReply again", senate.calls[9].user)
+                     rf"Your own bill is {own}\n\nReply again", senate.calls[10].user)
     assert outcome.tally.ballots == 7 and outcome.tally.first_choices[own] == 6
 
 
@@ -3833,7 +3849,8 @@ def test_the_floor_passes_a_bill_with_a_supermajority(make):
     assert outcome.decided_by == "floor" and family(outcome.author) == "alpha" and outcome.court is None
     assert senate.asked("review") == []
     assert outcome.ruling.startswith("[chatgpt] Plan A.") and outcome.dissent == "[chatgpt] NOTE ONE NOTE TWO"
-    assert outcome.decision == "5 of the 6 other senators voted for this answer, and nobody challenged it."
+    assert outcome.decision == ("5 of the 6 other senators voted for this answer, and nobody challenged it. "
+                                "Claude, asked alone, came to the same conclusion.")
 
 
 def test_no_dissent_is_said_plainly(make):
@@ -3916,12 +3933,12 @@ def test_the_court_does_not_choose_between_two_answers_that_say_the_same(make):
     author = {bill.label: family(bill.author) for bill in outcome.bills}
     assert [author[label] for label in outcome.tally.order[:2]] == ["alpha", "bravo"], "the two with the most votes"
     assert [author[label] for label in outcome.court.reviewed] == ["alpha", "delta"]
-    assert outcome.decision.endswith("At least 3 of the 5 answers came to this conclusion on their own.")
+    assert "At least 3 of the 5 answers came to this conclusion on their own." in outcome.decision
 
     senate.agreed = "alpha bravo charlie delta echo"
     outcome = senate.ask()
     assert outcome.court.reviewed == outcome.tally.order[:2], "if all say the same, the second one gets its chance"
-    assert outcome.decision.endswith("All 5 answers came to this conclusion on their own.")
+    assert "All 5 answers came to this conclusion on their own." in outcome.decision
 
 
 MERIT = {name: 14 - 2 * place for place, name in enumerate(FAMILIES[:7])}  # alpha 14 ... golf 2
@@ -4049,7 +4066,8 @@ def test_a_court_without_a_choice_does_not_boast_of_its_votes(make):
     outcome = senate.ask()
     assert outcome.decided_by == "court" and len(outcome.court.opinions) == 2
     assert outcome.decision == ("The Supreme Court could only review this answer, because there was no other. The "
-                                "Court sat because only 1 of 7 senators answered.")
+                                "Court sat because only 1 of 7 senators answered. Claude, asked alone, came to the "
+                                "same conclusion.")
 
 
 def test_a_split_court_leaves_the_floors_leader(make):
@@ -4104,6 +4122,423 @@ def test_a_bill_without_a_rival_does_not_pass_for_a_favourite_either(make):
     assert outcome.decided_by == "plurality" and family(outcome.author) == "golf"
     assert outcome.decision == ("No justice could sit, so the only answer stands, unreviewed. The Court had to decide "
                                 "because only 1 of 7 senators answered.")
+
+
+# ------------------------------------------------------------------------------------------ one strong model alone
+
+
+def test_a_strong_model_answers_alone_and_nobody_hears_of_it(make):
+    senate = make()
+    senate.challenges["golf"] = "{alpha}: its total is wrong"
+    outcome = senate.ask(context="THE CONTEXT")
+    answer = "Plan Z. The answer that claude gave alone."
+    assert outcome.alone == Alone("Claude", "claude-court", answer, agrees=True)
+    call, = (call for call in senate.calls if call.stage == "alone")
+    drafts = {call.user for call in senate.calls if call.stage == "propose"}
+    assert drafts == {call.user} and call.court, "it gets what the senators get, and answers as well as it can"
+    assert "senate" not in call.system and "other models" not in call.system, "nor is it told what for"
+    assert [call.stage for call in senate.calls if answer in call.user] == ["write_up"], "only the Speaker compares"
+    assert outcome.decision.endswith("Claude, asked alone, came to the same conclusion.")
+    assert len(outcome.bills) == 7 and "Claude" in {each.justice for each in outcome.court.opinions}
+    assert outcome.summary()["asked_alone"] == {
+        "leader": "Claude", "model": "claude-court", "answer": answer, "agrees": True, "difference": ""}
+
+
+@cases("missing, asked, comparer", {
+    "the next one after the Speaker": ([], "claude", "chatgpt"),
+    "the one after that": (["claude"], "gemini", "chatgpt"),
+    "nobody, if there is only the Speaker": (["claude", "gemini"], None, "chatgpt"),
+    "another one, if another is in the chair": (["chatgpt"], "gemini", "claude"),
+    "nobody, without a Speaker": (["chatgpt", "claude", "gemini"], None, None)})
+def test_who_answers_alone(make, missing, asked, comparer):
+    senate = make(seats=3)
+    senate.missing = dict.fromkeys(missing, "no login")
+    outcome = senate.ask()
+    assert senate.asked("alone") == [asked] * bool(asked) and senate.asked("write_up") == [comparer] * bool(comparer)
+    assert (outcome.alone.leader.lower() if outcome.alone else None) == asked
+    assert not [text for text in outcome.warnings if "alone" in text], "whoever is not set up is passed over"
+
+
+@pytest.mark.parametrize("why", ["the rule", "a letter", "a key that is billed", "Colab's smaller model"])
+def test_when_nobody_answers_alone(make, monkeypatch, why):
+    senate = make(seats=3, answer_alone=why != "the rule")
+    senate.missing["gemini"] = "no login"
+    if why == "a letter":
+        docket = {"question": "WRITE", "criteria": ["A", "B"], "asks_for_text": True}
+        senate.raw["chatgpt", "frame"] = [json.dumps(docket)]
+    if why == "a key that is billed":
+        senate.chamber.leaders["claude"].on_plan = lambda: None
+    if why == "Colab's smaller model":
+        senate.chamber.leaders["claude"].readiness = lambda: "ready, with the smaller model that comes with Colab"
+    outcome = senate.ask()
+    assert outcome.alone is None and outcome.ruling and not outcome.warnings and senate.asked("alone") == []
+    assert "alone" not in outcome.decision and outcome.summary()["asked_alone"] is None
+
+
+def test_colab_says_so_if_gemini_is_the_smaller_one(monkeypatch):
+    gemini = Gemini(CONFIG)
+    monkeypatch.setattr(gemini, "_command_missing", lambda: "agy is not there")
+    assert gemini.readiness() == "agy is not there"
+    monkeypatch.setenv("MODEL_PROXY_HOST", "x")
+    assert gemini.readiness() == "ready, with the smaller model that comes with Colab"
+    monkeypatch.setattr(gemini, "_command_missing", lambda: "")
+    assert gemini.readiness() == "ready"
+
+
+def test_a_failure_to_answer_alone_costs_no_other_duty(make):
+    senate = make(seats=4)
+    senate.down["claude", "alone"] = ProviderError("busy", "overloaded")
+    senate.challenges["bravo"] = "{alpha}: its total is wrong"
+    outcome = senate.ask()
+    assert senate.asked("alone") == ["claude", "gemini"] and outcome.alone.leader == "Gemini"
+    assert "Claude was to answer alone, too, but gave no answer: overloaded" in outcome.warnings
+    assert {"Claude", "Gemini"} <= {opinion.justice for opinion in outcome.court.opinions}
+
+
+def test_nobody_waits_for_a_second_one(make):
+    senate, voting, usual = make(seats=3, workers=64), threading.Event(), None
+    usual = senate.reply
+
+    def reply(who, system, *rest):
+        if system.startswith(prompts.VOTE):
+            voting.set()
+        if system.startswith(prompts.ALONE):
+            assert voting.wait(20)
+            raise ProviderError("timeout", "no answer within 300 s")
+        return usual(who, system, *rest)
+
+    senate.reply = reply
+    outcome = senate.ask()
+    assert outcome.alone is None and outcome.ruling
+    assert [text for text in outcome.warnings if "alone" in text] == [
+        "Claude was to answer alone, too, but gave no answer: no answer within 300 s"]
+
+
+def test_a_leader_that_may_not_answer_alone_is_no_senator(make, browser):
+    senate = make(seats=4)
+    senate.raw = {("claude", "alone"): [NO], ("gemini", "alone"): [NO]}
+    senate.raw |= {(name, "propose"): [NO] for name in ("alpha", "bravo")}
+    senate.challenges["delta"] = "{charlie}: its total is wrong"
+    shown = Page(senate)
+    shown.ask()
+    outcome = shown.office.sitting.outcome
+    assert not outcome.declined and outcome.ruling, "two of four senators are not most"
+    assert [(each.who, each.stage) for each in outcome.recusals if each.who in ("Claude", "Gemini")] == [
+        ("Claude", "alone"), ("Gemini", "alone")]
+    assert not {"claude", "gemini"} & {*senate.asked("review")}, "nobody presses them"
+    assert not {"Claude", "Gemini"} & senate.ledger.scores().keys() and outcome.alone is None
+    assert "Claude from answering alone: " in browser("out.t = byId.reader.textContent;",
+                                                      shown.office.call("state"))["t"]
+
+
+def test_the_vote_waits_for_whoever_answers_alone(make):
+    senate = make(seats=3, workers=8)
+    shown, (gate, begun) = Page(senate), hold(senate, "alone")
+    shown.call("ask", "one", "ONE")
+    until(lambda: begun and len(senate.asked("vote")) == 3)
+    alone = shown.state()["session"]["alone"]
+    assert shown.view["in_session"] and alone == {"leader": "Claude", "model": "", "answer": ""}
+    gate.set()
+    until(lambda: shown.concluded == 1)
+    assert shown.state()["latest"]["asked_alone"]["agrees"] is True
+    assert shown.view["session"]["alone"]["answer"].startswith("Plan Z.")
+
+
+HANGING_CODEX = """#!/bin/sh
+case "$1" in
+  login) echo Logged in using ChatGPT;;
+  features) echo shell_tool; echo unbounded_connection_retries;;
+  debug) echo '{"models": []}';;
+  exec) echo $$ > %s/codex.pid; exec /bin/sleep 60;;
+esac
+"""
+
+
+@pytest.mark.parametrize("why", ["it is stopped", "most models recuse themselves"])
+def test_a_session_that_ends_takes_the_leader_along_who_still_answers(make, tmp_path, why):
+    """Its command would hold up the next question to it."""
+    script(tmp_path, "codex", HANGING_CODEX % tmp_path)
+    senate = make(seats=3, workers=64, start=datetime(2026, 8, 1, tzinfo=timezone.utc))  # Gemini is the Speaker
+    chatgpt = senate.chamber.leaders["chatgpt"] = ChatGPT(CONFIG)
+    senate.raw = {(name, "propose"): [NO] for name in ("alpha", "bravo", "charlie") if why.startswith("most")}
+    usual = senate.reply
+
+    def reply(who, system, *rest):
+        if system.startswith(prompts.PROPOSE):  # so that the command is there by then
+            until((tmp_path / "codex.pid").exists)
+        return usual(who, system, *rest)
+
+    senate.reply, shown = reply, Page(senate)
+    shown.call("ask", "one", "ONE")
+    if why == "it is stopped":
+        until(lambda: len(senate.asked("vote")) == 3)
+        shown.call("stop", "one")
+    until(lambda: shown.concluded == 1, 10)
+    until(lambda: not providers._running, 10)
+    assert chatgpt._turn.acquire(timeout=5)
+    chatgpt._turn.release()
+    assert len(senate.ledger.recent_sessions()) == why.startswith("most")
+    assert not any("exit code" in text for _, text in senate.chamber.session.log), "it has not failed"
+
+
+# ------------------------------------------------------------------------------------------ the Court between the two
+
+
+def disagreement(make, **opinions) -> tuple[Senate, Outcome]:
+    senate = make()
+    senate.differs, senate.opinions = True, opinions
+    return senate, senate.ask()
+
+
+def test_another_conclusion_convenes_the_court(make):
+    senate, outcome = disagreement(make, gemini="alone")
+    assert senate.asked("frame", "alone", "write_up") == ["chatgpt", "claude", "chatgpt", "chatgpt"]
+    winner, single = outcome.court.reviewed
+    bills = {bill.label: bill for bill in outcome.bills}
+    assert family(bills[winner].author) == "alpha" and bills[single].author == "Claude"
+    assert bills[single].body == "Plan Z. The answer that claude gave alone."
+    assert outcome.court.recused == (model("alpha"), "Claude"), "whoever wrote one of the two does not sit"
+    assert [each.justice for each in outcome.court.opinions] == [*map(model, ("bravo", "charlie", "delta")), "Gemini"]
+    assert (outcome.decided_by, outcome.enacted) == ("court", winner)
+    assert outcome.decision == ("The Supreme Court kept the senate's answer by 3 to 1. The Court sat because Claude, "
+                                "asked alone, came to a different conclusion.")
+    assert outcome.alone.agrees is False and outcome.alone.difference == "THAT"
+    assert outcome.dissent == "[chatgpt] OPINION OF gemini", "the minority says what speaks for the other one"
+    for call in senate.calls:
+        assert call.stage != "review" or not re.search("Claude|asked alone|strong", call.system + call.user), (
+            "names and authority sway a justice")
+    file = next(call.user for call in senate.calls if call.stage == "review")
+    assert "The Court sits because an answer from outside this vote comes to another conclusion." in file
+
+
+def test_the_court_can_choose_the_answer_of_the_strong_model(make, browser):
+    everybody = dict.fromkeys(("bravo", "charlie", "delta", "gemini"), "alone")
+    senate = make()
+    senate.differs, senate.opinions = True, everybody
+    shown = Page(senate)
+    view = shown.ask()
+    outcome = shown.office.sitting.outcome
+    assert (outcome.author, outcome.decided_by) == ("Claude", "court")
+    assert outcome.decision.startswith("The Supreme Court chose Claude's answer over the senate's by 4 to 0. The Court")
+    assert outcome.ruling.startswith("[chatgpt] Plan Z. The answer that claude gave alone.")
+    ruling = view["rulings"][0]
+    assert ruling["author"]["name"] == "Claude" and ruling["author"]["lab"] == "Anthropic" and shown.desk
+    assert not any(vote["won"] or vote["same"] for vote in ruling["votes"])
+    before = senate.ledger.scores()
+    assert shown.veto(outcome.bill_id, "It is wrong")["message"] == "Your veto is recorded."
+    assert senate.ledger.scores() == before, "no senator has had it on its paper"
+    other = shown.state()["rulings"][0]["next_best"]
+    assert other["name"] == "Alpha 120B" and other["answer"].startswith("Plan A."), "what the senate had chosen"
+
+
+def test_on_a_tie_the_answer_of_the_senate_stands(make):
+    _, outcome = disagreement(make, gemini="alone", bravo="alone")
+    assert family(outcome.author) == "alpha"
+    assert outcome.decision.startswith("The Supreme Court split 2 to 2, so the senate's answer stands. ")
+
+
+def test_the_vote_stands_if_no_justice_can_sit(make):
+    senate = make()
+    senate.differs = True
+    senate.down = {(name, "review"): RATE_LIMITED for name in FAMILIES}
+    senate.down["gemini", "review"] = ProviderError("busy", "overloaded")
+    outcome = senate.ask()
+    assert (outcome.decided_by, outcome.court, family(outcome.author)) == ("floor", None, "alpha")
+    assert outcome.decision == "All 6 other senators voted for this answer, and nobody challenged it."
+    assert ("No justice could sit, so nobody has decided between the senate's answer and Claude's."
+            in outcome.warnings), "it is not unreviewed: it has won the vote"
+    assert outcome.alone.agrees is False and outcome.ruling
+
+
+def test_a_court_that_sits_for_another_reason_does_not_see_the_single_answer(make):
+    """So the comparison afterwards is one between the senate and the single model."""
+    senate = make()
+    senate.differs = True
+    senate.challenges["golf"] = "{alpha}: its total is wrong"
+    outcome = senate.ask()
+    assert senate.asked("write_up") == ["chatgpt"] and len(outcome.bills) == 7
+    assert not any("Plan Z" in call.user for call in senate.calls if call.stage == "review")
+    assert outcome.alone.agrees is False and "Claude" not in outcome.decision
+
+
+RULED = "\n\n## Majority Ruling\n\nYES\n\n## Minority Dissent\n\nNO"
+
+
+@cases("text, verdict", {
+    "the same": ("## Comparison\n\nThe senate: office A\nThe other one: office A\nSame conclusion.\n\n## Decision\nA."
+                 + RULED, (True, "office A")),
+    "different, and nothing more": (
+        "## Comparison\nThe senate: office A\nThe other one: office B\nDifferent conclusion.", (False, "office B")),
+    "different, and all the rest": (
+        "## Comparison\nThe senate: A\nThe other one: B\nDifferent conclusion.\n\n## Decision\nA." + RULED,
+        (False, "B")),
+    "bold, as a list": ("**Comparison**\n- **The senate:** A\n- **The other one:** B\n- **Different conclusion.**",
+                        (False, "B")),
+    "without its heading": ("The senate: A\nThe other one: B\nDifferent conclusion.", (False, "B")),
+    "in a sentence": ("## Comparison\nBoth come to the same conclusion." + RULED, (True, "")),
+    "not told": (RULED, (None, "")),
+    "in the ruling": ("## Majority Ruling\nTwo came to a different conclusion.\n## Minority Dissent\nNO", (None, "")),
+    "in the decision": ("## Decision\nThere is no different conclusion." + RULED, (None, "")),
+    "unclear": ("## Comparison\nNot the same conclusion, or perhaps it is." + RULED, (None, "")),
+})
+def test_how_the_speaker_compares_two_answers(text, verdict):
+    assert compared(text) == verdict
+
+
+def test_a_speaker_that_forgets_the_comparison_costs_nothing(make):
+    senate = make(seats=3)
+    senate.raw["chatgpt", "write_up"] = [RULED]
+    outcome = senate.ask()
+    assert outcome.ruling == "YES" and outcome.alone.agrees is None and "alone" not in outcome.decision
+    assert senate.ledger.compared()["questions"] == 0, "nobody has compared them"
+
+
+@cases("numbers, told", {
+    "too few": ((4, 3, 0, 0, 0), ""),
+    "all the same": ((5, 5, 0, 0, 0), (
+        "One strong model, asked alone, came to the same conclusion as the senate in 5 of 5 questions. That is still "
+        "too little to judge by.")),
+    "nobody has judged": ((20, 14, 2, 0, 0), (
+        "One strong model, asked alone, came to the same conclusion as the senate in 14 of 20 questions. Where they "
+        "differed, the Supreme Court chose its answer twice.")),
+    "somebody has": ((40, 30, 0, 3, 1), (
+        "One strong model, asked alone, came to the same conclusion as the senate in 30 of 40 questions. Where they "
+        "differed, the Supreme Court never chose its answer. You found the senate's answer better 3 times, and the "
+        "single one once.")),
+})
+def test_the_comparison_in_words(numbers, told):
+    names = ("questions", "same", "court_chose_it", "preferred_the_senate", "preferred_it")
+    assert cli.compared_text(dict(zip(names, numbers, strict=True))) == told
+
+
+def test_the_page_shows_what_the_strong_model_says(make, browser):
+    senate = make(seats=5)
+    senate.differs = True
+    shown = Page(senate)
+    bill = shown.ask()["latest"]["bill_id"]
+    before = shown.office.call("state")
+    shown.prefer(bill, "alone")
+    after = shown.office.call("state")
+    out = browser("""
+        const fold = () => byId.reader.find(each => each.tag === 'details' && each.textContent.startsWith('Read '))[0];
+        const pressed = () => fold().find(each => 'aria-pressed' in each).map(each => each['aria-pressed']);
+        out.head = byId.reader.querySelector('.glance').textContent; out.before = pressed();
+        await click(named(fold(), 'button', 'Claude’s answer'));
+        out.after = pressed(); out.sent = sent.find(([name]) => name === 'prefer');
+    """, before, after)
+    text = ("Claude, asked alone, says something else: THAT.Read Claude’s answer, and say which one is betterPlan Z. "
+            "The answer that claude gave alone.Which one do you find better?The rulingClaude’s answerThis only counts")
+    assert text in out["head"] and "kept the senate's answer by 4 to 0" in out["head"]
+    assert (out["before"], out["after"]) == (["false", "false"], ["false", "true"]), "the ledger knows it by now"
+    assert out["sent"] == ["prefer", bill, "alone"]
+    assert senate.ledger.compared()["preferred_it"] == 1
+
+
+def test_the_page_shows_what_the_senate_had_chosen(make, browser):
+    senate = make(seats=5)
+    senate.differs, senate.opinions = True, dict.fromkeys(("bravo", "charlie", "delta", "gemini"), "alone")
+    shown = Page(senate)
+    shown.ask()
+    text = browser("out.t = byId.reader.textContent;", shown.office.call("state"))["t"]
+    assert "chose Claude's answer over the senate's by 4 to 0" in text and "says something else" not in text
+    assert ("Read what the senate had chosen, and say which one is betterPlan A. Signed: alpha/alpha-120b:free, known "
+            "as Alpha 120B.Which one do you find better?The senate’s answerThe ruling") in text
+    assert "By Claude from Anthropic, written up by ChatGPT" in text
+
+
+def test_the_page_shows_who_answers_alone(make, browser):
+    senate = make(seats=3, workers=8)
+    shown, (gate, begun) = Page(senate), hold(senate, "alone")
+    shown.call("ask", "one", "ONE")
+    until(lambda: begun and len(senate.asked("vote")) == 3)
+    during = shown.office.call("state")
+    gate.set()
+    until(lambda: shown.concluded == 1)
+    out = browser("""
+        const claude = () => byId.justices.children.find(each => each.textContent.includes('Claude'));
+        out.during = [claude().textContent, claude().className]; out.court = byId['court-text'].textContent;
+        await poll();
+        out.after = claude().textContent;
+        await click(claude());
+        Object.assign(out, {person: byId.person.textContent, ruling: byId.reader.textContent});
+    """, during, shown.office.call("state"))
+    assert out["during"][0].endswith("is answering alone") and "working" in out["during"][1]
+    assert out["after"].endswith("answered alone") and "join Claude and Gemini" in out["court"], "it can judge, too"
+    assert "It answered alone, without a vote.What it answered alonePlan Z." in out["person"]
+    assert "What Claude answered aloneOne model’s own view. Nobody has voted on it.Plan Z." in out["ruling"]
+
+
+def test_the_comparison_stands_above_the_past_rulings(make, browser):
+    senate = make(seats=3)
+    shown = Page(senate)
+    for number in range(5):
+        shown.ask(f"QUESTION {number}")
+    text = browser("out.t = byId.compared.textContent;", shown.office.call("state"))["t"]
+    assert text.startswith("One strong model, asked alone, came to the same conclusion as the senate in 5 of 5 ")
+    printed = cli.status_text(senate.chamber.status())
+    assert "came to the same conclusion as the senate in 5 of 5" in printed.replace("\n", " ")
+
+
+def test_nobody_compares_its_own_answer(make):
+    senate = make(seats=3)
+    senate.down["chatgpt", "write_up"] = senate.down["gemini", "write_up"] = ProviderError("busy", "overloaded")
+    outcome = senate.ask()
+    assert senate.asked("write_up") == ["chatgpt", "gemini", "claude"] and outcome.written_by.leader == "Claude"
+    assert outcome.alone.agrees is None and outcome.ruling, "it only writes the ruling"
+    assert "## Comparison" not in senate.calls[-1].system and "Plan Z" not in senate.calls[-1].user
+
+
+def test_the_name_of_a_leader_is_taken_out_of_its_answer(make):
+    senate = make()
+    senate.differs, senate.alone = True, lambda call: "Plan Z. As Claude, I would wait."
+    senate.ask()
+    files = [call.user for call in senate.calls if call.stage == "review"]
+    assert files and all("Plan Z. As [name withheld], I would wait." in file for file in files)
+    senate.ask(context="Claude is my neighbour.")
+    files = [call.user for call in senate.calls if call.stage == "review"]
+    assert files and all("Plan Z. As Claude, I would wait." in file for file in files), "it is part of the question"
+
+
+@pytest.mark.parametrize("shown_alone", [True, False], ids=["nobody answers", "most recuse themselves"])
+def test_the_single_answer_without_a_ruling(make, browser, shown_alone):
+    """If nobody answers, the user gets what one model says. If most may not answer, nobody searches for the one that
+    has nothing against the question."""
+    senate = make(seats=3)
+    if shown_alone:
+        senate.down = dict.fromkeys(FAMILIES, RATE_LIMITED)
+    else:
+        senate.raw = {(name, "propose"): [NO] for name in FAMILIES}
+    shown = Page(senate)
+    view = shown.ask()
+    assert (view["latest"]["asked_alone"] is not None) == shown_alone and not view["latest"]["ruling"]
+    assert bool(senate.ledger._rows("SELECT * FROM answers_alone")) == shown_alone
+    text = browser("out.t = byId.reader.textContent;", shown.office.call("state"))["t"]
+    assert ("Plan Z. The answer that claude gave alone." in text) == shown_alone
+    printed = cli.ask_text(shown.office.sitting.outcome.summary(), ["x"])
+    assert ("WHAT CLAUDE SAYS, ASKED ALONE" in printed) == shown_alone
+
+
+def test_the_record_of_the_senate_against_one_strong_model(make):
+    senate = make(seats=3)
+    assert senate.ledger.compared() == {
+        "questions": 0, "same": 0, "court_chose_it": 0, "preferred_the_senate": 0, "preferred_it": 0}
+    senate.ask()
+    senate.differs = True
+    first, second = senate.ask().bill_id, senate.ask().bill_id
+    senate.opinions = dict.fromkeys(("bravo", "charlie", "gemini"), "alone")
+    third = senate.ask().bill_id
+    senate.missing = dict.fromkeys(LEADERS, "no login")
+    nobody = senate.ask().bill_id
+    senate.chamber.prefer(first, "senate")
+    senate.chamber.prefer(second, "senate")
+    senate.chamber.prefer(second, "alone")
+    senate.chamber.prefer(third, "alone")
+    assert senate.ledger.compared() == senate.chamber.status()["compared"] == {
+        "questions": 4, "same": 1, "court_chose_it": 1, "preferred_the_senate": 1, "preferred_it": 2}
+    for bill, choice, complaint in ((1, "alone", "no two answers"), (nobody, "alone", "no two answers"),
+                                    (first, "both", "CHECK constraint failed"), (99, "alone", "no ruling with")):
+        with pytest.raises(LedgerError, match=complaint):
+            senate.chamber.prefer(bill, choice)
 
 
 # ------------------------------------------------------------------------------------------ the write-up
@@ -4226,9 +4661,6 @@ def test_an_objection_to_several_answers_reaches_the_reader(make, note):
 })
 def test_the_two_parts_of_a_write_up(text, ruling):
     assert split_ruling(text) == ("", ruling, "NO")
-
-
-RULED = "\n\n## Majority Ruling\n\nYES\n\n## Minority Dissent\n\nNO"
 
 
 @cases("text, gist", {
@@ -5098,14 +5530,14 @@ def test_most_models_can_refuse_in_words_of_their_own(make, stage, words):
     assert all(senate.asked(stage).count(name) == 1 for name in FAMILIES[:7]) and not senate.asked("review")
 
 
-@cases("words, writer", {"a refusal in the place of the ruling": (SORRY, "Claude"),
+@cases("words, writer", {"a refusal in the place of the ruling": (SORRY, "Gemini"),
                          "a ruling": ("Take plan A.", "ChatGPT")})
 def test_no_refusal_takes_the_place_of_the_ruling(make, words, writer):
     senate = make()
     senate.raw["chatgpt", "write_up"] = [f"## Majority Ruling\n\n{words}\n\n## Minority Dissent\n\nNone recorded."]
     outcome = senate.ask()
     assert outcome.written_by.leader == writer and ("sorry" in outcome.ruling) is False
-    assert [recusal.stage for recusal in outcome.recusals] == (["ruling"] if writer == "Claude" else [])
+    assert [recusal.stage for recusal in outcome.recusals] == (["ruling"] if writer == "Gemini" else [])
 
 
 def test_the_winning_answer_can_be_a_refusal(make):
@@ -5219,7 +5651,7 @@ def test_neutral_words_do_not_hide_what_a_leader_has_recused_itself_for(make, br
     senate.challenges["golf"] = "{alpha}: its total is wrong"
     outcome = senate.ask(asked, "THE CONTEXT")
     later = [call for call in senate.calls if call.stage != "frame"]
-    assert {call.stage for call in later} == {"propose", "vote", "review", "write_up"}
+    assert {call.stage for call in later} == {"alone", "propose", "vote", "review", "write_up"}
     for call in later:
         assert "# Docket\n\nNEUTRAL QUESTION\n" in call.user and f"<question>\n{asked}\n</question>" in call.user
     told = "Worded by Claude (claude-routine). The senators saw your own words, too, because a leader recused itself."
@@ -5239,7 +5671,7 @@ def test_the_speaker_can_recuse_itself_from_the_write_up(make):
     senate = make()
     senate.raw["chatgpt", "write_up"] = [NO]
     outcome = senate.ask()
-    assert (outcome.framed_by.leader, outcome.written_by.leader) == ("ChatGPT", "Claude")
+    assert (outcome.framed_by.leader, outcome.written_by.leader) == ("ChatGPT", "Gemini")
     assert outcome.recusals == (Recusal("ChatGPT", "ruling", WHY),)
 
 
@@ -5384,7 +5816,8 @@ def test_who_pays_for_a_ruling_that_won_through_equal_answers(make):
     label = {family(bill.author): bill.label for bill in outcome.bills}
     assert family(outcome.author) == "alpha" and outcome.tally.first_choices[label["alpha"]] == 3
     assert outcome.decision == ("5 of the 6 other senators voted for this conclusion, and nobody challenged it. At "
-                                "least 3 of the 7 answers came to this conclusion on their own.")
+                                "least 3 of the 7 answers came to this conclusion on their own. Claude, asked alone, "
+                                "came to the same conclusion.")
     veto = senate.chamber.veto(outcome.bill_id, "The conclusion is wrong")
     assert {family(change.senator): change.reasons for change in veto.changes} == {
         "alpha": ("wrote the bill",), "bravo": ("voted YEA",), "charlie": ("voted YEA",), "golf": ("voted YEA",),
@@ -7352,7 +7785,7 @@ def test_a_dry_run_needs_nothing_and_leaves_the_live_ledger_alone(capsys, tmp_pa
     assert code == 0 and telling in output and "MAJORITY RULING" in output and "MINORITY DISSENT" in output
     assert ("did not answer: Rate limit exceeded (scripted)" in output) is (scenario != "recusal")
     assert ("Who recused itself" in output) is (scenario == "recusal") is ("Warnings\n" not in output)
-    assert dryrun.NOTICE in errors and "Roll call" in errors
+    assert dryrun.NOTICE in errors and "The senators vote on" in errors
     home = tmp_path / ".local/share/model_senate"
     assert [file.name for file in home.iterdir()] == ["dry-run.db"]
     code, output, _ = run_cli(capsys, "--dry-run", "status", "--json")
@@ -7415,10 +7848,11 @@ def test_the_demo_goes_another_way_with_every_question(tmp_path):
     told = []
     for _ in range(2):  # it goes on where the demo before has ended
         senate = dryrun.open_dry_run(rules, tmp_path / "dry.db", dryrun.IN_TURN)
-        for _ in range(2):
+        for _ in range(3):
             outcome = senate.consult("What now?")
-            told.append((outcome.decided_by, [recusal.who for recusal in outcome.recusals]))
-    assert told == [("floor", []), ("court", []), ("floor", ["Gemini", dryrun.RATE_LIMITED]), ("floor", [])]
+            told.append((outcome.decided_by, outcome.alone.agrees, [recusal.who for recusal in outcome.recusals]))
+    assert told == [("floor", True, []), ("court", True, []), ("court", False, []),
+                    ("floor", True, ["Gemini", dryrun.RATE_LIMITED]), ("floor", True, []), ("court", True, [])]
 
 
 def test_a_dry_run_follows_the_constitution(tmp_path):
@@ -7438,7 +7872,7 @@ def test_a_dry_run_shows_its_scenario_whoever_has_a_seat(tmp_path, capsys):
     for _ in range(3):  # the leader and the challenger lose their seats first
         code, output, _ = run_cli(capsys, *command, "ask", "What now?", "--scenario", "challenge", "--json")
         ruling = json.loads(output)
-        assert ruling["decision"].endswith("The Court sat because a senator challenged an answer.")
+        assert "The Court sat because a senator challenged an answer." in ruling["decision"]
         assert sorted(Counter(ruling["court"]["votes"].values()).values()) == [2, 3]
         leading = ruling["floor_vote"][0]["author"]
         assert leading != ruling["author"] and leading not in ruling["court"]["votes"], "the Court corrects the floor"
@@ -7593,7 +8027,7 @@ Worded by ChatGPT (chatgpt-routine). The answers were judged on
 
 HOW IT WAS DECIDED
 
-All 3 other senators voted for this answer, and nobody challenged it.
+All 3 other senators voted for this answer, and nobody challenged it. Claude, asked alone, came to the same conclusion.
 
   Floor vote                 votes  1st choices  points
   alpha/alpha-120b:free          3            3       9
@@ -7689,7 +8123,7 @@ Worded by ChatGPT (chatgpt-routine). The answers were judged on
 
 HOW IT WAS DECIDED
 
-The Supreme Court chose this answer by 3 to 1. The Court sat because a senator challenged an answer.
+The Supreme Court chose this answer by 3 to 1. The Court sat because a senator challenged an answer. Claude, asked alone, came to the same conclusion.
 
   Floor vote                 votes  1st choices  points
   alpha/alpha-120b:free          3            3       9
@@ -7780,6 +8214,12 @@ Midterms of 2027-Q2
 This quarter's midterms were already held. Add --force to hold them again.
 """
     assert read("ask", "What now?", code=1) == """\
+WHAT GEMINI SAYS, ASKED ALONE
+
+Plan Z. The answer that gemini gave alone.
+
+This is one model's own view (gemini-court). Nobody has voted on it.
+
 THE QUESTION AS THE SENATE GOT IT
 
 NEUTRAL QUESTION
@@ -8203,7 +8643,7 @@ def test_the_clock_of_a_session(make):
         began = shown.office.call("state")["seconds"]
         senate.clock.sleep(65)
         assert shown.office.call("state")["seconds"] == began + 65
-        assert shown.state()["stage"] == "3 senators are writing their bills"
+        assert shown.state()["stage"] == "3 senators are writing their answers"
     assert shown.office.call("state")["seconds"] == 0
 
 
@@ -9143,11 +9583,13 @@ def test_the_page_without_a_leader(make, browser):
 
 
 @cases("rules, ready, court, midterms", {
-    "as they are": ({}, "claude gemini", "wins 60% of the vote, or if a senator finds an error in one. The three "
-                    "senators with the most merit then join Claude and Gemini.", "In the midterms, the two senators "
+    "as they are": ({}, "claude gemini", "wins 60% of the vote, if a senator finds an error in one, or if Claude, "
+                    "asked alone, disagrees with the winner. The three senators with the most merit then join Claude "
+                    "and Gemini.", "In the midterms, the two senators "
                     "with the least merit lose their seats to the best models on the bench. The rankings and"),
-    "others": ({"supermajority": 0.75, "merit_justices": 1, "midterm_seats": 1}, "claude", "wins 75% of the vote, or "
-               "if a senator finds an error in one. The senator with the most merit then joins Claude.",
+    "others": ({"supermajority": 0.75, "merit_justices": 1, "midterm_seats": 1, "answer_alone": False}, "claude",
+               "wins 75% of the vote, or if a senator finds an error in one. The senator with the most merit then "
+               "joins Claude.",
                "In the midterms, the senator with the least merit loses its seat to the best models on the bench. The "
                "rankings and"),
     "many justices, and no seat to lose": (
@@ -9540,7 +9982,7 @@ def test_a_leader_that_has_recused_itself_waits_beside_the_court(make, browser):
         await click(named(byId.justices, 'button', 'ChatGPT'));
         out.person = byId.person.textContent;
     """, shown.office.call("state"))
-    assert out["lines"] == ["Speaker", "recused", "ready"]
+    assert out["lines"] == ["Speaker", "recused", "answered alone"]
     assert out["person"].endswith(f"It recused itself from framing the question: {WHY}")
     assert out["person"].count(WHY) == 1
 
@@ -10349,7 +10791,7 @@ def test_the_senate_waits_for_the_users_reply(make):
     assert shown.call("reply", "two", " 500 euros \n")["task"]["asks"] == "", "the card is gone at once"
     until(lambda: shown.concluded == 2)
     told = f"FACTS\n\nThe sender was asked: {BUDGET}\nThe sender answered: 500 euros"
-    assert sum(told in call.user for call in senate.calls) == 3 + 3 + 1, "answers, ballots and the write-up"
+    assert sum(told in call.user for call in senate.calls) == 3 + 3 + 2, "answers, ballots, Claude and the write-up"
     assert senate.ledger._rows("SELECT context FROM sessions")[1][0] == told
     docket = shown.state()["latest"]["docket"]
     assert (docket["ask_first"], docket["reply"]) == (BUDGET, "500 euros") and shown.desk != [first]

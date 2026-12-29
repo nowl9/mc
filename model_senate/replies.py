@@ -36,9 +36,11 @@ NO_REASON = frozenset({"", "n a", "na", "none", "null", "no", "false", "nothing"
 # A heading is one line, perhaps underlined. The lines around it stay: they can be the end of a table or of code.
 MAJORITY, MINORITY = (re.compile(rf"^[^\w\n]*{title}[^\w\n]*$(?:\n[=-]+[ \t]*$)?", re.IGNORECASE | re.MULTILINE)
                       for title in ("majority ruling", "minority dissent"))
-# This one can also stand on the line of its text: "**Decision:** Rent office A."
-DECISION = re.compile(r"^[^\w\n]*decision(?:[*_ \t]*:[*_ \t]*|[^\w\n]*$(?:\n[=-]+[ \t]*$)?)",
-                      re.IGNORECASE | re.MULTILINE)
+# These two can also stand on the line of their text: "**Decision:** Rent office A."
+COMPARISON, DECISION = (re.compile(rf"^[^\w\n]*{title}(?:[*_ \t]*:[*_ \t]*|[^\w\n]*$(?:\n[=-]+[ \t]*$)?)",
+                                   re.IGNORECASE | re.MULTILINE) for title in ("comparison", "decision"))
+OTHER = re.compile(r"^\W*the other(?: one| answer)?\W*:[*_\s]*(.+)$", re.IGNORECASE | re.MULTILINE)
+VERDICT = re.compile(r"(?<!not the )\b(same|different) conclusion", re.IGNORECASE)
 HEADLINE = 300  # characters that the decision in one sentence has at most. What is longer is no headline
 
 
@@ -452,6 +454,14 @@ def parse_opinion(reply: str, justice: str, reviewed: Sequence[str]) -> Opinion:
     if not isinstance(data.get("opinion"), str) or not data["opinion"].strip() or RECUSED.match(data["opinion"]):
         raise Malformed('"opinion" must give your reasons')
     return Opinion(justice, vote, relabel(clean(data["opinion"]), reviewed), justice)
+
+
+def compared(text: str) -> tuple[bool | None, str]:
+    """Whether the other answer comes to the same conclusion, by the Speaker's word, and what it is in a few words. None
+    if the Speaker does not tell: then nobody has compared them, and the Court does not sit for that."""
+    before = MAJORITY.split(text)[0]
+    said, other = VERDICT.findall(DECISION.split(COMPARISON.split(before)[-1])[0]), OTHER.search(before)
+    return said[-1].lower() == "same" if said else None, one_line(other[1], 100) if other else ""
 
 
 def headline(text: str) -> str:

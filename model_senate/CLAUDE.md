@@ -21,7 +21,7 @@ Agreed on 2026-12-29, after a comparison with some 40 similar projects. These ch
 1. Answers with the same conclusion count together, instead of taking votes from each other.
 2. With six ballots or fewer, only first choices count. There, points for second and third choices let chance decide.
 3. A strong model also answers alone, blind and without a vote. If its conclusion differs from the winner's, the Supreme
-   Court decides.
+   Court decides between the two. Its author does not sit, a tie leaves the senate's answer, and nobody's merit moves.
 4. A ruling can still be recalled after its veto window: "It turned out wrong".
 
 Left out on purpose: debates over several rounds, invented personalities, a chairman who can overrule the vote, a web

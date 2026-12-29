@@ -55,16 +55,18 @@ class CalledOff(BaseException):
 
 
 class Errand:
-    """What calls are made for, such as a session. The user can call it off until its result goes on record."""
+    """What calls are made for, such as a session. The user can call it off until its result goes on record. A part of
+    it can be an errand of its own, which ends with ``whole``, or before."""
 
-    def __init__(self) -> None:
+    def __init__(self, whole: Errand | None = None) -> None:
+        self.whole = whole
         self._called_off = threading.Event()
         self._settled = False
         self._lock = threading.Lock()
 
     @property
     def called_off(self) -> bool:
-        return self._called_off.is_set()
+        return self._called_off.is_set() or self.whole is not None and self.whole.called_off
 
     def check(self) -> None:
         if self.called_off:

@@ -16,6 +16,7 @@ import json
 import os
 import shlex
 import sys
+import textwrap
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -86,6 +87,10 @@ def ask_text(result: Mapping[str, Any], command: Sequence[str]) -> str:
     if result["ruling"]:
         parts += [*([f"IN SHORT\n\n{result['gist']}"] if result["gist"] else []),
                   f"MAJORITY RULING\n\n{result['ruling']}", f"MINORITY DISSENT\n\n{result['dissent']}"]
+    alone = result["asked_alone"]
+    if alone and (not result["ruling"] or alone["agrees"] is False and result["author"] != alone["leader"]):
+        parts.append(f"WHAT {alone['leader'].upper()} SAYS, ASKED ALONE\n\n{alone['answer']}\n\n"
+                     f"This is one model's own view ({alone['model']}). Nobody has voted on it.")
     if framed := result["framed_by"]:
         too = " The senators saw your own words, too, because a leader recused itself." if (
             result["docket"]["own_words"]) else ""
@@ -122,6 +127,25 @@ def ask_text(result: Mapping[str, Any], command: Sequence[str]) -> str:
     if warnings:
         parts.append(f"Warnings\n{bullets(warnings)}")
     return "\n\n".join(parts)
+
+
+def times(number: int) -> str:
+    return {0: "never", 1: "once", 2: "twice"}.get(number, f"{number} times")
+
+
+def compared_text(numbers: Mapping[str, int], least: int = 5) -> str:
+    """How the senate stands against one strong model. Empty for fewer than ``least`` questions, which prove nothing."""
+    many, same = numbers["questions"], numbers["same"]
+    if many < least:
+        return ""
+    told = [f"One strong model, asked alone, came to the same conclusion as the senate in {same} of {many} questions."]
+    if many > same:
+        chosen, senates, its = (numbers[name] for name in ("court_chose_it", "preferred_the_senate", "preferred_it"))
+        told.append("Where they differed, the Supreme Court " + (
+            f"chose its answer {times(chosen)}." if chosen else "never chose its answer."))
+        if senates + its:
+            told.append(f"You found the senate's answer better {times(senates)}, and the single one {times(its)}.")
+    return " ".join(told + ["That is still too little to judge by."] * (many < 20))
 
 
 def veto_text(result: Mapping[str, Any]) -> str:
@@ -216,6 +240,8 @@ def status_text(result: Mapping[str, Any]) -> str:
         parts.append("Latest sessions\n" + table(
             [(moment(session["convened_at"]), session["decided_by"], f"bill {session['bill_id']}, {session['status']}"
               if session["bill_id"] else "no bill", shorten(session["question"])) for session in sessions]))
+    if compared := compared_text(result["compared"]):
+        parts.append("\n".join(textwrap.wrap(compared, 100)))
     if result["last_midterms"]:
         parts.append(midterms_text(result["last_midterms"]))
     if result["midterms_due"]:

@@ -196,19 +196,30 @@ one connection open (in LangChain, with `async with client.session("senate") as 
    an answer: no free request is used before that. An app gets that question as the result, and calls again with the
    answer. The rule `ask_first` switches it off.
 2. **Blind proposals.** Every senator answers on its own. An answer is a bill. The page shows them when all are in.
+   Meanwhile, one leader answers alone as well: the next one after the Speaker. The senators never hear of it, and it
+   has no vote.
 3. **Roll call.** The bills lose their authors' names and get random labels. Each senator puts the answer of every bill
    into a few words, ranks its best three, and may challenge a bill that contains a specific error. Nobody can vote for
    their own bill: such a ballot goes back once and is then dropped.
 4. **Decision.** Each senator has one vote. It counts for its first choice, and for every other bill whose answer it has
    put into the same words, if most of the others did so, too. So good answers do not take votes from each other. Of
-   letters, plans and code, no two are the same, and every vote counts for one bill only. A bill passes
-   with 60% of the votes, if at least 60% of the seats took part and nobody raised a challenge. From seven votes on, a
-   bill also passes if it alone leads with 60% of the ranked-choice points. Otherwise the Supreme Court chooses between
-   the bill with the most votes and the next one that comes to another conclusion: the three senators with the most
-   merit, and the leaders who are not Speaker. A senator whose own bill is before the Court is recused, and the next in
-   merit sits instead.
-5. **Ruling.** The Speaker puts the decision into one sentence, unless it is a letter, a plan or code, and writes up the
+   letters, plans and code, no two are the same, and every vote counts for one bill only. A bill passes with 60% of the
+   votes, if at least 60% of the seats took part and nobody raised a challenge. From seven votes on, a bill also passes
+   if it alone leads with 60% of the ranked-choice points. Otherwise the Supreme Court chooses between the bill with the
+   most votes and the next one that comes to another conclusion: the three senators with the most merit, and the leaders
+   who are not Speaker. A senator whose own bill is before the Court is recused, and the next in merit sits instead.
+5. **Comparison.** The Speaker compares the bill that has passed with what the leader said who was asked alone. If that
+   is another choice, number or verdict, the Supreme Court decides between the two. It is not told where the other
+   answer comes from, and its author does not sit. So a ruling can be a leader's answer, but only if the Court chooses
+   it, and nobody gains or loses merit for that.
+6. **Ruling.** The Speaker puts the decision into one sentence, unless it is a letter, a plan or code, and writes up the
    majority ruling and the minority dissent, which begins with the strongest objection.
+
+**Is the senate worth it?** Where the two answers differ, the page asks which one you find better. From the fifth
+question on, it tells above your past rulings how often one strong model alone came to the same conclusion, how often
+the Court chose its answer, and how often you did. The single answer is one more call to a leader for each question. It
+comes from your plan, never from a key that is billed, and `"answer_alone": false` switches it off. Without a second
+leader there is none, and neither is there for a letter, a plan or code.
 
 **Stop**, or Ctrl-C on the command line, ends a session at any moment before its ruling is on record. No further call is
 made, and nothing is recorded or signed. What a host has begun cannot be taken back.
@@ -284,6 +295,7 @@ you want to change. [`config.py`](config.py) lists them all; a misspelt one is a
   "arena_weight": 1.0,
   "midterm_successions": false,
   "claude_route": "login",
+  "answer_alone": false,
   "quorum": 0.6,
   "pocket_sign_hours": 72,
   "pocket_sign_on_next_query": false
@@ -318,6 +330,8 @@ up to the same limit of $5.
 - **A challenge is only rewarded if it was aimed at the bill that is vetoed**, and it needs a reason. One without a
   reason is ignored, and the vote still counts.
 - **Recusal covers the authors of both bills under review** as well as the author of the challenged bill.
+- **One strong model also answers alone,** which changes the specification: the Supreme Court also sits if that model
+  disagrees with the winner. Few similar projects check whether asking many models was better than asking the best one.
 - **Recusal because of safeguards** is an addition as well, and changes how the senate works. It rests on what a model
   says, or its provider. Models are told how to recuse themselves, and a refusal in the usual English words counts, too.
   Claude could pass such a question on to a smaller model, and the senate switches that off. Codex tells when OpenAI has
@@ -336,8 +350,10 @@ up to the same limit of $5.
 ## What leaves your machine
 
 - Your question and context go to the Speaker. The framed question and the context go to every senator, whose hosts may
-  store them and train on them, and in a Supreme Court case to the other two leaders as well. If a leader recuses itself
-  from the framing, your own words go with them. Leave out secrets and personal data. On Vercel, the senate uses
+  store them and train on them, to the leader who answers alone, and in a Supreme Court case to the third one as well.
+  If a leader recuses itself from the framing, your own words go with them. What you answer to a question of the Speaker
+  goes to all of them, and so does the reason of a veto, but only if you ask again with it. What you ask about a ruling
+  goes to one leader, with the record of the session. Leave out secrets and personal data. On Vercel, the senate uses
   providers that promise not to train on prompts, if a model has any.
 - Google lets people read prompts to Colab's AI and to `agy`. Vercel's terms allow it to train on what a free account
   sends until you opt out in the team settings.

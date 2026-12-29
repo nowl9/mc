@@ -27,7 +27,7 @@ from typing import Any, Callable, Collection, Mapping, Sequence
 
 from . import prompts
 from .chamber import RECUSED_FROM, Chamber, Desk, Session, Sitting, Task
-from .cli import DEFAULTS, midterms_text, open_chamber, price, roster_json, shared_options
+from .cli import DEFAULTS, compared_text, midterms_text, open_chamber, price, roster_json, shared_options
 from .config import LEADER_TITLES, LEADERS, SenateError, load_constitution
 from .dryrun import IN_TURN
 from .hosts import CLASSES
@@ -67,6 +67,9 @@ class Directory:
         return name.replace("-", " ").title()
 
     def face(self, model_id: str) -> dict[str, Any]:
+        if model_id in LABS:  # a leader, whose answer was before the Court
+            return {"id": "", "name": model_id, "lab": LABS[model_id], "host": "", "cost": "", "free": False,
+                    "rankings": "", "merit": 0}
         card, host = self._cards.get(model_id), CLASSES[host_of(model_id)].title
         org = card.org if card else model_id.partition("/")[0]
         lab, name = self._split(card.name if card else model_id)
@@ -123,7 +126,7 @@ def scene(session: Session, who: Directory) -> dict[str, Any]:
     # By the model, because nobody asks the same one at another host
     aside = {key(recusal.who): f"{RECUSED_FROM[recusal.stage]}: {who.spell_out(recusal.why)}"
              for recusal in [*session.recusals]}
-    authors = {desk.bill.label: who.face(desk.bill.author)["name"] for desk in session.desks if desk.bill}
+    authors = {bill.label: who.face(bill.author)["name"] for bill in session.bills()}
 
     def name(label: str | None) -> str:
         return authors.get(label, "")
@@ -172,6 +175,8 @@ def scene(session: Session, who: Directory) -> dict[str, Any]:
         "written_by": asdict(session.written_by) if session.written_by else None,
         "absent": {LEADER_TITLES[leader]: why for leader, why in session.absent.items()},
         "recused": {leader: aside[key(leader)] for leader in LABS if key(leader) in aside},
+        "alone": {"leader": session.single, "model": session.alone.model if session.alone else "",
+                  "answer": session.alone.answer if session.alone else ""} if session.single else None,
         "seats": [*map(seat, session.desks)],
         "court": {"why": series(court.why), "reviewed": [*map(name, court.reviewed)],
                   "recused": [who.face(model_id)["name"] for model_id in court.recused],
@@ -247,7 +252,8 @@ class Setup:
 class Office:
     """Answers the page. Its calls get plain JSON values and return a JSON object, always at once."""
 
-    CALLS = frozenset("state ask stop reply again veto follow_up older midterms demo look use_key connect".split())
+    CALLS = frozenset("state ask stop reply again veto prefer follow_up older midterms demo look use_key "
+                      "connect".split())
     LOOKING = "Looking up the models, and what is ready to use"
 
     def __init__(self, live: Callable[[], Chamber], demo: Callable[[], Chamber], setup: Setup | None = None,
@@ -278,6 +284,7 @@ class Office:
         self.roster: Roster | None = None
         self.models: dict[str, str] = {}  # leader -> the model that it will probably answer with
         self.rulings: list[dict[str, Any]] = []  # from the ledger, newest first
+        self.compared = ""  # how the senate stands against one strong model, in words
 
     def call(self, name: Any, *args: Any) -> dict[str, Any]:
         """The only way in. Whatever goes wrong is a text for the user."""
@@ -375,6 +382,12 @@ class Office:
                 self._begin(Task(lambda task: chamber.follow_up(int(bill_id), str(question), task.report, today=day),
                                  "Reading the record", about), chamber)
 
+    def prefer(self, bill_id: int, preferred: str) -> None:
+        """Whether the user finds the senate's answer better or that of the leader who was asked alone."""
+        chamber = self._chamber()
+        chamber.prefer(int(bill_id), str(preferred))
+        threading.Thread(target=self._attempt, args=(lambda: self._save(chamber.ledger),), daemon=True).start()
+
     def older(self) -> None:
         """List more of the past rulings: one can turn out wrong after months."""
         self._past += 50
@@ -388,9 +401,9 @@ class Office:
         who = Directory(self.roster)
         moved = [(who.face(change.senator)["name"], change.after - change.before) for change in veto.changes]
         self._work("Counting the merit", lambda: None)
-        told = "It is on record that this turned out wrong" if veto.recalled else "Your veto is recorded"
-        self.message = f"{told}. Merit: " + ", ".join(
-            f"{name} {'+' if points > 0 else '\u2212'}{abs(points)}" for name, points in moved if points)
+        told = "It is on record that this turned out wrong." if veto.recalled else "Your veto is recorded."
+        merit = ", ".join(f"{name} {'+' if points > 0 else '\u2212'}{abs(points)}" for name, points in moved if points)
+        self.message = f"{told} Merit: {merit}" if merit else told
 
     def midterms(self, again: bool = False) -> None:
         def hold() -> None:
@@ -607,10 +620,10 @@ class Office:
             "setup": setup, "keeping": self.setup.KEEPING, "notebook": self.setup.NOTEBOOK,
             "veto_hours": chamber.config.pocket_sign_hours if chamber else 0,
             "rules": {name: getattr(chamber.config, name) for name in (
-                "supermajority", "merit_justices", "midterm_seats")} if chamber else {},
+                "supermajority", "merit_justices", "midterm_seats", "answer_alone")} if chamber else {},
             "question_signs": bool(chamber and chamber.config.pocket_sign_on_next_query),
             "rulings": self._rulings(chamber, who, now, plainer) if chamber else [],
-            "older": len(self.rulings) >= self._past,
+            "older": len(self.rulings) >= self._past, "compared": self.compared,
             "latest": self._latest(sitting, who, plainer), "senate": self._senate(roster, who),
             "session": scene(session, who) if session else None,
             "overtaken": session is not None and session is self._overtaken}
@@ -622,7 +635,8 @@ class Office:
         def ruling(session: dict[str, Any], end: datetime | None) -> dict[str, Any]:
             until = stamp(end) if end and end > now else ""
             votes = who.votes(session.pop("floor_vote"), session["author"])
-            other = chamber.next_best(session["bill_id"]) if session["status"] in ("vetoed", "recalled") else None
+            wants_more = session["status"] in ("vetoed", "recalled") or session["author"] in LABS
+            other = chamber.next_best(session["bill_id"]) if wants_more else None
             return {**session, "votes": votes, "veto_until": until,
                     "next_best": {**who.face(other[0]), "answer": other[1]} if other else None,
                     "author": who.face(session["author"]) if session["author"] else None,
@@ -634,6 +648,7 @@ class Office:
             closing = {bill["id"]: bill["enacted_at"] + chamber.window for bill in chamber.ledger.pending_bills()}
             self.rulings = [ruling(session, closing.get(session["bill_id"]))
                             for session in chamber.ledger.recent_sessions(self._past, pending=True)]
+            self.compared = compared_text(chamber.ledger.compared())
         return self.rulings
 
     @staticmethod
@@ -643,7 +658,7 @@ class Office:
             return None
         result = sitting.outcome.summary()
         return {**{name: result[name] for name in ("gist", "ruling", "dissent", "decided_by", "decision", "bill_id",
-                                                   "docket", "framed_by", "speaker", "written_by")},
+                                                   "docket", "framed_by", "speaker", "written_by", "asked_alone")},
                 "question": sitting.asked[0], "author": who.face(result["author"]) if result["author"] else None,
                 "votes": who.votes(result["floor_vote"], result["author"]),
                 "midterms": midterms_in_words(result["midterms"], who) if result["midterms"] else "",

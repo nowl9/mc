@@ -48,19 +48,25 @@ Reply with this JSON object and nothing else:
 {"question": "<the neutral question or task>", "criteria": ["<criterion>", "<criterion>"], \
 "asks_for_text": "<true or false>", "ask_first": ""}""" + INSTEAD.format(form=IN_JSON, own="")
 
+ANSWER = """
+- Give the answer first, then the reasoning and evidence that a careful reader needs to check it. If the docket asks \
+for a text, a plan or code, then that is the answer.
+- State the assumptions you made and what you are unsure of. If the material cannot settle the question, say so, and \
+say what the answer would depend on.
+- Write only the answer. Do not name yourself, your model or its maker"""
+
 PROPOSE = """\
 Several independent AI models answer the docket below, which holds a question or a task that somebody has sent. Write \
 the best answer that you can defend.
 
 You work alone. No model sees another's draft. Afterwards the other models read the answers without knowing who wrote \
 them, and rank them on the docket's criteria.
+""" + ANSWER + ", and say nothing of the other answers or the vote."
 
-- Give the answer first, then the reasoning and evidence that a careful reader needs to check it. If the docket asks \
-for a text, a plan or code, then that is the answer.
-- State the assumptions you made and what you are unsure of. If the material cannot settle the question, say so, and \
-say what the answer would depend on.
-- Write only the answer. Do not name yourself, your model or its maker, and say nothing of the other answers or the \
-vote."""
+# For the strong model that answers without the senate. It is not told what for.
+ALONE = """\
+Somebody has sent the question or the task in the docket below. Write the best answer that you can defend.
+""" + ANSWER + "."
 
 VOTE = """\
 You are a senator in a senate of independent AI models. The senators have answered the docket below with bills, which \
@@ -107,6 +113,18 @@ WRITE_UP = """\
 You are the Speaker of a senate of independent AI models. The senate has decided the docket below. Write up its \
 decision for the person or model that asked. Do not reopen it, and do not add views of your own.
 """
+# Both answers come before the verdict. When the verdict came first, it was a guess, and nearly always the same one.
+COMPARISON = """
+First compare the senate's answer with the other one at the end of the material. Under the heading "## Comparison", \
+write three lines: the answer of each in at most four words, and then whether the two are the same.
+The senate: <the answer itself>
+The other one: <the answer itself>
+<"Same conclusion." or "Different conclusion.">
+They differ if the other one tells the sender to do or to believe something else: another choice, number or verdict. \
+Other reasons, details, caveats and conditions make no difference.{stop} Take nothing from the other answer into the \
+parts below.
+"""
+STOP = " If they differ, stop there: the Supreme Court looks at both before anything is written up."
 SENTENCE = """
 Under the heading "## Decision", give the answer in one sentence, with the condition on which it depends, if there is \
 one.
@@ -178,6 +196,10 @@ def propose(max_chars: int) -> str:
             f"{RECUSAL}")
 
 
+def alone(max_chars: int) -> str:
+    return f"{ALONE}\n- Stay under {max_chars // 8} words.{RECUSAL}"
+
+
 def fenced(title: str, body: str, key: str) -> str:
     """Print a model's text between lines that carry a random key, so that it cannot fake the end of its own text."""
     return f"===== {title} [{key}] =====\n{body}\n===== end of {title} [{key}] ====="
@@ -210,19 +232,23 @@ def case_file(docket_text: str, bills: Mapping[str, str], briefs: Sequence[tuple
             f"# Constitutional challenges\n\n{challenges or 'None.'}")
 
 
-def write_up(text: bool) -> str:
-    """``text`` says that the docket asks for a letter, a plan or code, which nobody can put into one sentence."""
-    return WRITE_UP + ("" if text else SENTENCE) + RULING_AND_DISSENT
+def write_up(text: bool, compare: bool = False, stop: bool = False) -> str:
+    """``text`` says that the docket asks for a letter, a plan or code, which nobody can put into one sentence or
+    ``compare`` with another one. With ``stop``, the Speaker writes nothing more if the other one says otherwise."""
+    return (WRITE_UP + (COMPARISON.format(stop=STOP if stop else "") if compare else "") + ("" if text else SENTENCE)
+            + RULING_AND_DISSENT)
 
 
 def decision(docket_text: str, winner: str, how: str, majority: Sequence[str], minority: Sequence[str],
-             notes: Sequence[str], key: str) -> str:
+             notes: Sequence[str], key: str, other: str = "") -> str:
+    """``other`` is an answer that the Speaker is to compare with the winning bill."""
     def section(title: str, texts: Sequence[str]) -> str:
         return f"\n\n# {title}\n\n" + "\n\n".join(fenced(title, text, key) for text in texts) if texts else ""
 
     return (f"{docket_text}\n\n# How it was decided\n\n{how}\n\n# The winning bill\n\n"
             f"{fenced('Winning bill', winner, key)}"
-            + section(MAJORITY_OPINIONS, majority) + section(MINORITY_OPINIONS, minority) + section(OBJECTIONS, notes))
+            + section(MAJORITY_OPINIONS, majority) + section(MINORITY_OPINIONS, minority) + section(OBJECTIONS, notes)
+            + section("Another answer, for comparison", [other] if other else []))
 
 
 def follow_up(record: Mapping[str, str], question: str, today: date, key: str) -> str:

@@ -92,6 +92,7 @@ class ConstitutionConfig:
     supermajority: float = 0.60
     points_from_ballots: int = 7  # with fewer, only first choices count: in a small vote, points let chance decide
     ask_first: bool = True  # whether the Speaker may ask you for one missing fact before the senate begins
+    answer_alone: bool = True  # whether one leader also answers alone, on its plan. It is one more call per question
     ballot_reprompts: int = 1  # a ballot that breaks the rules is sent back this many times, then dropped
 
     # Paid seats. Off by default, so that a session on the floor costs nothing.
