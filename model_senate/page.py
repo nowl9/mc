@@ -252,7 +252,7 @@ class Setup:
 class Office:
     """Answers the page. Its calls get plain JSON values and return a JSON object, always at once."""
 
-    CALLS = frozenset("state ask stop reply again veto prefer follow_up older midterms demo look use_key "
+    CALLS = frozenset("state ask stop reply again look_up veto prefer follow_up older midterms demo look use_key "
                       "connect".split())
     LOOKING = "Looking up the models, and what is ready to use"
 
@@ -271,6 +271,7 @@ class Office:
         self._stale = False  # whether it has to be opened again as soon as its session has ended
         self.sitting: Sitting | None = None  # the latest session
         self.task: Task | None = None  # the latest thing that the user has asked for and can stop
+        self.notes: dict[str, str] | None = None  # what was looked up for the next question, and for which click
         self._past = PAST_RULINGS  # how many of them the page lists
         self._earlier: Session | None = None  # the chamber's session before the latest question
         self._overtaken: Session | None = None  # the one after which midterms were held
@@ -339,7 +340,7 @@ class Office:
                 raise SenateError("There is no question yet.")
             if missing := chamber.floor.missing():
                 raise SenateError(missing)
-            self._earlier, self._past = chamber.session, PAST_RULINGS
+            self._earlier, self._past, self.notes = chamber.session, PAST_RULINGS, None
             self.sitting = Sitting(lambda: chamber, question, context, is_here=True,
                                    today=date.fromisoformat(today) if today else None,
                                    about=self._about(ticket, "session", chamber))
@@ -371,6 +372,21 @@ class Office:
         waits = sitting and not (sitting.outcome and sitting.outcome.ruling)
         question, context, *_ = sitting.asked if waits else ("", "")
         return {"question": question, "context": context}
+
+    def look_up(self, ticket: str, question: str, context: str = "", today: str = "") -> None:
+        """A leader searches the web for the facts that this question needs. The page puts the notes among the facts."""
+        def work(task: Task) -> None:
+            found = {"text": "", "failed": ""}
+            try:
+                found["text"] = chamber.look_up(str(question), str(context), task.report, today=day)
+            except SenateError as exc:
+                found["failed"] = str(exc)
+            self.notes = {"ticket": ticket, **found}
+
+        with self._lock:
+            if self._free(ticket):
+                chamber, day, self.notes = self._chamber(), date.fromisoformat(today) if today else None, None
+                self._begin(Task(work, "Searching the web", self._about(ticket, "look-up", chamber)), chamber)
 
     def follow_up(self, ticket: str, bill_id: int, question: str, today: str = "") -> None:
         """One leader answers a question about this ruling."""
@@ -420,6 +436,7 @@ class Office:
         with self._lock:
             self._free()
             self.is_demo, self.sitting, self._stale = bool(on), None, True  # or a question could reach the other one
+            self.notes = None
         self._work(self.LOOKING, lambda: None, reopen=True)
 
     def use_key(self, name: str, value: str) -> None:
@@ -617,13 +634,14 @@ class Office:
             "leaders": [{"name": row["name"], "lab": LABS[row["name"]], "model": self.models.get(row["name"], ""),
                          "state": row["state"], "ready": row["ready"], "speaker": row["name"] == status["speaker"]}
                         for row in leaders],
+            "searcher": chamber.searcher(status["leaders"]) if chamber and status else "",
             "setup": setup, "keeping": self.setup.KEEPING, "notebook": self.setup.NOTEBOOK,
             "veto_hours": chamber.config.pocket_sign_hours if chamber else 0,
             "rules": {name: getattr(chamber.config, name) for name in (
                 "supermajority", "merit_justices", "midterm_seats", "answer_alone")} if chamber else {},
             "question_signs": bool(chamber and chamber.config.pocket_sign_on_next_query),
             "rulings": self._rulings(chamber, who, now, plainer) if chamber else [],
-            "older": len(self.rulings) >= self._past, "compared": self.compared,
+            "older": len(self.rulings) >= self._past, "compared": self.compared, "notes": self.notes,
             "latest": self._latest(sitting, who, plainer), "senate": self._senate(roster, who),
             "session": scene(session, who) if session else None,
             "overtaken": session is not None and session is self._overtaken}

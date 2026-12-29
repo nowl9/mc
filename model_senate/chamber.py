@@ -72,6 +72,8 @@ class Floor(Protocol):
 class Leader(Protocol):
     """A frontier model: Speaker for a quarter, justice otherwise."""
 
+    SEARCHES: bool  # if so, ``complete`` also takes ``search``
+
     def missing(self) -> str: ...
     def readiness(self) -> str: ...
     def on_plan(self) -> Leader | None: ...
@@ -1205,12 +1207,34 @@ class Chamber:
                 **{f"Further question {number}, answered by {each['leader']}": f"{each['question']}\n\n{each['answer']}"
                    for number, each in enumerate(self.ledger.follow_ups(session["id"]), 1)}}
 
+    def searcher(self, readiness: Mapping[str, str]) -> str:
+        """Who would look something up now, if anybody can. ``readiness`` is what ``status`` says about the leaders."""
+        place = LEADERS.index(self.config.speaker_for(Quarter.of(self.now())))
+        plans = [(LEADER_TITLES[name], self.leaders[name].on_plan()) for name in (*LEADERS[place:], *LEADERS[:place])]
+        return next((title for title, plan in plans if plan and plan.SEARCHES and readiness[title] == "ready"), "")
+
+    def look_up(self, question: str, context: str = "", progress: Callable[[str], None] = lambda message: None, *,
+                today: date | None = None) -> str:
+        """Notes from the web about this question, by this quarter's Speaker or the next leader who can search on its
+        plan. They are for the user, who checks them before any model gets them."""
+        question, now = clean(question), self.now()
+        if not question:
+            raise SenateError("There is no question yet.")
+        day = today or now.astimezone().date()
+        notes, duty = self._ask_one(self.config.speaker_for(Quarter.of(now)), "searching the web", prompts.LOOK_UP,
+                                    prompts.look_up(question, clean(context), day), progress, (), search=True)
+        ERRAND.get().settle()
+        return f"Looked up by {duty.leader} on {day.day} {day:%B %Y}:\n{notes}"
+
     def _ask_one(self, first: str, duty: str, system: str, user: str, progress: Callable[[str], None],
-                 recused: Collection[str]) -> tuple[str, Duty]:
-        """The answer of the first leader who gives one on its plan, beginning with this one."""
+                 recused: Collection[str], *, search: bool = False) -> tuple[str, Duty]:
+        """The answer of the first leader who gives one on its plan, beginning with this one. With ``search``, only of
+        those who can search the web."""
         place, reasons = LEADERS.index(first), []
         for name in (*LEADERS[place:], *LEADERS[:place]):
             leader, title = self.leaders[name].on_plan(), LEADER_TITLES[name]
+            if search and leader and not leader.SEARCHES:
+                continue
             missing = ("it has recused itself from this matter" if title in recused else
                        leader.missing() if leader else "its key would be billed, so that is only used for rulings")
             if missing:
@@ -1218,11 +1242,11 @@ class Chamber:
                 continue
             progress(f"{title} is {duty}")
             try:
-                reply = leader.complete(system, user)
+                reply = leader.complete(system, user, search=True) if search else leader.complete(system, user)
                 return heed(clean(reply.text), free=True), Duty(title, reply.model)
             except ProviderError as exc:
                 reasons.append(f"{title}: {exc}")
-        raise SenateError(f"No leader could answer. {'. '.join(reasons)}")
+        raise SenateError(f"No leader could {'search the web' if search else 'answer'}. {'. '.join(reasons)}")
 
     def roster(self, *, refresh: bool = False) -> Roster:
         return self.whip.convene(self.now(), refresh=refresh)

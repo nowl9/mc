@@ -182,8 +182,9 @@
   <form id="ms-form">
     <label for="ms-question">Your question</label>
     <textarea id="ms-question" placeholder="Which of these two designs should we build, and why?"></textarea>
-    <details class="small"><summary>Add facts, code or documents</summary>
-      <textarea id="ms-context" aria-label="Facts, code or documents" placeholder="The models see nothing but your question and this."></textarea></details>
+    <details class="small"><summary id="ms-adding">Add facts, code or documents</summary>
+      <textarea id="ms-context" aria-label="Facts, code or documents" placeholder="The models see nothing but your question and this."></textarea>
+      <div class="bar" id="ms-looking" style="margin-top:10px" hidden><button type="button" id="ms-look-up">Look it up for me</button><p id="ms-sources" style="flex:1 1 240px"></p></div></details>
     <div class="bar"><button class="main" id="ms-ask">Ask the senate</button><button type="button" id="ms-stop" hidden>Stop</button><p class="small dim now"><span id="ms-now" role="status"></span> <span id="ms-clock"></span></p></div>
     <div id="ms-first"></div>
   </form>
@@ -345,6 +346,7 @@ let settingUp = null, chosen = '', reading;  // the reader's choices. reading: u
 let asked = null;  // the question that waits for a ruling
 let wondering = null;  // the ruling about which this tab has asked something, and how many answers it had then
 let ended = '';  // what to say after Stop
+let searched = '', noted = '';  // the look-up that this tab has begun, until its notes are among the facts, and the notes that are there
 const drafts = {};  // what is typed into the fields of a ruling. The demo's rulings are numbered from 1 as well
 const underway = new Set();
 const take = reply => {
@@ -441,6 +443,7 @@ const render = () => {
     if ($('context').value) $('context').closest('details').open = true;  // the next question may need the facts as well. If not, the reader sees them
     asked = null; ended = '';
   }
+  lookup();
   draw($('first'), view.task && view.task.asks ? [{key: view.task.ticket, asks: view.task.asks, by: view.stage}] : [], first);
   $('now').classList.toggle('clamp', !!view.task);  // or a long message would push down what the reader is about to tap. The seat has it all
   $('now').textContent = view.task ? view.task.asks ? 'The senate waits for you. No free request has been used yet.' : view.in_session && view.session && view.session.now || view.stage
@@ -454,6 +457,31 @@ const render = () => {
       () => read(each.key))));
   $('move').hidden = view.demo || !view.notebook;
   if (view.notebook) draw($('moving'), [{key: 'moving', notebook: view.notebook}], moving);
+};
+
+/* What a leader can look up for the next question. Its notes come below what the reader has typed, and in the place of earlier ones that the reader has left as they were. They come once, and only in the tab that has asked for them. */
+const lookup = () => {
+  const {notes, searcher} = view, field = $('context');
+  $('adding').textContent = searcher || notes ? 'Add facts, or have them looked up' : 'Add facts, code or documents';
+  $('looking').hidden = !searcher && !notes;
+  if (notes && notes.ticket === searched) {
+    const place = [field.selectionStart, field.selectionEnd];
+    if (notes.text) field.value = [typed(noted, notes.text), notes.text].filter(Boolean).join('\n\n');
+    if (document.activeElement === field) field.setSelectionRange(...place);
+    field.closest('details').open = true; searched = ''; noted = notes.text || noted;
+  }
+  $('look-up').textContent = view.task && view.task.kind === 'look-up' ? 'Looking it up …' : notes ? 'Look it up again' : 'Look it up for me';
+  $('look-up').hidden = !searcher; $('look-up').disabled = !!view.task;
+  draw($('sources'), [{key: 'sources', by: searcher, ...notes || {text: '', failed: ''}}], sources);
+};
+const typed = (...notes) => notes.reduce((text, note) => text.replace(note, ''), $('context').value).trim();
+/* Nobody can click on an address in a text field, and what is not opened is not checked. An address can hold a pair of brackets. */
+const host = address => { try { return new URL(address).hostname.replace(/^www\./, ''); } catch { return ''; } };
+const sources = ({by, text, failed}) => {
+  const found = [...new Set((text.match(/https?:\/\/(?:[^\s<>"()[\]]|\([^\s<>"()]*\))+/g) || []).map(each => each.replace(/[.,:;!?'*_]+$/, '')))].filter(host);
+  return failed ? el('span', null, linked(failed)) : el('span', text ? null : {class: 'dim'},
+    text ? 'Check the notes and delete what is wrong, because every model will rely on them.' : `${by} searches the web with your question and writes what it finds into this field. You check it before you ask.`,
+    found.length > 0 && [' Sources: ', found.map((address, at) => [at > 0 && ', ', link(host(address), address)])]);
 };
 
 /* What the Speaker wants to know before the senate begins. This is within the form of the question, so Enter is told apart. */
@@ -471,7 +499,10 @@ const refill = async (bill = 0) => {
   if (bill || !$('question').value) $('question').value = question;
   if (bill || !$('context').value) $('context').value = context;
   if ($('context').value) $('context').closest('details').open = true;
-  if (!bill && view.in_session) asked = question;
+  if (bill) return;
+  if (view.in_session) asked = question;
+  searched = view.task && view.task.kind === 'look-up' ? view.task.ticket : view.notes ? view.notes.ticket : '';  // this tab was loaded again
+  lookup();
 };
 
 const link = (title, href, options) => el('a', {href, target: '_blank', rel: 'noopener noreferrer', ...options}, title);
@@ -753,7 +784,7 @@ $('form').addEventListener('submit', event => {
   if (!$('question').value.trim()) { $('question').focus(); return; }
   asked = $('question').value;
   $('ask').disabled = true; version = '';  // until the next answer is drawn, so that a double click asks once
-  reading = undefined; chosen = ''; ended = '';
+  reading = undefined; chosen = ''; ended = ''; searched = '';
   act('ask', ticket(), $('question').value, $('context').value, today());
 });
 $('question').addEventListener('keydown', event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) $('form').requestSubmit(); });
@@ -761,6 +792,11 @@ $('demo').addEventListener('click', () => { settingUp = null; reading = undefine
 $('setup-button').addEventListener('click', () => { settingUp = $('setup').hidden; render(); });
 $('look').addEventListener('click', () => act('look'));
 $('older').addEventListener('click', () => act('older'));
+$('look-up').addEventListener('click', () => {
+  if (!$('question').value.trim()) { $('question').focus(); return; }
+  searched = ticket(); ended = '';
+  act('look_up', searched, $('question').value, typed(noted), today());
+});
 $('stop').addEventListener('click', ({detail}) => {
   if (detail > 1 || !view.task) return;  // the second half of a double click on the button that was here before
   ended = view.in_session ? 'Stopped. Nothing is on record, and your question is still here.' : 'Stopped.';

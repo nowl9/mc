@@ -250,6 +250,13 @@ settle the merit of everyone involved:
 A veto does not leave you without an answer. The page then offers the best one that came to another conclusion, and
 **Ask again** puts the question back into its field, with your reason among the facts.
 
+**Current facts.** No model knows what has happened since its training, and the senators cannot search the web. The page
+can have it looked up for them: open **Add facts, or have them looked up** and press **Look it up for me**. ChatGPT or
+Claude searches the web with your question and writes down what it finds, with the date and the address of every fact.
+You check the notes, change them if necessary, and only then does the senate get them, like everything else that you
+write there. Pages can be wrong, or try to mislead a model, and every senator will rely on what the notes say. A search
+takes a few minutes and comes from your plan, never from a key that is billed. Gemini cannot do it here.
+
 **You can ask back about a ruling.** One leader answers from the record, in its own name: the one who wrote the ruling
 up, or the next. That is no vote. It changes nothing about the ruling, and signs nothing. A key that is billed is never
 used for it.
@@ -330,6 +337,8 @@ up to the same limit of $5.
 - **A challenge is only rewarded if it was aimed at the bill that is vetoed**, and it needs a reason. One without a
   reason is ignored, and the vote still counts.
 - **Recusal covers the authors of both bills under review** as well as the author of the challenged bill.
+- **No model searches the web by itself.** If each of them did, they would argue from different facts, and nobody could
+  check them. So one leader searches, if you ask it to, and you decide what all of them get.
 - **One strong model also answers alone,** which changes the specification: the Supreme Court also sits if that model
   disagrees with the winner. Few similar projects check whether asking many models was better than asking the best one.
 - **Recusal because of safeguards** is an addition as well, and changes how the senate works. It rests on what a model
@@ -353,8 +362,9 @@ up to the same limit of $5.
   store them and train on them, to the leader who answers alone, and in a Supreme Court case to the third one as well.
   If a leader recuses itself from the framing, your own words go with them. What you answer to a question of the Speaker
   goes to all of them, and so does the reason of a veto, but only if you ask again with it. What you ask about a ruling
-  goes to one leader, with the record of the session. Leave out secrets and personal data. On Vercel, the senate uses
-  providers that promise not to train on prompts, if a model has any.
+  goes to one leader, with the record of the session. **Look it up for me** hands your question and facts to one leader,
+  who sends what it searches for to OpenAI's or Anthropic's web search. Leave out secrets and personal data. On Vercel,
+  the senate uses providers that promise not to train on prompts, if a model has any.
 - Google lets people read prompts to Colab's AI and to `agy`. Vercel's terms allow it to train on what a free account
   sends until you opt out in the team settings.
 - The model lists and rankings come from the hosts, huggingface.co and metr.org. These requests say nothing about you.
@@ -366,7 +376,8 @@ up to the same limit of $5.
 - The page's address holds its password, and other users of the same machine may see it in the list of processes. If
   that matters, start the page with `--no-browser` and open the address yourself.
 - The leaders run through coding agents. They start in an empty folder, without your API keys and with their tools
-  switched off, except for one in Codex: it cannot write, but it can tell whether a guessed line is in a file.
+  switched off, except for one in Codex: it cannot write, but it can tell whether a guessed line is in a file. For
+  **Look it up for me** they also get their web search, and nothing else.
 - ChatGPT also reads your global `~/.codex/AGENTS.md`, and every Codex skill that a text names as `$name`. To keep them
   out, start the senate with a `CODEX_HOME` of its own and log in there with `codex login`. Skills in `~/.agents/skills`
   are still read.

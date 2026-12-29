@@ -246,13 +246,21 @@ class ScriptedLeader(Leader):
     script: Script
     speaker: Callable[[], str]  # the name of this quarter's Speaker
 
+    @property
+    def SEARCHES(self) -> bool:
+        return self.name != "gemini"
+
     def missing(self) -> str:
         return ""
 
     def model(self, *, court: bool = False) -> str:
         return f"{self.name}-scripted"
 
-    def complete(self, system: str, user: str, *, court: bool = False) -> Reply:
+    def complete(self, system: str, user: str, *, court: bool = False, search: bool = False) -> Reply:
+        if search:
+            return Reply("- A rough version of a plan takes a week on average (December 2026), https://example.org/plans"
+                         "\n- Fixed prices have risen by 4% in a year (November 2026), https://example.com/prices",
+                         self.model())
         if system == prompts.FOLLOW_UP:  # by now, the scenario is the next session's
             return Reply("[scripted] It won because its first step can be undone within a day. If yours cannot, the "
                          "dissent weighs more than it seems.", self.model())

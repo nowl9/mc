@@ -595,6 +595,8 @@ def run(argv: Sequence[str], *, seconds: float, stdin: str = "", cwd: str = "/",
 class Leader:
     """What the leaders have in common."""
 
+    SEARCHES = False  # whether ``complete`` can also ``search`` the web
+
     def missing(self) -> str:
         raise NotImplementedError
 
@@ -605,6 +607,9 @@ class Leader:
     def on_plan(self) -> Leader | None:
         """The same leader for what no ruling needs, which must never be billed. None if it could only be billed."""
         return self
+
+
+UNSEARCHED = "it did not search the web, so these would be memories"
 
 
 # -------------------------------------------------------------------- ChatGPT
@@ -620,13 +625,14 @@ class ChatGPT(Leader):
     SWITCHED_OFF = ("shell_tool", "view_image", "image_generation", "apps", "plugins", "remote_plugin", "goals",
                     "hooks", "multi_agent", "sleep_tool", "tool_suggest", "browser_use", "computer_use",
                     "unbounded_connection_retries")
+    SEARCHES = True
     UNNAMED = "Codex's default model"
     REROUTED = re.compile(r"model rerouted: \S+ -> (\S+)")  # what Codex says if OpenAI has another model answer
     # If OpenAI's filter stops an answer, Codex has the model write a harmless one. Often only its log tells of that.
     LOG = {"RUST_LOG": "error,opentelemetry_sdk=off,opentelemetry_otlp=off,codex_core::responses_retry=warn"}
     # Without the first switch the model can read any file, and without the second a dead network never returns.
     ESSENTIAL = frozenset({"shell_tool", "unbounded_connection_retries"})
-    SETTINGS = ('approval_policy="never"', 'web_search="disabled"', "agents.enabled=false",
+    SETTINGS = ('approval_policy="never"', "agents.enabled=false",
                 "tools.experimental_request_user_input.enabled=false", "project_doc_max_bytes=0",
                 "skills.bundled.enabled=false", "skills.include_instructions=false",
                 "include_permissions_instructions=false", "include_apps_instructions=false",
@@ -654,16 +660,16 @@ class ChatGPT(Leader):
         return self._model or self._default_model() or self.UNNAMED
 
     @contained
-    def complete(self, system: str, user: str, *, court: bool = False) -> Reply:
+    def complete(self, system: str, user: str, *, court: bool = False, search: bool = False) -> Reply:
         prompt, effort = f"{system}\n\n{user}", COURT_EFFORT if court else ROUTINE_EFFORT
         with self._turn:
             model = self._model or self._default_model()
             try:
-                return Reply(self._exec(prompt, effort, model), model or self.UNNAMED)
+                return Reply(self._exec(prompt, effort, model, search), model or self.UNNAMED)
             except ProviderError as exc:
                 if exc.kind == "recused" or self._model or not model or "model" not in str(exc).lower():
                     raise
-                return Reply(self._exec(prompt, effort, ""), self.UNNAMED)  # the list offers more than the plan
+                return Reply(self._exec(prompt, effort, "", search), self.UNNAMED)  # the list offers more than the plan
 
     def _default_model(self) -> str:
         """The model that Codex would choose, by its own list. Codex does not say which model answers, so the only way
@@ -675,9 +681,12 @@ class ChatGPT(Leader):
         except (ProviderError, KeyError, TypeError, ValueError):
             return ""
 
-    def _exec(self, prompt: str, effort: str, model: str) -> str:
+    def _exec(self, prompt: str, effort: str, model: str, search: bool) -> str:
+        """With ``search``, it can open the pages that OpenAI's index knows, but no address that a page makes up: that
+        could carry the question away. Its other tools stay off."""
         with empty_room() as room:
-            settings = (*self.SETTINGS, f'model_reasoning_effort="{effort}"', *self._login_store())
+            settings = (*self.SETTINGS, f'web_search="{"indexed" if search else "disabled"}"',
+                        f'model_reasoning_effort="{effort}"', *self._login_store())
             argv = [self._command, "exec", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check",
                     "--ignore-user-config", "--ignore-rules", "--json", "--color", "never", "--cd", room,
                     *(["--model", model] if model else []), *self._switches(),
@@ -693,6 +702,8 @@ class ChatGPT(Leader):
             raise failed(one_line(failure or errors.strip().rpartition("\n")[2] or f"exit code {code}"))
         if not answer.strip():
             raise ProviderError("unusable", "the reply was empty")
+        if search and not re.search(r'"type":\s*"web_search"', output):
+            raise ProviderError("unusable", UNSEARCHED)
         return answer.strip()
 
     def _switches(self) -> list[str]:
@@ -878,6 +889,7 @@ class ClaudeCode(Leader):
     that would replace the plan by an account that is billed for every token.
     """
 
+    SEARCHES = True
     TOKEN = "CLAUDE_CODE_OAUTH_TOKEN"  # from "claude setup-token", for machines without a browser
     SWITCHES = {
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
@@ -922,7 +934,8 @@ class ClaudeCode(Leader):
         return self._config.claude_court_model if court else self._config.claude_model
 
     @contained
-    def complete(self, system: str, user: str, *, court: bool = False) -> Reply:
+    def complete(self, system: str, user: str, *, court: bool = False, search: bool = False) -> Reply:
+        """With ``search``, it can search the web, which shows it what the pages say, but it opens none of them."""
         model = self.model(court=court)
         with empty_room() as room:
             rules, desk = Path(room, "system.txt"), Path(room, "desk")
@@ -930,7 +943,8 @@ class ClaudeCode(Leader):
             desk.mkdir()
             argv = [self._find() or self._config.claude_command, "-p", "--model", model,
                     "--effort", COURT_EFFORT if court else ROUTINE_EFFORT, "--system-prompt-file", str(rules),
-                    "--tools", "", "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands",
+                    *(["--tools", "WebSearch", "--allowedTools", "WebSearch"] if search else ["--tools", ""]),
+                    "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands",
                     "--no-session-persistence", "--output-format", "stream-json", "--verbose"]
             # A text that begins with "/clear" would be taken for a command in spite of the switch, but not after a line
             # break.
@@ -954,6 +968,8 @@ class ClaudeCode(Leader):
             raise ProviderError("account", told) if known else failed(told)
         if not author or not text:
             raise ProviderError("unusable", "the reply was empty")
+        if search and not re.search(r'"name":\s*"WebSearch"', output):
+            raise ProviderError("unusable", UNSEARCHED)
         notes = [f"Claude answers with {author} and not with {model}."] if model not in author else []
         if limits.get("isUsingOverage"):
             notes.append("The limit of your Claude plan is reached, so usage credits pay for Claude's answers.")
