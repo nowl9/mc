@@ -3659,7 +3659,10 @@ def test_null_is_as_good_as_no_text(challenge):
     "no choice": (ballot_json(), "in order"),
     "flag as text": (ballot_json("Bill_1", constitutional_challenge="true"), "must be true or false"),
     "note as list": (ballot_json("Bill_1", dissent_note=["x"]), "must be text"),
-    "missing fields": ('{"1st_choice": "Bill_1"}', "missing from the ballot"),
+    "no 1st choice at all": ('{"2nd_choice": "Bill_1", "answers": {"Bill_1": "Yes"}}', "from the ballot: 1st_choice$"),
+    "a challenge that is not declared": ('{"1st_choice": "Bill_1", "challenge_reason": "Bill_2: its total is wrong"}',
+                                         "must be true or false"),
+    "a challenge under another name": ('{"1st_choice": "Bill_1", "constitutional_challange": true}', "true or false"),
     "prose": ("I vote for Bill_1.", "no valid JSON object"),
 })
 def test_an_invalid_ballot_is_rejected(reply, complaint):
@@ -3736,6 +3739,24 @@ def test_a_label_among_the_answers_does_not_move_the_vote(said, votes, ranking):
 def test_a_label_among_the_answers_does_not_hide_a_vote_for_oneself():
     with pytest.raises(Malformed, match="1st_choice is the voter's own answer"):
         parse_ballot(ballot_json("Bill_4", answers={"Bill_1": "Bill_4"}), "voter", ["Bill_1", "Bill_2"], "Bill_4")
+
+
+@cases("reply, ranking", {
+    "without a challenge": (
+        '{"answers": {"Bill_4": "B", "Bill_5": "A", "Bill_2": "A"}, "dissent_note": "", "1st_choice": "Bill_5 '
+        '[23eed57c]", "2nd_choice": "Bill_4 [23eed57c]", "3rd_choice": "Bill_2 [23eed57c]"}',
+        ("Bill_5", "Bill_4", "Bill_2")),
+    "with a brace in the wrong place": (
+        '{"answers": {"Bill_4": "B", "Bill_5": "A", "Bill_2": "A", "dissent_note": "", "1st_choice": "Bill_5 '
+        '[23eed57c]", "2nd_choice": "Bill_4 [23eed57c]", "3rd_choice": null, "constitutional_challenge": false, '
+        '"challenge_reason": ""}}', ("Bill_5", "Bill_4")),
+    "with a vote and nothing else": ('{"1st_choice": "Bill_5"}', ("Bill_5",)),
+})
+def test_a_ballot_counts_if_it_says_what_the_voter_wants(reply, ranking):
+    """The first two are SmolLM3's, from one session. It lost its vote by them."""
+    ballot = parse_ballot(reply, "voter", ["Bill_2", "Bill_4", "Bill_5"], "Bill_1")
+    assert (ballot.ranking, ballot.challenged, ballot.dissent_note) == (ranking, None, "")
+    assert ballot.same == (("Bill_2",) if "answers" in reply else ())
 
 
 @cases("one, other", {

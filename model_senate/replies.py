@@ -412,9 +412,13 @@ def _answers(said: Any, eligible: Sequence[str]) -> dict[str, str]:
 def parse_ballot(reply: str, senator: str, eligible: Sequence[str], own: str | None) -> Ballot:
     """Read a ballot, and enforce the self-voting ban: only the labels in ``eligible`` can be ranked."""
     data = read_json(reply, CHOICES[0])
-    absent = [key for key in BALLOT_KEYS if key not in data]
-    if absent:
-        raise Malformed(f"missing from the ballot: {', '.join(absent)}")
+    if CHOICES[0] not in data and isinstance(data.get("answers"), dict):
+        data = {**data, **data["answers"]}  # some close the brace of the answers only at the end
+    if CHOICES[0] not in data:
+        raise Malformed(f"missing from the ballot: {CHOICES[0]}")
+    # Whatever else is missing was left blank, unless something speaks of a challenge that is not declared.
+    declared = None if any("chall" in key and said for key, said in data.items()) else False
+    data = {**dict.fromkeys(BALLOT_KEYS), "constitutional_challenge": declared, **data}
     answers, ranking = _answers(data.get("answers"), eligible), []
     for key in CHOICES:
         choice = _choice(data[key], (*eligible, own))
