@@ -352,9 +352,9 @@ let asked = null;  // the question that waits for a ruling
 let shown = null;  // the ruling that is being read, also when newer ones have pushed it off the list
 let wondering = null;  // the ruling about which this tab has asked something, and how many answers it had then
 let ended = '', restored = '';  // what to say after Stop, and the question of a session that was cut off, once it is back in the box
-let searched = '', noted = '';  // the look-up that this tab has begun, until its notes are among the facts, and the notes that are there
-let real = null, made = [];  // the facts, and the notes among them, as they were before the demo has put something there, and the lines that it has put there. They are made up
-const keep = text => { if (view.demo) { real ??= [$('context').value, noted]; made.push(...text.split('\n')); } };
+let searched = '', noted = '', others = '';  // the look-up that this tab has begun, until its notes are among the facts, the notes that are there, and those of the other senate: the demo has its own
+let made = [], replaced = '';  // the lines that the demo has put among the facts, and what its "Ask again" has replaced there
+const keep = text => { const old = $('context').value.split('\n'); if (view.demo) made.push(...text.split('\n').filter(line => !old.includes(line))); };
 let back = -600;  // when, by a clock that nobody sets, "Ask the senate" has come back to the place of "Stop"
 const drafts = {};  // what is typed into the fields of a ruling. The demo's rulings are numbered from 1 as well
 const underway = new Set();
@@ -364,18 +364,18 @@ const take = reply => {
     const place = node => node === document.body ? {} : node.getBoundingClientRect(), active = document.activeElement;
     const at = [active, $('person')].find(node => place(node).height && place(node).bottom > 0 && place(node).top < innerHeight), before = at && place(at).top;
     const opened = !view;
-    if (real && !reply.view.demo) {  // whatever else stands there by now is what the reader has typed
-      const [facts, notes] = real, known = [...made, ...facts.split('\n')];
-      const own = $('context').value.split('\n').filter(line => !line.trim() || !known.includes(line) && !line.includes('[scripted]')).join('\n').trim();
-      $('context').value = [facts, own].filter(Boolean).join('\n\n'); noted = notes; real = null; made = [];
+    if (view && view.demo !== reply.view.demo) {  // all of this was about the other senate
+      ended = ''; reading = undefined; view.task = null; [noted, others] = [others, noted];
+      if (view.demo) leave();
     }
-    if (view && view.demo !== reply.view.demo) { ended = ''; reading = undefined; }  // both were about the other senate
     const did = view && view.task;
     view = reply.view;
     if (view.task && !(did && did.ticket === view.task.ticket)) ended = '';
-    if (did && did.kind === 'session' && !view.task) ended = view.latest && view.latest.ruling ? 'The senate has ruled.' : ended || 'There is no ruling.';  // also if it was too late for Stop
-    else if (did && !view.task && !view.stopped) ended = '';  // the same for a look-up and a question about a ruling
-    if (did && did.kind === 'follow-up' && !view.task && view.stopped) wondering = null;  // in whatever tab
+    if (did && !view.task) {  // it can also have been too late for Stop
+      if (did.kind === 'session') ended = view.latest && view.latest.ruling ? 'The senate has ruled.' : ended || 'There is no ruling.';
+      else if (!view.stopped) ended = '';
+      if (did.kind === 'follow-up' && wondering) wondering = view.stopped ? null : {...wondering, failed: view.problem};  // whatever ruling is being read, and in whatever tab it was stopped
+    }
     render(); tick();
     if (opened) refill();
     const same = at === active && !active.isConnected ? document.activeElement : at;  // a card that is drawn again hands the focus on
@@ -500,6 +500,13 @@ const lookup = () => {
   $('look-up').hidden = !searcher; $('look-up').disabled = !!view.task;
   draw($('sources'), [{key: 'sources', by: searcher, ...notes || {text: '', failed: ''}}], sources);
 };
+/* The end of the demo. What it has put among the facts goes, because it is made up, and what its "Ask again" has replaced there comes back. All that the reader has typed stays.
+   A line of the notes can have been corrected. "Looked up by" stands above them, and an empty line below. */
+const leave = () => {
+  const fake = (line, at, all) => line.trim() ? made.includes(line) || (line + all[at + 1]).includes('[scripted]') : at > 0 && fake(all[at - 1], at - 1, all);
+  const [left, old] = [$('context').value, replaced].map(text => text.split('\n').filter((line, at, all) => !fake(line, at, all)).join('\n').replace(/^\n+|\n+$/g, ''));
+  $('context').value = left.includes(old) ? left : old.includes(left) ? old : old + '\n\n' + left; made = []; replaced = '';
+};
 const typed = (...notes) => notes.reduce((text, note) => text.replace(note, ''), $('context').value).trim();
 /* Nobody can click on an address in a text field, and what is not opened is not checked. An address can hold a pair of brackets. */
 const host = address => { try { return new URL(address).hostname.replace(/^www\./, ''); } catch { return ''; } };
@@ -529,7 +536,7 @@ const first = ({key, asks, by}) => {
    was perhaps loaded again, or is a second one. */
 const refill = async (bill = 0, cutOff = false) => {
   const {question = $('question').value, context = $('context').value} = await call('again', bill, cutOff);
-  if (bill) keep(context);
+  if (bill) { keep(context); if (view.demo) replaced ||= $('context').value; }
   if (bill || cutOff || !$('question').value) $('question').value = question;
   if (bill || cutOff || !$('context').value) $('context').value = context;
   if ($('context').value) $('context').closest('details').open = true;
@@ -661,7 +668,7 @@ const page = ruling => {
   const [strongest, objections] = none ? ['', ''] : gist ? parted(dissent.replace(HEADING, ''), BLOCK) : ['', dissent];
   const acts = [
     bill_id && ruling.answers && field('about ' + bill_id, {title: 'Ask about it', hint: 'Your question about this ruling', submit: 'Ask ' + ruling.answers, off: ruling.busy,
-      send: (words, mine) => { wondering = {mine, had: [...$('reader').querySelector('.talk').children].filter(box => box.dataset.key !== 'now').length}; act('follow_up', ticket(), bill_id, words, today()); }}),
+      send: (words, mine) => { wondering = {mine, had: (shown.follow_ups || []).length}; act('follow_up', ticket(), bill_id, words, today()); }}),
     bill_id && !rejected && veto(ruling, 'Veto this ruling')].filter(Boolean);
   return el('div', ruling.veto_until ? {'data-until': ruling.veto_until} : null,
     el('div', {class: 'row'}, el('span', {class: 'pill left ' + status}, STATUS[status]), button('Close', () => { reading = null; reader(); })),
@@ -669,13 +676,13 @@ const page = ruling => {
     el('details', {class: 'small whole'}, el('summary', null, 'The whole question'), el('p', {style: 'white-space:pre-wrap;margin-top:6px;max-width:70ch'}, lines(question))),
     gist && el('h2', {class: rejected ? 'title void' : 'title'}, gist),
     el('div', {class: 'glance'},
-      ruling.veto_reason && el('p', null, el('b', null, status === 'recalled' ? 'It turned out wrong: ' : 'You vetoed it: '), ruling.veto_reason),
+      ruling.veto_reason && el('p', null, el('b', null, status === 'recalled' ? 'It turned out wrong: ' : 'You vetoed it: '), el('bdi', null, ruling.veto_reason)),
       rejected && el('div', {class: 'bar'}, again(bill_id)),
       rejected && other && (differs ? single(ruling) : el('details', {class: 'void'}, el('summary', null, `Read the next best answer, by ${other.name}`), el('div', {class: 'box', style: 'margin-top:10px'}, text(other.answer)))),
       sure && el('p', {class: 'by ' + (DECIDED[ruling.decided_by] || '')}, sure.split(NUMBER).map((part, at) => at % 2 ? el('b', null, part) : part), more && el('span', {class: 'dim'}, ' ' + more), none && gist && el('span', {class: 'dim'}, ' No objection to it is on record.')),
-      differs && ruling.ours && el('p', null, el('b', null, `${alone.leader}, asked alone, says something else`), alone.difference ? ': ' + alone.difference.replace(/[.]?$/, '.') : '.'),
+      differs && ruling.ours && el('p', null, el('b', null, `${alone.leader}, asked alone, says something else`), alone.difference ? [': ', el('bdi', null, alone.difference.replace(/[.]?$/, '.'))] : '.'),
       differs && !(rejected && other) && single(ruling),
-      strongest && el('p', null, el('b', null, 'Strongest objection: '), inline(strongest.replace(ITEM, '')))),
+      strongest && el('p', null, el('b', null, 'Strongest objection: '), el('bdi', null, inline(strongest.replace(ITEM, ''))))),
     el('div', {class: 'columns'},
       el('div', null, ruling.ruling ? text(ruling.ruling) : el('p', null, 'The senate gave no ruling.'),
         !ruling.ruling && alone && el('div', {class: 'box'}, el('h3', null, `${alone.leader}, asked alone, says`), el('p', {class: 'small dim by of-speaker'}, VIEW(alone)), text(alone.answer)),
@@ -695,7 +702,7 @@ const page = ruling => {
         el('div', null, el('p', {class: 'small dim'}, ruling.author && `By ${ruling.author}` + (ruling.speaker && ruling.speaker !== 'none' ? `, written up by ${ruling.speaker}` + (ruling.written_by ? ` (${ruling.written_by})` : '') : '') + '. ', ruling.convened_at && when(ruling.convened_at)),
           ruling.framed_by && el('details', {class: 'small', style: 'margin-top:8px'}, el('summary', null, 'The question as the senate got it'), el('p', {style: 'white-space:pre-wrap;margin-top:6px'}, lines(ruling.docket.question)),
             el('p', {class: 'dim', style: 'margin-top:8px'}, `Worded by ${ruling.framed_by.leader} (${ruling.framed_by.model}).${ruling.docket.own_words ? ' The senators saw your own words, too, because a leader recused itself.' : ''} The answers were judged on:`), el('ul', {style: 'padding-left:1.2em'}, ruling.docket.criteria.map(each => el('li', null, each))),
-            ruling.docket.reply && el('p', {style: 'margin-top:8px'}, `You were asked: ${ruling.docket.ask_first} Your answer: ${ruling.docket.reply}`))))));
+            ruling.docket.reply && el('p', {style: 'margin-top:8px'}, 'You were asked: ', el('bdi', null, ruling.docket.ask_first), ' Your answer: ', el('bdi', null, ruling.docket.reply)))))));
 };
 
 /* ---- who is who */
@@ -793,7 +800,7 @@ const person = () => {
       each.kind === 'senator' && (each.bill || each.ranking && each.ranking.length || each.problem) && el('div', {class: 'columns'},
         el('div', null, el('h3', {style: 'margin-bottom:8px'}, (each.won ? '★ ' : '') + 'Its answer'), each.bill ? text(each.bill) : el('p', {class: 'dim'}, 'None.')),
         el('div', null, el('h3', null, 'Its vote' + (each.voter && `, cast by ${each.voter}`)), each.problem ? el('p', {class: 'small'}, 'The ballot was dropped: ' + each.problem) : each.ranking.length ? el('ol', {class: 'small', style: 'padding-left:1.4em;margin-top:6px'}, each.ranking.map(name => el('li', null, name))) : el('p', {class: 'small dim'}, ['docket', 'bills', 'vote'].includes(each.stage) && !['recused', 'silent'].includes(each.state) ? 'Not cast yet.' : 'None.'),
-          each.challenge && el('p', {class: 'small'}, el('b', null, 'Challenge: '), each.challenge), each.note && el('p', {class: 'small'}, el('b', null, 'Objection: '), each.note))));
+          each.challenge && el('p', {class: 'small'}, el('b', null, 'Challenge: '), el('bdi', null, each.challenge)), each.note && el('p', {class: 'small'}, el('b', null, 'Objection: '), el('bdi', null, each.note)))));
   });
 };
 

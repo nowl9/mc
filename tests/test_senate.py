@@ -13932,7 +13932,8 @@ def test_a_click_that_was_meant_for_stop_asks_nothing(make, browser):
     assert out == {"soon": 1, "later": 2}
 
 
-def test_what_the_demo_has_looked_up_ends_with_the_demo(make, tmp_path, browser):
+@pytest.mark.parametrize("edited", [".replace('5', '6')", ".replace(/\\n- .*/, '')"], ids=["corrected", "deleted"])
+def test_what_the_demo_has_looked_up_ends_with_the_demo(make, tmp_path, browser, edited):
     """It is made up, and would go to every real senator as a fact that ChatGPT has found today."""
     demo = Senate(tmp_path / "demo.db", seats=3, dry_run=True)
     demo.found = "- [scripted] It costs 5 (May 2026), https://example.org/5"
@@ -13942,17 +13943,17 @@ def test_what_the_demo_has_looked_up_ends_with_the_demo(make, tmp_path, browser)
     until(lambda: shown.concluded == 1)
     demo = shown.office.call("state")
     shown.demo(False)
-    steps = """
+    out = browser("""
         out.demo = byId.context.value;
-        type(byId.context, byId.context.value.replace('5', '6'));  // it is to be checked, and corrected
+        type(byId.context, byId.context.value%s);  // it is to be checked
         await poll();
         out.real = byId.context.value;
-    """
-    out = browser(steps, demo, shown.office.call("state"), waiting={"question": "", "context": "MINE"})
+    """ % edited, demo, shown.office.call("state"), waiting={"question": "", "context": "MINE"})
     assert out["demo"].startswith("MINE\n\nLooked up") and "It costs 5" in out["demo"] and out["real"] == "MINE"
 
 
-def test_an_answer_of_the_demo_ends_with_the_demo(make, tmp_path, browser):
+@pytest.mark.parametrize("typed", ["MINE", "THE OLD FACTS\n\nMINE"], ids=["other facts", "the same and more"])
+def test_an_answer_of_the_demo_ends_with_the_demo(make, tmp_path, browser, typed):
     """"Ask again" quotes it among the facts."""
     shown = Page(make(seats=3), Senate(tmp_path / "demo.db", seats=3, dry_run=True))
     shown.demo(True)
@@ -13960,12 +13961,11 @@ def test_an_answer_of_the_demo_ends_with_the_demo(make, tmp_path, browser):
     demo = shown.office.call("state")
     shown.demo(False)
     out = browser("""
-        type(byId.context, 'MINE');
         await click(named(byId.reader, 'button', 'Ask again'));
         await click(named(byId.reader, 'button', 'Replace what you have typed'));
         out.demo = byId.context.value; await poll(); out.real = byId.context.value;
-    """, demo, shown.office.call("state"))
-    assert out == {"demo": "THE OLD FACTS", "real": "MINE"}
+    """, demo, shown.office.call("state"), waiting={"question": "", "context": typed})
+    assert out == {"demo": "THE OLD FACTS", "real": typed}
 
 
 def test_the_notes_of_the_demo_say_that_they_are_scripted(tmp_path):
@@ -14315,9 +14315,10 @@ def test_the_page_keeps_to_its_own_words(make, browser):
     assert not re.search("docket|floor|bill|quorum", out["told"], re.IGNORECASE)
 
 
-def test_what_the_line_has_told_of_the_demo_ends_with_the_demo(make, tmp_path, browser):
+@pytest.mark.parametrize("awake", [True, False], ids=["awake", "asleep"])
+def test_what_the_line_has_told_of_the_demo_ends_with_the_demo(make, tmp_path, browser, awake):
     """"The senate has ruled" would stand where nobody has asked yet, and "The notes are among your facts" beside an
-    empty field."""
+    empty field. A tab in the background can hear of the end of the demo and of its last session at once."""
     demo = Senate(tmp_path / "demo.db", seats=3, dry_run=True)
     shown = Page(make(seats=3), demo)
     shown.demo(True)
@@ -14327,9 +14328,9 @@ def test_what_the_line_has_told_of_the_demo_ends_with_the_demo(make, tmp_path, b
     ruled = shown.office.call("state")
     shown.demo(False)
     out = browser("""
-        await poll(); await poll(); out.demo = byId.now.textContent; await poll(); out.real = byId.now.textContent;
-    """, idle, during, ruled, shown.office.call("state"))
-    assert out["demo"].startswith("The senate has ruled.") and out["real"].startswith(CARE)
+        await poll(); await poll(); out.then = byId.now.textContent; await poll(); out.real = byId.now.textContent;
+    """, idle, during, *[ruled] * awake, shown.office.call("state"))
+    assert out["then"].startswith("The senate has ruled." if awake else CARE) and out["real"].startswith(CARE)
 
 
 def test_a_ruling_of_the_demo_closes_with_it_in_every_tab(make, tmp_path, browser):
@@ -14361,14 +14362,57 @@ def test_what_the_user_types_among_the_facts_of_the_demo_stays(make, tmp_path, b
     ruled = shown.office.call("state")
     shown.demo(False)
     out = browser("""
-        type(byId.context, 'MINE');
+        type(byId.context, 'one {\\n  1\\n}');
         type(byId.first.find(each => each.tag === 'textarea')[0], '10');
         await click(named(byId.first, 'button', 'Go on'));
         out.demo = byId.context.value;
-        type(byId.context, byId.context.value + '\\n\\nTHE REAL FACTS\\n\\nIN TWO PARTS');
+        type(byId.context, byId.context.value.replace('1', '2') + '\\n\\ntwo {\\n  1\\n}\\n\\nTHE END');
         await poll(); out.real = byId.context.value;
     """, asks, ruled, ruled, shown.office.call("state"))
-    assert out == {"demo": f"MINE\n\n{BUDGET} 10", "real": "MINE\n\nTHE REAL FACTS\n\nIN TWO PARTS"}
+    assert out == {"demo": f"one {{\n  1\n}}\n\n{BUDGET} 10", "real": "one {\n  2\n}\n\ntwo {\n  1\n}\n\nTHE END"}
+
+
+def test_the_notes_of_the_demo_leave_the_real_ones_alone(make, tmp_path, browser):
+    """Also for the next look-up, whose notes take the place of the real ones."""
+    demo = Senate(tmp_path / "demo.db", seats=3, dry_run=True)
+    demo.found = "- [scripted] It costs 6, https://example.org/6"
+    shown = Page(make(seats=3), demo)
+
+    def looked_up(ticket: str) -> dict:
+        sessions = shown.concluded + 1
+        shown.call("look_up", ticket, "HOW MUCH?", "MINE")
+        until(lambda: shown.concluded == sessions)
+        return shown.office.call("state")
+
+    first = looked_up("before")
+    shown.demo(True)
+    begun, there = shown.office.call("state"), looked_up("1000000000000-1")
+    shown.demo(False)
+    over, second = shown.office.call("state"), looked_up("1000000000000-2")
+    out = browser("""
+        let tickets = 0;
+        Date.now = () => 1e12; Math.random = () => ++tickets;
+        out.line = byId.now.textContent;
+        const real = byId.context.value; await poll();
+        await click(byId['look-up']); out.demo = byId.context.value;
+        await poll(); out.kept = byId.context.value === real;
+        await click(byId['look-up']); out.real = byId.context.value;
+    """, first, begun, there, there, over, second, waiting={"question": "HOW MUCH?", "context": "MINE"})
+    assert out["line"].startswith("The notes are among your facts."), "a tab that is loaded again gets them, too"
+    assert "It costs 5" in out["demo"] and "It costs 6" in out["demo"] and out["kept"]
+    assert out["real"].startswith("MINE\n\nLooked up by") and out["real"].count("Looked up by") == 1
+
+
+def test_notes_of_the_demo_that_a_reload_brings_back_end_with_it_too(make, tmp_path, browser):
+    """They were sent with a question there, so they come back as if the user had typed them."""
+    shown = Page(make(seats=3), Senate(tmp_path / "demo.db", seats=3, dry_run=True))
+    shown.demo(True)
+    demo = shown.office.call("state")
+    shown.demo(False)
+    notes = dryrun.open_dry_run(CONFIG, tmp_path / "d.db", "consensus").look_up("HOW MUCH?")
+    out = browser("out.demo = byId.context.value; await poll(); out.real = byId.context.value;", demo,
+                  shown.office.call("state"), waiting={"question": "HOW MUCH?", "context": f"MINE\n\n{notes}"})
+    assert "[scripted]" in out["demo"] and out["real"] == "MINE"
 
 
 def test_a_tab_that_is_loaded_again_in_the_demo_does_not_keep_its_question(make, tmp_path):
@@ -14491,9 +14535,45 @@ def test_a_question_that_another_tab_has_stopped_waits_for_no_answer(make, brows
     assert out["talk"] == ""
 
 
+def test_a_question_that_fails_while_another_ruling_is_read_still_says_why(make, browser):
+    """And not what has gone wrong since."""
+    senate = make(seats=3, workers=8)
+    shown = Page(senate)
+    shown.ask("ONE")
+    bill = shown.ask("TWO")["latest"]["bill_id"]
+    idle, (gate, begun) = shown.office.call("state"), hold(senate, "follow_up")
+    senate.down = dict.fromkeys(LEADERS, ProviderError("busy", "overloaded"))
+    shown.call("follow_up", "why", bill, "WHY?")
+    until(lambda: begun)
+    during = shown.office.call("state")
+    gate.set()
+    until(lambda: shown.concluded == 3)
+    failed = shown.office.call("state")
+    shown.office.problem = "SOMETHING ELSE"
+    out = browser("""
+        const form = () => named(byId.reader, 'form', 'Ask ChatGPT');
+        const past = at => byId['past-list'].children[at].children[0];
+        await click(named(byId.reader, 'button', 'Ask about it'));
+        type(form().querySelector('input'), 'WHY?'); await submit(form());
+        await click(past(1)); await poll(); await poll(); await click(past(0));
+        out.talk = byId.reader.querySelector('.talk').textContent;
+    """, idle, during, during, failed, shown.office.call("state"))
+    assert out["talk"].startswith("No leader could answer.")
+
+
 def test_the_questions_in_the_list_run_in_the_direction_of_their_language_too():
     rule = re.search(r"^\.ms h2, ([^{]*)\{ unicode-bidi: plaintext; \}", page.HTML.read_text("utf-8"), re.MULTILINE)
     assert ".clamp" in rule[1], "there a question stands in a span"
+
+
+def test_what_stands_behind_a_label_runs_in_the_direction_of_its_own_language(make, browser):
+    """The label is English. So the full stop of a Hebrew objection behind it would stand in front of the sentence."""
+    shown = Page(make(seats=3))
+    shown.veto(shown.ask()["latest"]["bill_id"], "TOO SLOW.")
+    reply = shown.office.call("state")
+    reply["view"]["rulings"][0].update({"gist": GIST, "dissent": "TOO DEAR."})
+    out = browser("out.apart = byId.reader.find(each => each.tag === 'bdi').map(each => each.textContent);", reply)
+    assert out["apart"] == ["TOO SLOW.", "TOO DEAR."]
 
 
 def test_a_vote_in_which_nobody_has_voted_is_no_list(make, browser):
@@ -14602,8 +14682,7 @@ def test_all_that_the_demo_has_put_among_the_facts_goes_again(make, tmp_path, br
         type(byId.first.find(each => each.tag === 'textarea')[0], '10');
         await click(named(byId.first, 'button', 'Go on'));
         out.demo = byId.context.value; await poll(); out.real = byId.context.value;
-    """, found, asks, stopped, stopped, shown.office.call("state"),
-                  waiting={"question": "HOW MUCH?", "context": "MINE"})
+    """, found, asks, stopped, stopped, shown.office.call("state"), waiting={"question": "WHY?", "context": "MINE"})
     assert out["demo"].startswith("MINE\n\nLooked up by" if looked_up else "MINE") and BUDGET in out["demo"]
     assert out["real"] == "MINE"
 
