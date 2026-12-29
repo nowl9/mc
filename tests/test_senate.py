@@ -2777,6 +2777,7 @@ def test_a_silent_model_without_a_stand_in_gets_another_chance(make):
     "its lab in front": ("tencent/hy4:free", "Tencent Hy4"), "version 1.0 of a lab": ("amazon/ergo-1.0", "Amazon Ergo"),
     "its lab and sizes": ("nvidia/nemotron-3-super-120b-a12b@nvidia", "NVIDIA-Nemotron-3-Super-120B-A12B"),
     "its lab, and a size on one side": ("nvidia/nemotron-3-nano:free", "NVIDIA-Nemotron-3-Nano-30B-A3B"),
+    "a plus": ("cohere/command-a-plus:free", "Command A+ (05-2026)"),
 })
 def test_a_model_is_found_under_every_form_of_its_name(model_id, listed):
     ranking = Ranking(["Something Else 9", listed, "Another 7B"])
@@ -2793,6 +2794,7 @@ def test_a_mode_is_no_other_model(mode):
     "another size": ("qwen/qwen3-coder-30b-a3b", ["Qwen3-Coder-480B-A35B"]),
     "a name without a size that fits two": ("meta/llama-4", ["Llama 4 70B", "Llama 4 8B"]),
     "a name that is all size": ("acme/70b", ["8B"]), "another lab in front": ("tencent/hy4", ["Amazon Hy4"]),
+    "a bigger sister with a plus": ("cohere/command-a", ["Command A+"]),
 })
 def test_a_relative_is_not_taken_for_the_model(model_id, listed):
     assert Ranking(listed).place(model_id) is None
@@ -3736,9 +3738,22 @@ def test_a_label_among_the_answers_does_not_move_the_vote(said, votes, ranking):
     assert (ballot.ranking, ballot.same) == (ranking, ())
 
 
+def test_a_bill_of_the_askers_own_is_an_answer():
+    """The labels have other numbers then (UNUSUAL), and some models write "Bill 1" as they see the labels."""
+    said = {"Bill_501": "Bill_1", "Bill_502": "Bill_1", "Bill_503": "Bill_2", "Bill_504": "Bill 501"}
+    ballot = parse_ballot(ballot_json("Bill_501", answers=said), "voter", [*said], None)
+    assert (ballot.ranking, ballot.same) == (("Bill_501",), ("Bill_502",))
+
+
 def test_a_label_among_the_answers_does_not_hide_a_vote_for_oneself():
     with pytest.raises(Malformed, match="1st_choice is the voter's own answer"):
         parse_ballot(ballot_json("Bill_4", answers={"Bill_1": "Bill_4"}), "voter", ["Bill_1", "Bill_2"], "Bill_4")
+
+
+def test_a_number_in_the_place_of_a_label_still_finds_its_answer():
+    reply = json.dumps({**json.loads(ballot_json("x")), "1st_choice": 42, "answers": {"Bill_1": "41", "Bill_3": "42"}})
+    ballot = parse_ballot(reply, "voter", ["Bill_1", "Bill_3"], None)
+    assert ballot.ranking == ("Bill_3",)
 
 
 @cases("reply, ranking", {
@@ -3957,7 +3972,8 @@ def test_second_choices_do_not_pass_an_answer_in_a_small_senate(make, rules, dec
 
 
 @cases("votes, leading", {
-    "one that led": (["bA", "cA", "aB"], "so the answer that led the vote stands"),
+    "one that won": (["bA", "cA", "aB"], "so the answer that won the vote stands"),
+    "one that led": (["bA", "cA", "aB", "dC"], "so the answer that led the vote stands"),
     "each has one vote": (["bAC", "cBA", "aCB"], (
         "so of the answers that led the vote, the one whose author has the most merit stands")),
     "nobody voted": ([], "so the answer whose author has the most merit stands"),
@@ -3994,9 +4010,9 @@ def test_a_winner_with_fewer_votes_than_another_answer_is_explained():
         "more than any other, and nobody challenged it.")),
     "all justices": (FIVE, "AAAAA", "The Supreme Court chose this answer by 5 to 0. The Court sat because WHY."),
     "a tie": (FIVE, "ABAB", (
-        "The Supreme Court split 2 to 2, so the answer that led the vote stands. The Court sat because WHY.")),
+        "The Supreme Court split 2 to 2, so the answer that won the vote stands. The Court sat because WHY.")),
     "no justice": (FIVE, "", (
-        "No justice could sit, so the answer that led the vote stands, unreviewed. The Court had to decide because "
+        "No justice could sit, so the answer that won the vote stands, unreviewed. The Court had to decide because "
         "WHY.")),
 })
 def test_what_a_person_reads_about_how_an_answer_was_chosen(votes, opinions, told):
@@ -4273,7 +4289,7 @@ def test_without_any_justice_the_floors_leader_stands_unreviewed(make):
     senate.missing = {"claude": "no key", "gemini": "not signed in"}
     outcome = senate.ask()
     assert outcome.decided_by == "plurality" and family(outcome.author) == "alpha"
-    assert "so the answer that led the vote stands, unreviewed" in outcome.decision
+    assert "so the answer that won the vote stands, unreviewed" in outcome.decision
     assert outcome.decision in outcome.warnings
 
 
@@ -4583,8 +4599,11 @@ def test_how_the_speaker_compares_two_answers(text, verdict):
     "with a reason": ("Different conclusion. Only for a short lease would they come to the same conclusion.", False),
     "the same with a reason": ("Same conclusion. A different conclusion would mean another office.", True),
     "in a sentence with a no": ("They do not come to the same conclusion.", None),
-    "both forms": ("Same conclusion: Different conclusion:", False)})
-def test_the_last_words_of_a_reason_are_no_verdict(text, verdict):
+    "both forms": ("Same conclusion: Different conclusion:", False),
+    "a no before it": ("No, different conclusion.", False),
+    "a not after it": ("They come to the same conclusion, though not for the same reasons.", True),
+    "a question": ("Same conclusion? No. Different conclusion.", False)})
+def test_the_first_words_of_the_verdict_count(text, verdict):
     assert compared(f"## Comparison\nThe senate: A\nThe other one: B\n{text}" + RULED) == (verdict, "B")
 
 
@@ -5094,11 +5113,24 @@ def test_an_objection_to_an_equal_answer_is_one_to_the_ruling(make, speaker):
         assert "come to the same conclusion." in senate.calls[-1].user, "it cannot see them"
 
 
+@pytest.mark.parametrize("speaker", [True, False])
+def test_what_the_winner_says_of_an_equal_answer_is_no_objection_to_its_own(make, speaker):
+    senate = make(seats=6)
+    senate.agreed = "alpha bravo charlie delta echo"
+    senate.challenges["alpha"] = "{bravo}: its total leaves out the heating"
+    senate.missing = {} if speaker else dict.fromkeys(LEADERS, "not signed in")
+    outcome = senate.ask()
+    assert family(outcome.author) == "alpha" and "a senator challenged an answer" in outcome.decision
+    assert outcome.dissent.endswith("None recorded.")
+
+
 @cases("said, gist", {
     "none of them": ("None of the three offers is worth it.", "None of the three offers is worth it."),
-    "a line below it": ("Rent A.\n\n---", "Rent A."),
-    "a power": ("It is 2**10, or **1,024**.", "It is 2**10, or 1,024."),
-    "none": ("**None.**", "")})
+    "none should": ("None should be accepted.", "None should be accepted."),
+    "none is": ("None is safe.", "None is safe."), "none": ("**None.**", ""), "none recorded": ("None recorded.", ""),
+    "none, with a reason": ("None, because it is a letter.", ""), "a line below it": ("Rent A.\n\n---", "Rent A."),
+    "a line above it": ("***\n\nRent A.", "Rent A."), "a wide line": ("Rent A.\n\n* * *", "Rent A."),
+    "a power": ("It is 2**10, or **1,024**.", "It is 2**10, or 1,024."), "a number": ("-3", "-3")})
 def test_what_the_headline_keeps(said, gist):
     assert split_ruling(f"## Decision\n\n{said}\n\n{RULED.strip()}")[0] == gist
 
@@ -6117,7 +6149,7 @@ def test_a_ruling_that_no_justice_may_review_stands_unreviewed(make):
     senate.raw = {(name, "review"): [NO] for name in ("charlie", "claude", "gemini")}
     outcome = senate.ask()
     assert outcome.decided_by == "plurality" and outcome.ruling, "the floor has not recused itself"
-    assert outcome.decision.startswith("No justice could sit, so the answer that led the vote stands, unreviewed.")
+    assert outcome.decision.startswith("No justice could sit, so the answer that won the vote stands, unreviewed.")
 
 
 def test_a_recusal_shows_that_a_host_works(make):
@@ -8631,7 +8663,7 @@ All 3 other senators voted for this answer, and nobody challenged it. Claude, as
   charlie/charlie-120b:free      0            0       5
   delta/delta-120b:free          0            0       3
 
-The Speaker who wrote this up is ChatGPT (chatgpt-routine).
+The Speaker who wrote this up is ChatGPT (chatgpt-routine). Claude (claude-court) answered alone.
 
 This is bill 2, by alpha/alpha-120b:free. It is signed on 2026-12-25 12:00 UTC, or by the ruling on your next question, unless you veto it:
   {PYTHON} -m model_senate.cli veto 2 'your reason'
@@ -8735,7 +8767,7 @@ The Supreme Court chose this answer by 3 to 1. The Court sat because a senator c
   alpha/alpha-120b:free      (recused)
   bravo/bravo-120b:free      (recused)
 
-The Speaker who wrote this up is ChatGPT (chatgpt-court).
+The Speaker who wrote this up is ChatGPT (chatgpt-court). Claude (claude-court) answered alone.
 
 Midterms of 2027-Q1
   lost its seat          merit  why          gained it
@@ -11399,6 +11431,57 @@ def test_a_refusal_goes_away_with_its_reason(make):
     assert shown.state()["latest"]["question"] == "ONE" and shown.view["problem"] == "", "there is nothing to wait for"
 
 
+def test_a_session_that_was_stopped_after_a_reply_leaves_no_note(make):
+    senate, copies = make(seats=3, workers=8), []
+    senate.asks_first = BUDGET
+    shown = Page(senate, after=lambda ledger: copies.append(ledger.unfinished_sessions()))
+    gate, begun = hold(senate, "propose")
+    shown.office.call("ask", "one", "WHY?", "PRIVATE FACTS\n")
+    until(lambda: shown.state()["task"]["asks"])
+    shown.call("reply", "one", "500 euros")
+    until(lambda: len(begun) == 3)
+    shown.office.call("stop", "one")
+    until(lambda: shown.concluded == 1)
+    left = senate.ledger.unfinished_sessions(), copies[-1]
+    gate.set()
+    assert left == ([], [])
+
+
+def test_the_next_question_keeps_its_note_even_if_it_is_the_same(make):
+    """The copy to Google Drive takes a while, and the user is faster."""
+    senate, door = make(seats=3, workers=8), threading.Event()
+    door.set()
+    shown = Page(senate, after=lambda ledger: door.wait(20))
+    door.clear()
+    gate, begun = hold(senate, "propose")
+    shown.office.call("ask", "one", "WHY?")
+    until(lambda: len(begun) == 3)
+    time.sleep(1.2)  # so that the first copy is under way
+    shown.office.call("stop", "one")
+    shown.office.call("ask", "two", "WHY?")
+    until(lambda: len(begun) == 6)
+    door.set()
+    time.sleep(0.5)
+    notes = [each["question"] for each in senate.ledger.unfinished_sessions()]
+    gate.set()
+    until(lambda: shown.office.sitting.done.is_set())
+    assert notes == ["WHY?"]
+
+
+def test_the_copy_in_the_drive_has_what_the_user_has_replied(make):
+    """Colab can end at any moment, and everything that is not in the Drive ends with it."""
+    senate, copies = make(seats=3, workers=8), []
+    senate.asks_first = BUDGET
+    shown = Page(senate, after=lambda ledger: copies.append([note["context"] for note in ledger._session_notes()]))
+    gate, begun = hold(senate, "propose")
+    shown.office.call("ask", "one", "WHY?", "FACTS")
+    until(lambda: copies[-1] == ["FACTS"])
+    shown.call("reply", "one", "500 euros")
+    until(lambda: copies[-1] == [f"FACTS\n\nThe sender was asked: {BUDGET}\nThe sender answered: 500 euros"])
+    gate.set()
+    until(lambda: shown.concluded == 1)
+
+
 def test_a_question_that_is_stopped_at_once_leaves_no_note(make):
     """The whip can still be looking for the models then, and that takes up to a minute."""
     senate = make(seats=3)
@@ -11426,6 +11509,25 @@ def test_the_midterms_of_a_question_that_was_stopped_are_told_with_the_next_ruli
     assert "foxtrot" in senate.seated(), "they were held, whatever became of the question"
     assert "takes the seat of" in shown.ask("ASKED TO THE END")["latest"]["midterms"]
     assert shown.ask("ANOTHER")["latest"]["midterms"] == "", "once is enough"
+
+
+def test_midterms_are_told_by_the_next_program_too(make, tmp_path):
+    """On the command line, every question has a program of its own."""
+    senate = make(seats=5, bench=2, workers=8)
+    senate.ask()
+    senate.clock.moment = NEW_YEAR
+
+    def interrupted(call):
+        raise KeyboardInterrupt
+
+    senate.frame = interrupted
+    with pytest.raises(KeyboardInterrupt):
+        senate.ask("STOPPED")
+    assert "foxtrot" in senate.seated()
+    senate.ledger.close()
+    again = Senate(tmp_path / "senate.db", seats=5, bench=2, start=NEW_YEAR)
+    assert len(again.ask("ONE").midterms.swaps) == 2
+    assert again.ask("ANOTHER").midterms is None
 
 
 STOPPED = """
@@ -11810,6 +11912,8 @@ if not shell:
         os.dup2(os.open(result, os.O_CREAT | os.O_WRONLY), 1)
         if how == "<":
             os.dup2(os.open(script + ".facts", os.O_RDONLY), 0)
+        if how == "null":
+            os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
         os.execv(sys.executable, [sys.executable, "-B", script, *(["--context-file", "-"] if how == "<" else [])])
     _, status = os.waitpid(job, os.WUNTRACED)
     if os.WIFSTOPPED(status):
@@ -11822,16 +11926,19 @@ if not shell:
 said = b""
 if how == "early":
     os.write(terminal, b"\\n")
-while not behind and b"Enter to go on without" not in said:
+while not behind and how != "null" and b"Enter to go on without" not in said:
     said += os.read(terminal, 4096)
 time.sleep(4 if behind else 0)
-os.write(terminal, typed.encode())
+os.write(terminal, typed.encode("latin-1"))
+if how == "open":
+    time.sleep(1)
+    os.write(terminal, b"\\n")
 try:
     while part := os.read(terminal, 4096):
         said += part
 except OSError:  # which is how a terminal says that it is over
     pass
-print(said.decode())
+print(said.decode(errors="replace"))
 """
 ASK = f"""
 import sys
@@ -11849,7 +11956,8 @@ sys.exit(code)
 
 def in_a_shell(tmp_path: Path, typed: str, how: str = "") -> tuple[str, str]:
     """What the terminal has shown, and the result. ``how`` is "&" for the background, "<" if the facts come from a
-    file, and "early" if somebody has pressed Enter before there was a question."""
+    file, "null" if there is no input at all, "early" if somebody has pressed Enter before there was a question, and
+    "open" if what is pasted ends without a line break, so that the user presses Enter after a while."""
     (tmp_path / "ask.py").write_text(ASK)
     (tmp_path / "ask.py.facts").write_text("THE FACTS")
     done = subprocess.run([sys.executable, "-B", "-c", SHELL, tmp_path / "ask.py", tmp_path / "result", typed, how],
@@ -11863,6 +11971,8 @@ def in_a_shell(tmp_path: Path, typed: str, how: str = "") -> tuple[str, str]:
     "a text that is pasted": (r"500 euros.\n\nrm -r notes\n", "", "500 euros.\n\nrm -r notes"),
     "after an impatient Enter": (r"500 euros\n", "early", "500 euros"),
     "with facts from a file": (r"500 euros\n", "<", "500 euros"),
+    "a text whose last line has no end": (r"500 euros.\n\nrm -r notes", "open", "500 euros.\n\nrm -r notes"),
+    "a letter that the terminal has cut": (r"caf\xe9 au lait\n", "", "caf\ufffd au lait"),
 })
 def test_the_question_back_on_a_terminal(tmp_path, typed, how, reply):
     """What stays in the terminal is run by the shell as soon as the session is over."""
@@ -11873,10 +11983,12 @@ def test_the_question_back_on_a_terminal(tmp_path, typed, how, reply):
     assert ("THE FACTS" in sent) is (how == "<")
 
 
-def test_a_session_in_the_background_of_a_shell_is_not_suspended(tmp_path):
-    """The terminal is its stdin, too, but what is typed there is for the shell."""
-    shown, output = in_a_shell(tmp_path, r"ls\n", "&")
+@pytest.mark.parametrize("how", ["&", "null"], ids=["in the background", "with /dev/null as its input"])
+def test_a_script_is_not_asked_although_there_is_a_terminal(tmp_path, how):
+    """With "&", what is typed there is for the shell. Without any input, as in a loop at night, nobody is there."""
+    shown, output = in_a_shell(tmp_path, r"ls\n", how)
     assert "ENDED 0" in shown and json.loads(output.split("SENT")[0])["ruling"]
+    assert "The senate went on without that." in shown
 
 
 @pytest.mark.parametrize("stdin", [{"stdin": subprocess.DEVNULL}, {"input": "piped"}], ids=["none", "a pipe"])
@@ -12134,7 +12246,7 @@ GIST = "Repair it, unless more than two beams are rotten."
     "an objection under a heading": ({"dissent": "### Cost\n\nIt is\ndear.\n\n### Time\n\nIt is slow."}, [
         "Strongest objection: It isdear.", "THE TEXTFurther objectionsTimeIt is slow."]),
     "no objection": ({"decision": "5 of the 6 other senators voted for it.", "dissent": "None recorded."}, [
-        "5 of the 6 other senators voted for it. No objection is on record.THE TEXT"]),
+        "5 of the 6 other senators voted for it. No objection to it is on record.THE TEXT"]),
     "no short answer, such as for a letter": ({"gist": "", "dissent": "It is late.\n\nIt is long."}, [
         "THE TEXTObjectionsIt is late.It is long."]),
 })
@@ -13575,6 +13687,26 @@ def test_a_later_problem_is_no_answer_to_a_question_about_a_ruling(make, browser
         out.told = [byId.notices.textContent, byId.reader.querySelector('.talk').textContent];
     """, idle, during, during, shown.office.call("state"))
     assert out["told"] == ["SOMETHING ELSE", ""]
+
+
+def test_a_double_click_adds_the_reply_to_the_facts_once(make, browser):
+    senate = make(seats=3)
+    shown = Page(senate)
+    before = shown.office.call("state")
+    senate.asks_first = BUDGET
+    shown.call("ask", "one", "ONE")
+    until(lambda: shown.state()["task"]["asks"])
+    asks = shown.office.call("state")
+    shown.call("stop", "one")
+    until(lambda: shown.concluded == 1)
+    out = browser("""
+        type(byId.question, 'ONE'); type(byId.context, 'FACTS'); await submit(byId.form);
+        type(byId.first.find(each => each.tag === 'textarea')[0], 'A WHOLE CONTRACT');
+        await Promise.all([click(named(byId.first, 'button', 'Go on')), click(named(byId.first, 'button', 'Go on'))]);
+        await click(byId.stop); await poll();
+        out.box = byId.context.value;
+    """, before, asks, asks, asks, shown.office.call("state"))
+    assert out["box"] == f"FACTS\n\n{BUDGET} A WHOLE CONTRACT"
 
 
 def test_only_the_first_problem_is_the_answer_to_a_question_about_a_ruling(make, browser):

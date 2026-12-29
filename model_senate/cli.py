@@ -12,6 +12,7 @@ Add ``--dry-run`` to any of them to see the procedure with scripted models.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import select
@@ -114,7 +115,8 @@ def ask_text(result: Mapping[str, Any], command: Sequence[str]) -> str:
                             *((justice + models[justice], author) for justice, author in court["votes"].items()),
                             *((model_id, "(recused)") for model_id in court["recused"])]))
     if result["written_by"]:
-        parts.append(f"The Speaker who wrote this up is {result['speaker']} ({result['written_by']}).")
+        too = f" {alone['leader']} ({alone['model']}) answered alone." if alone and alone["agrees"] is not False else ""
+        parts.append(f"The Speaker who wrote this up is {result['speaker']} ({result['written_by']}).{too}")
     if result["recusals"]:
         parts.append("Who recused itself\n" + bullets([
             f"{recusal['who']}, from {RECUSED_FROM[recusal['stage']]}: {recusal['why']}"
@@ -291,12 +293,14 @@ def tell(message: str) -> None:
 TERMINAL = "/dev/tty"  # and not stdin, which can hold the facts
 
 
-def somebody_is_there() -> bool:
-    """Whether this program can ask the user something. A shell has the terminal if the program runs in the background,
-    with "&", and suspends it when it reads from there."""
+def somebody_is_there(options: argparse.Namespace) -> bool:
+    """Whether this program can ask the user something. A script that must not be asked gives it no terminal as its
+    stdin. A shell has the terminal if the program runs in the background, with "&", and suspends it when it reads from
+    there."""
     try:
         with open(TERMINAL) as terminal:
-            return sys.stderr.isatty() and os.tcgetpgrp(terminal.fileno()) == os.getpgrp()
+            return ((options.context_file == "-" or sys.stdin.isatty()) and sys.stderr.isatty()
+                    and os.tcgetpgrp(terminal.fileno()) == os.getpgrp())
     except (AttributeError, OSError, ValueError):  # there is no terminal
         return False
 
@@ -306,13 +310,24 @@ def ask_on_terminal(question: str) -> str:
     there at once. None may stay behind, or the shell would run them as commands when the session is over. And what was
     typed before the question is no answer to it."""
     import termios  # Windows has none, and no terminal of this kind
-    with open(TERMINAL) as terminal:
+    with open(TERMINAL, errors="replace") as terminal:  # it cuts a line at 4,095 bytes, also within a letter
+        usual = termios.tcgetattr(terminal)
+
+        def more() -> bool:
+            """Whether there is another line, or its beginning: most texts that are copied end without a line break."""
+            if select.select([terminal], [], [], 0.3)[0]:
+                return True
+            try:  # without this mode, a line counts from its first letter on
+                termios.tcsetattr(terminal, termios.TCSANOW, [*usual[:3], usual[3] & ~termios.ICANON, *usual[4:]])
+                return bool(select.select([terminal], [], [], 0)[0])
+            finally:
+                termios.tcsetattr(terminal, termios.TCSANOW, usual)
+
         termios.tcflush(terminal, termios.TCIFLUSH)
         tell(f"\n{question}\nYour answer, or Enter to go on without:")
         reply = terminal.readline()
-        while select.select([terminal], [], [], 0.3)[0] and (line := terminal.readline()):
+        while more() and (line := terminal.readline()):
             reply += line
-        termios.tcflush(terminal, termios.TCIFLUSH)
     return reply
 
 
@@ -327,7 +342,7 @@ def execute(options: argparse.Namespace) -> tuple[dict[str, Any], str, int]:
             tell(f"[{seconds // 60}:{seconds % 60:02}] {message}")
 
         result = chamber.consult(options.question, read_context(options), report,
-                                 ask_user=ask_on_terminal if somebody_is_there() else None).summary()
+                                 ask_user=ask_on_terminal if somebody_is_there(options) else None).summary()
         command = [Path(sys.executable).name, "-m", "model_senate.cli", *(["--dry-run"] if options.dry_run else []),
                    *(["--db", options.db] if options.db else []),
                    *(["--constitution", options.constitution] if options.constitution else [])]
@@ -404,7 +419,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     except KeyboardInterrupt:
         call_off(errand)  # the calls that wait for their turn are not made, and give it back to the next question
         tell("interrupted")
-        time.sleep(0.5)
+        with contextlib.suppress(KeyboardInterrupt):  # many press it twice
+            time.sleep(0.5)
         return 130
     finally:
         ERRAND.reset(token)

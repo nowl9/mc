@@ -40,10 +40,10 @@ MAJORITY, MINORITY = (re.compile(rf"^[^\w\n]*{title}[^\w\n]*$(?:\n[=-]+[ \t]*$)?
 COMPARISON, DECISION = (re.compile(rf"^[^\w\n]*{title}(?:[*_ \t]*:[*_ \t]*|[^\w\n]*$(?:\n[=-]+[ \t]*$)?)",
                                    re.IGNORECASE | re.MULTILINE) for title in ("comparison", "decision"))
 OTHER = re.compile(r"^\W*the other(?: one| answer)?\W*:[*_\s]*(.+)$", re.IGNORECASE | re.MULTILINE)
-# As the prompt wants it, at the beginning of a line or a sentence, or else in a sentence without a "not"
-STATED = re.compile(r"(?:^|[.!:;])[^\w\n]*(same|different) conclusions?\b(?!\?)", re.IGNORECASE | re.MULTILINE)
-VERDICT = re.compile(r"^(?!.*(?:\b(?:no|not|never|neither|nor|hardly)\b|n['\u2019]t\b)).*\b(same|different) conclusion",
-                     re.IGNORECASE | re.MULTILINE)
+# The first one counts that is neither negated nor a question. What comes after it is a reason: "Different conclusion.
+# They would only come to the same conclusion if the lease were short."
+VERDICT = re.compile(r"((?:\b(?:no|not|never|neither|nor|hardly)|n['\u2019]t)\b[^.!?,;:\n]{0,40}?)?\b(same|different) "
+                     r"conclusions?\b(?!\?|\W*(?:or\W*)?(?:same|different) conclusion)", re.IGNORECASE)
 HEADLINE = 300  # characters that the decision in one sentence has at most. What is longer is no headline
 
 
@@ -401,11 +401,11 @@ def _choice(said: Any, labels: Collection[str | None]) -> Any:
     return None if in_words(text) in ("null", "none", "") else said
 
 
-def _answers(said: Any, eligible: Sequence[str]) -> dict[str, str]:
+def _answers(said: Any, eligible: Sequence[str], own: str | None) -> dict[str, str]:
     """The answer of each bill in the voter's words. Whatever is said here, it never costs the vote."""
     found = {_choice(name, eligible): as_answer(text) for name, text in (said if isinstance(said, dict) else {}).items()
-             if isinstance(text, str) and in_words(text) not in ("", "none", "null", "n a")
-             and not LABEL.fullmatch(relabel(text, eligible).strip())}  # some name another bill instead of an answer
+             if isinstance(text, str) and in_words(text) != "n a"  # and some name another bill instead of an answer
+             and _choice(text, (*eligible, own)) not in (None, *eligible, own)}
     return {label: found[label] for label in eligible if label in found}
 
 
@@ -419,7 +419,7 @@ def parse_ballot(reply: str, senator: str, eligible: Sequence[str], own: str | N
     # Whatever else is missing was left blank, unless something speaks of a challenge that is not declared.
     declared = None if any("chall" in key and said for key, said in data.items()) else False
     data = {**dict.fromkeys(BALLOT_KEYS), "constitutional_challenge": declared, **data}
-    answers, ranking = _answers(data.get("answers"), eligible), []
+    answers, ranking = _answers(data.get("answers"), eligible, own), []
     for key in CHOICES:
         choice = _choice(data[key], (*eligible, own))
         if choice not in (*eligible, own):
@@ -485,17 +485,16 @@ def compared(text: str) -> tuple[bool | None, str]:
     if len(lines) == 1:  # "Yes, buy it. No. Different conclusion."
         part = re.sub(r"(?<=[.!?]) +", "\n", lines[0].strip())
         lines = part.split("\n")
-    said, other = STATED.findall(part) or VERDICT.findall(part)[-1:], OTHER.search(part)
+    said, other = [verdict.lower() for negated, verdict in VERDICT.findall(part) if not negated], OTHER.search(part)
     what = other[1] if other else lines[1] if len(lines) == 3 else ""  # some leave out "The other one:"
-    return "different" not in map(str.lower, said) if said else None, one_line(what, 100).strip("*_ ")
+    return said[0] == "same" if said else None, one_line(what, 100).strip("*_ ")
 
 
 def headline(text: str) -> str:
     """The decision in one sentence, or "" if there is none. Then the question is the headline."""
-    text = re.sub(r"(?<!\w)\*\*|\*\*(?!\w)|\A\s*(?:[#>]+|[-*])\s+|^\s*(?:-{3,}|\*{3,}|_{3,})\s*$", "", text,
-                  flags=re.MULTILINE)
-    said = one_line(text, HEADLINE + 1)
-    none = re.match(r"(?:none(?! of\b)|n a|not applicable)\b|$", in_words(said))
+    text = re.sub(r"^[ \t]*([-*_])(?:[ \t]*\1){2,}[ \t]*$", "", text, flags=re.MULTILINE)  # a line across the page
+    said = one_line(re.sub(r"(?<!\w)\*\*|\*\*(?!\w)|\A\s*(?:[#>]+|[-*])\s+", "", text), HEADLINE + 1)
+    none = re.match(r"(?:none(?! (?:of|is|are|should|can)\b)|n a|not applicable)\b|$", in_words(said))
     return "" if none or len(said) > HEADLINE or declines(said) else said
 
 

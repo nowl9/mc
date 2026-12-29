@@ -505,9 +505,10 @@ const first = ({key, asks, by}) => {
   const reply = el('textarea', {rows: 1, placeholder: 'Your answer. Every model gets it.', 'aria-label': asks,  // it can be a whole contract
     onkeydown: event => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); go(); } }});
   const go = () => {
+    const facts = $('context'), told = asks + ' ' + reply.value.trim();
     if (!reply.value.trim()) { reply.focus(); return; }
     keep();
-    $('context').value = [$('context').value.trim(), asks + ' ' + reply.value.trim()].filter(Boolean).join('\n\n');  // or Stop would lose it
+    if (!facts.value.includes(told)) facts.value = [facts.value.trim(), told].filter(Boolean).join('\n\n');  // or Stop would lose it
     act('reply', key, reply.value);
   };
   return el('div', {class: 'first', role: 'status'}, el('p', {class: 'small'}, by + ':'), el('h3', null, asks),
@@ -659,7 +660,7 @@ const page = ruling => {
       ruling.veto_reason && el('p', null, el('b', null, status === 'recalled' ? 'It turned out wrong: ' : 'You vetoed it: '), ruling.veto_reason),
       rejected && el('div', {class: 'bar'}, again(bill_id)),
       rejected && other && (differs ? single(ruling) : el('details', {class: 'void'}, el('summary', null, `Read the next best answer, by ${other.name}`), el('div', {class: 'box', style: 'margin-top:10px'}, text(other.answer)))),
-      sure && el('p', {class: 'by ' + (DECIDED[ruling.decided_by] || '')}, sure.split(NUMBER).map((part, at) => at % 2 ? el('b', null, part) : part), more && el('span', {class: 'dim'}, ' ' + more), none && gist && el('span', {class: 'dim'}, ' No objection is on record.')),
+      sure && el('p', {class: 'by ' + (DECIDED[ruling.decided_by] || '')}, sure.split(NUMBER).map((part, at) => at % 2 ? el('b', null, part) : part), more && el('span', {class: 'dim'}, ' ' + more), none && gist && el('span', {class: 'dim'}, ' No objection to it is on record.')),
       differs && ruling.ours && el('p', null, el('b', null, `${alone.leader}, asked alone, says something else`), alone.difference ? ': ' + alone.difference.replace(/[.]?$/, '.') : '.'),
       differs && !(rejected && other) && single(ruling),
       strongest && el('p', null, el('b', null, 'Strongest objection: '), inline(strongest.replace(ITEM, '')))),

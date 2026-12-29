@@ -136,8 +136,8 @@ without the bill: keep its facts, numbers, code, assumptions and caveats. If the
 give the corrected answer.
 
 Under the heading "## Minority Dissent", give the strongest objections to that answer fairly and briefly, from the \
-material supplied, beginning with the strongest. Leave out what only concerns bills with another conclusion. If there \
-are no objections, write "None recorded."
+material supplied, beginning with the strongest. Leave out what only concerns bills with another conclusion, and \
+errors of another bill that the winning one does not contain. If there are no objections, write "None recorded."
 
 Write nothing before the first heading or after the dissent. Do not mention labels such as Bill_2, and do not say \
 which model wrote what: the reader has not seen the vote.""" + RECUSAL
@@ -162,8 +162,8 @@ Several AI models will answer the question below. They cannot search the web, an
 since their training. Search the web for the facts on which a good answer depends, above all for what is new or can \
 have changed, and note them down for these models.
 
-- Write ten lines at most, and nothing else. Each line holds one fact, its date and the full address of the page: "- \
-<fact> (<date>), <address>".
+- Write ten lines at most, in the language of the question, and nothing else. Each line holds one fact, its date and \
+the full address of the page: "- <fact> (<date>), <address>".
 - Note only what your search has found, not what you remember. Take the official or the newest source. If two \
 disagree, note both. If you find nothing that matters, say so in one line.
 - Keep names and private matters out of what you search for.

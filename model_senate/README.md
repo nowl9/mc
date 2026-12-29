@@ -36,9 +36,10 @@ take its rulings and merit points along. If you have changed the rules, your `co
 ## Open it on your own computer
 
 It needs Git and Python 3.12 or newer on Linux, macOS or WSL. On Windows without WSL, use Google Colab. If a Mac wants
-to install its developer tools for `git`, let it, and then repeat the command. On Ubuntu, `sudo apt install git` brings
-Git, and from 24.04 on, its Python is new enough. `python3 --version` tells which one you have. A Mac's own is older, so
-get one from <https://www.python.org/downloads/>, and finish its installer with a double click on `Install
+to install its developer tools for `git`, let it, and then repeat the command. On Ubuntu, `sudo apt install git curl`
+brings Git, and `curl` for the leaders' installers. From 24.04 on, its Python is new enough. `python3 --version` tells
+which one you have. A Mac's own is older, so get one from <https://www.python.org/downloads/>, and finish its installer
+with a double click on `Install
 Certificates.command`. Without that, no host can be reached.
 
 ```bash
@@ -228,8 +229,8 @@ the Court chose its answer, and how often you did. The single answer is one more
 comes from your plan, never from a key that is billed. If the Court has to sit because of it, up to two more calls to
 leaders and three more requests to senators come on top. Those belong to the ruling: if Claude only has an
 `ANTHROPIC_API_KEY`, its part in them is billed. `"answer_alone": false` switches all of this off. There is no single
-answer for a letter, a plan or code, and none without a second leader, for which the small Gemini that comes with Colab
-does not count.
+answer to a letter, a plan or code, and none without a second leader. The small Gemini that comes with Colab is not
+asked for one: with ChatGPT as the only other leader, nobody answers alone in Q4 and Q1.
 
 **Stop**, or Ctrl-C on the command line, ends a session at any moment before its ruling is on record. No further call is
 made, there is no ruling, nothing is signed, and the question is forgotten. Only the midterms stay, if it was the first

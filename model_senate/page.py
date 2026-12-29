@@ -487,7 +487,7 @@ class Office:
 
     def _begin(self, task: Task, chamber: Chamber) -> None:
         self.task, self.problem, self.message = task, "", ""
-        threading.Thread(target=self._conclude, args=(task, chamber.ledger), daemon=True).start()
+        threading.Thread(target=self._conclude, args=(task, chamber), daemon=True).start()
 
     def _connect(self, name: str) -> None:
         """The user may need minutes for a login. So it does not keep the rest of the page waiting."""
@@ -606,12 +606,16 @@ class Office:
         if not ledger.dry_run:
             self._after(ledger)
 
-    def _conclude(self, task: Task, ledger: Ledger) -> None:
+    def _conclude(self, task: Task, chamber: Chamber) -> None:
         """Bring the page up to date when a session has ended. The ruling is saved first, because a look at everything
         takes seconds, in which the user can go to the demo, or Colab can end. That can also happen before there is a
-        ruling, so the question is saved as soon as it is on record."""
-        if isinstance(task, Sitting) and not task.done.wait(1):
-            self._attempt(lambda: self._save(ledger))
+        ruling, so the question is saved as soon as it is on record, and once more with what the user has replied."""
+        ledger, saved = chamber.ledger, None
+        while isinstance(task, Sitting) and not task.done.wait(1):
+            facts = chamber.session.context if chamber.session else ""
+            if facts != saved:
+                saved = facts
+                self._attempt(lambda: self._save(ledger))
         task.done.wait()
         if task.stopped:
             self._attempt(task.forget)

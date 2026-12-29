@@ -57,6 +57,7 @@ UNUSUAL = 501  # the first label if the asker or an answer speaks of bills, beca
 # What nobody sees in a text field, or what turns the text around it. The user could not check such notes
 UNSEEN = re.compile("[\u00ad\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb"
                     "\U000e0000-\U000e0fff]")
+UNTOLD = "midterms untold"  # a note in the ledger: the question that they were held for has got no ruling yet
 STRIKES = 3  # how many models of one host may fail in a row because of the host, before it lends no more stand-ins
 
 log = logging.getLogger("model_senate")
@@ -326,7 +327,8 @@ def describe(decided_by: str, enacted: str | None, tally: Tally, court: Court | 
         return f"{who} other senators voted for this {what}{won}, and nobody challenged it.{missing}{together}{most}"
     why = series(court.why)
     first, *others = [(tally.votes[label], tally.points[label]) for label in tally.order]
-    leading = "the only answer" if many == 1 else "the answer that led the vote" if first not in others else \
+    leading = "the only answer" if many == 1 else "the answer that won the vote" if tally.winner else \
+        "the answer that led the vote" if first not in others else \
         "the answer whose author has the most merit" if not tally.ballots else \
         "of the answers that led the vote, the one whose author has the most merit"
     if decided_by == "plurality":
@@ -752,9 +754,10 @@ class Session:
             reply = clean(self._ask_user(docket.ask_first))  # which can take until tomorrow
             self.today += self.chamber.now().astimezone().date() - asked_at.astimezone().date()
         if reply:
-            self.context = "\n\n".join(filter(None, (self.context, prompts.asked_back(docket.ask_first, reply))))
+            context = "\n\n".join(filter(None, (self.context, prompts.asked_back(docket.ask_first, reply))))
             with contextlib.suppress(LedgerError):
-                self.chamber.ledger.add_facts(self.context)
+                self.chamber.ledger.add_facts(context)
+            self.context = context  # only now, because the page copies the ledger to Google Drive when it sees this
         else:
             self.warn(f"{who} would have liked to know: \u201c{docket.ask_first}\u201d "
                       "The senate went on without that.")
@@ -986,9 +989,9 @@ class Session:
         opinions = court.opinions if court else ()
         majority = [opinion.opinion for opinion in opinions if opinion.vote == enacted]
         minority = [opinion.opinion for opinion in opinions if opinion.vote != enacted]
-        notes = [charge(ballot) for ballot in ballots if ballot.challenged]
-        # The author of the winning bill had only the others in front of it.
-        notes += [ballot.dissent_note for ballot in ballots if ballot.dissent_note and ballot.barred != enacted]
+        others = [ballot for ballot in ballots if ballot.barred != enacted]  # its author has only read the other bills
+        notes = [*(charge(ballot) for ballot in others if ballot.challenged),
+                 *(ballot.dissent_note for ballot in others if ballot.dissent_note)]
         labels = {bill.label for bill in self.bills()}
         # What only names bills with another conclusion is no objection to the ruling, and the Speaker does not even see
         # those bills. But most who find an error in this conclusion name another bill that comes to it.
@@ -1061,7 +1064,6 @@ class Chamber:
         self.rng = rng or random.Random()
         self.workers = workers
         self.session: Session | None = None  # the latest one, also while it goes on
-        self._untold: Midterms | None = None  # those that were held for a question that has got no ruling yet
 
     @property
     def window(self) -> timedelta:
@@ -1103,7 +1105,8 @@ class Chamber:
         if self.ledger.midterms_due(Quarter.of(now)) and not self.whip.absent():
             held, scouted = self.whip.hold_midterms(now, signs=self.config.pocket_sign_on_next_query,
                                                     progress=progress)
-            self._untold = held or self._untold  # none if another program was faster
+            if held:  # and not by another program. The user can still stop this, and go on in another one
+                self.ledger.take_note(UNTOLD, "yes")
             roster = replace(self.whip.convene(now), warnings=scouted.warnings)
             ERRAND.get().check()  # that took a while, and the page can show the next session by now
         session = self.session = Session(self, roster, question, context, now, today or now.astimezone().date(),
@@ -1111,13 +1114,15 @@ class Chamber:
         for text in (*(f"{self.floor.hosts[name].title}'s senators are out for this session: {reason}"
                        for name, reason in closed.items()), *cautions):
             session.warn(text)
-        outcome = self.record(session, replace(session.run(), midterms=self._untold))
-        self._untold = None
-        return outcome
+        return self.record(session, session.run())
 
     def record(self, session: Session, outcome: Outcome) -> Outcome:
         """Put the session on record, and sign what this question signs. From here on, nobody can stop it."""
         ERRAND.get().settle()
+        with contextlib.suppress(LedgerError):
+            if self.ledger.note(UNTOLD):
+                outcome = replace(outcome, midterms=self.ledger.last_midterms())
+                self.ledger.take_note(UNTOLD, "")
         details = {name: value for name, value in asdict(outcome).items()
                    if name in ("docket", "framed_by", "written_by", "senators", "quorum", "stand_ins", "tally", "court",
                                "decision", "gist", "recusals", "warnings")}

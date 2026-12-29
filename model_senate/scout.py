@@ -55,6 +55,7 @@ def words(name: str) -> list[str]:
     """The words of a model's name. ``z-ai/glm-5.3:free`` and "GLM-5.3 (Max)" are both glm and 5.3."""
     slug = name.lower().split(": ")[-1].split("/")[-1].split("@")[0].split(":")[0]
     slug = re.sub(r"\(.*?\)", " ", slug).removesuffix("-v1")  # nova-lite-v1 is Nova Lite
+    slug = re.sub(r"(?<=\w)\+(?!\w)", " plus", slug)  # command-a-plus is Command A+, and not Command A
     slug = re.sub(r"(?<=\d)[-_](?=\d(?![\da-z]))", ".", slug)  # solar-mini-4-5 is Solar Mini 4.5
     slug = re.sub(r"(?<=[a-z])(?=\d)", " ", re.sub(r"\bv(?=\d)", " ", slug))  # so that K3, k3 and v3 are alike
     found = [word.strip(".") for word in re.split(r"[^a-z0-9.]+", slug)]
