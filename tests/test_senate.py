@@ -3675,7 +3675,6 @@ def test_an_invalid_ballot_is_rejected(reply, complaint):
 @cases("ranking, advice", {
     "own bill": (("Bill_7",), "Your own bill is Bill_7"),
     "unknown 1st choice": (("Bill_9",), "Choose from Bill_1, Bill_2, Bill_3, Bill_4"),
-    "unknown 2nd choice": (("Bill_1", "Bill_9"), "Choose from Bill_1, Bill_2, Bill_3, Bill_4, or null"),
 })
 def test_the_model_learns_what_it_could_have_chosen(ranking, advice):
     with pytest.raises(Malformed) as caught:
@@ -3766,12 +3765,17 @@ def test_a_number_in_the_place_of_a_label_still_finds_its_answer():
         '[23eed57c]", "2nd_choice": "Bill_4 [23eed57c]", "3rd_choice": null, "constitutional_challenge": false, '
         '"challenge_reason": ""}}', ("Bill_5", "Bill_4")),
     "with a vote and nothing else": ('{"1st_choice": "Bill_5"}', ("Bill_5",)),
+    "with the asker's own bills": (
+        '{"answers": {"Bill_4": "Bill_3", "Bill_5": "Bill_7", "Bill_2": "Bill_7"}, "1st_choice": "Bill_7", '
+        '"2nd_choice": "Bill_9", "3rd_choice": "Bill_4"}', ("Bill_2",)),
 })
 def test_a_ballot_counts_if_it_says_what_the_voter_wants(reply, ranking):
-    """The first two are SmolLM3's, from one session. It lost its vote by them."""
+    """The first two are SmolLM3's, from one session. It lost its vote by them. Granite wrote like the last one when it
+    was asked which bill to pay first: its choice is the first on the paper that gives this answer, and the rest is
+    nothing that anybody could count."""
     ballot = parse_ballot(reply, "voter", ["Bill_2", "Bill_4", "Bill_5"], "Bill_1")
     assert (ballot.ranking, ballot.challenged, ballot.dissent_note) == (ranking, None, "")
-    assert ballot.same == (("Bill_2",) if "answers" in reply else ())
+    assert ballot.same == ({"Bill_2": ("Bill_5",), "Bill_5": ("Bill_2",)}[ranking[0]] if "answers" in reply else ())
 
 
 @cases("one, other", {

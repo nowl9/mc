@@ -431,9 +431,11 @@ def parse_ballot(reply: str, senator: str, eligible: Sequence[str], own: str | N
             raise Malformed(f"{key} is the voter's own answer, and no senator may vote for its own",
                             f"Your own bill is {own}")
         if choice not in eligible:
+            if ranking:  # the first choice is clear, and to ask again costs a free request
+                break
             wanted = one_line(choice if isinstance(choice, str) else json.dumps(choice), 60)
             raise Malformed(f"{key}: \u201c{wanted}\u201d is not on the ballot paper",
-                            f"Choose from {', '.join(eligible)}{'' if key == CHOICES[0] else ', or null'}")
+                            f"Choose from {', '.join(eligible)}")
         if choice not in ranking:  # some repeat their first choice, which gains nothing
             ranking.append(choice)
     filled = [data[key] is not None for key in CHOICES]
