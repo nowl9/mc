@@ -619,6 +619,12 @@ def locate(command: str) -> str | None:
     return shutil.which(command) or (str(installed) if installed.is_file() else None)
 
 
+def typed(command: str) -> str:
+    """The command as the user can type it. Claude's installer only says how to add its folder to the PATH, so on a Mac
+    no terminal knows "claude" after it, not even a new one."""
+    return command if shutil.which(command) or not locate(command) else f"~/.local/bin/{command}"
+
+
 # -------------------------------------------------------------------- ChatGPT
 
 
@@ -664,7 +670,7 @@ class ChatGPT(Leader):
         except ProviderError as exc:
             return f"the Codex CLI does not work: {exc}"
         if code or "Logged in using ChatGPT" not in output + errors:  # it can also hold an API key, which costs money
-            return "the Codex CLI has no ChatGPT login. Log in with: codex login"
+            return f"the Codex CLI has no ChatGPT login. Log in with: {typed(self._name)} login"
         return ""
 
     def model(self, *, court: bool = False) -> str:
@@ -830,7 +836,7 @@ class Gemini(Leader):
         except ProviderError as exc:
             return f"the Antigravity CLI does not work: {exc}"
         if "not signed in" in output + errors:  # versions before 1.5.28 do not know the question
-            return "the Antigravity CLI is not signed in. Sign in with: agy login"
+            return f"the Antigravity CLI is not signed in. Sign in with: {typed(self._name)} login"
         return ""
 
     @contained
@@ -941,7 +947,8 @@ class ClaudeCode(Leader):
                                       or way == "oauth_token" and os.environ.get(self.TOKEN)):
             return ""
         return ("Claude Code is signed in with an account that is billed for every token, not with a Claude plan"
-                if login.get("loggedIn") else "Claude Code is not signed in") + ". Sign in with: claude auth login"
+                if login.get("loggedIn") else "Claude Code is not signed in") + (
+                    f". Sign in with: {typed(self._config.claude_command)} auth login")
 
     def model(self, *, court: bool = False) -> str:
         return self._config.claude_court_model if court else self._config.claude_model
@@ -976,8 +983,9 @@ class ClaudeCode(Leader):
             known = result.get("api_error") in ("no_credential", "usage_limit_reached") or status in (401, 403)
             told = one_line(text or errors.strip().rpartition("\n")[2] or f"exit code {code}")
             if status == 401:  # "claude auth status" does not notice that a login has expired
-                told += (f". Make a new {self.TOKEN} with: claude setup-token" if os.environ.get(self.TOKEN) else
-                         ". Sign in again with: claude auth login")
+                name = typed(self._config.claude_command)
+                told += (f". Make a new {self.TOKEN} with: {name} setup-token" if os.environ.get(self.TOKEN) else
+                         f". Sign in again with: {name} auth login")
             raise ProviderError("account", told) if known else failed(told)
         if not author or not text:
             raise ProviderError("unusable", "the reply was empty")
@@ -991,10 +999,12 @@ class ClaudeCode(Leader):
     @staticmethod
     def _found(output: str) -> bool:
         """Whether a search, its only tool, has brought an address. One that was denied or has failed leaves its call
-        there, too, with an error in the place of the result, or a result that only says "Web search error"."""
+        there, too, with an error in the place of the result, or a result that only says "Web search error". The first
+        line of a result repeats the query, which can hold an address, too."""
         for line in output.split("\n"):
             with contextlib.suppress(AttributeError, KeyError, TypeError, ValueError):  # it is no message with parts
-                if any(part["type"] == "tool_result" and not part.get("is_error") and "://" in str(part["content"])
+                if any(part["type"] == "tool_result" and not part.get("is_error")
+                       and "://" in str(part["content"]).replace("\\n", "\n").split("\n", 1)[-1]
                        for part in json.loads(line)["message"]["content"]):
                     return True
         return False

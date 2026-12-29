@@ -94,7 +94,7 @@ def ask_text(result: Mapping[str, Any], command: Sequence[str]) -> str:
     if alone and (not result["ruling"] or alone["agrees"] is False and result["author"] != alone["leader"]):
         parts.append(f"WHAT {alone['leader'].upper()} SAYS, ASKED ALONE\n\n{alone['answer']}\n\n"
                      f"This is one model's own view ({alone['model']}). "
-                     + ("The Supreme Court preferred the senate's." if alone["judged"] else "Nobody has voted on it."))
+                     + ("It found no majority in the Supreme Court." if alone["judged"] else "Nobody has voted on it."))
     if framed := result["framed_by"]:
         too = " The senators saw your own words, too, because a leader recused itself." if (
             result["docket"]["own_words"]) else ""

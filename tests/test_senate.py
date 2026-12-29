@@ -4676,7 +4676,7 @@ def test_the_page_shows_what_the_strong_model_says(make, browser):
         out.after = pressed(); out.sent = sent.find(([name]) => name === 'prefer');
     """, before, after)
     text = ("Claude, asked alone, says something else: THAT.Read Claude’s answer, and say which one is betterOne "
-            "model’s own view (claude-court). The Supreme Court preferred the senate’s.Plan Z. The answer that claude "
+            "model’s own view (claude-court). It found no majority in the Supreme Court.Plan Z. The answer that claude "
             "gave alone.Which one do you find better?The rulingClaude’s answerThis only counts")
     assert text in out["head"] and "kept the senate's answer by 4 to 0" in out["head"]
     assert (out["before"], out["after"]) == (["false", "false"], ["false", "true"]), "the ledger knows it by now"
@@ -9103,7 +9103,7 @@ def test_nobody_is_told_that_nobody_has_voted_where_the_court_has(make, browser,
     shown.ask()
     read = cli.ask_text(shown.office.sitting.outcome.summary(), ["x"])
     seen = browser("out.t = byId.reader.textContent;", shown.office.call("state"))["t"]
-    assert ("The Supreme Court preferred the senate's." in read) == judged == ("preferred the senate’s." in seen)
+    assert ("It found no majority in the Supreme Court." in read) == judged == ("no majority in the Supreme" in seen)
     assert ("Nobody has voted on it." in read) != judged and ("Nobody has voted on it." in seen) != judged
 
 
@@ -12012,7 +12012,7 @@ if how == "early":
     os.write(terminal, b"\\n")
 while how not in ("&", "null", "2>") and b"Enter to go on without" not in said:
     said += os.read(terminal, 4096)
-time.sleep(4 if behind else 0)
+time.sleep(4 if behind else 1 if how == "early" else 0)  # whoever types an answer needs longer than a paste
 os.write(terminal, typed.encode("latin-1"))
 if how == "open":
     time.sleep(1)
@@ -12557,7 +12557,8 @@ def test_chatgpt_looks_something_up_with_its_search_and_nothing_else(command, tm
 
 def test_claude_looks_something_up_with_its_search_and_nothing_else(command, tmp_path):
     search = {"type": "tool_use", "id": "toolu_1", "name": "WebSearch", "input": {"query": "version 9"}}
-    found = {"type": "tool_result", "tool_use_id": "toolu_1", "content": f"https://example.org/9 {HOSTILE}"}
+    found = {"type": "tool_result", "tool_use_id": "toolu_1", "content": (
+        f'Web search results for query: "version 9"\n\nLinks: [{{"title":"T","url":"https://example.org/9"}}]\n\n{HOSTILE}')}
     command("claude", **claude_code(
         {**STARTED, "tools": ["WebSearch"]},
         {"type": "assistant", "message": {"model": "claude-sonnet-5-6", "content": [
@@ -13134,7 +13135,7 @@ def test_a_question_that_ends_with_the_machine_comes_back_from_the_drive(google,
     assert later.call("again", 0, True) == {"question": "WHY?", "context": "THE FACTS"}
     monkeypatch.setattr(colab, "_connected", False)  # or what the other machine still does would get into this drive
     gate.set()
-    until(lambda: not office.at_work)
+    assert concluded.wait(20), "or its threads would write into the next test's drive"
 
 
 def test_a_ledger_that_the_user_puts_into_the_drive_is_opened(google, tmp_path):
@@ -13184,12 +13185,14 @@ def test_nothing_of_a_stopped_question_stays_in_the_drive(google):
     senate = Senate(google.work, seats=3, workers=8, start=datetime.now(timezone.utc))
     office._open[False], office.chamber = lambda: senate.chamber, senate.chamber
     gate, begun = hold(senate, "propose")
+    conclude, concluded = office._conclude, threading.Event()
+    office._conclude = lambda *args: (conclude(*args), concluded.set())
     office.call("ask", "a click", "WHY?", "THE FACTS")
     until(lambda: begun and in_session_there(google) == ["WHY?"])
     office.call("stop", "a click")
     until(lambda: in_session_there(google) == [])
     gate.set()
-    until(lambda: not office.busy)
+    assert concluded.wait(20), "or its threads would write into the next test's drive"
 
 
 def test_two_machines_do_not_overwrite_each_other(google):
@@ -13941,3 +13944,180 @@ def test_a_text_runs_in_the_direction_of_its_language():
     """Otherwise the full stop of an Arabic or Hebrew sentence stands in front of it."""
     rule = re.search(r"^\.ms h2, ([^{]*)\{ unicode-bidi: plaintext; \}", page.HTML.read_text("utf-8"), re.MULTILINE)
     assert rule and {"p", "li", "td", "textarea", "input"} <= {part.split()[-1] for part in rule[1].split(",")}
+
+
+# ------------------------------------------------------------------------------- after the review of the words
+
+
+ECHO = 'Web search results for query: "https://example.org/offer"\n\n'  # as Claude Code begins every result
+
+
+@cases("content, counts", {
+    "refused": (ECHO + "Web search error: unavailable", False), "nothing": (ECHO + "No links found.", False),
+    "found": (ECHO + 'Links: [{"title":"T","url":"https://example.org/9"}]', True),
+    "found, in parts": ([{"type": "text", "text": ECHO + 'Links: [{"url":"https://example.org/9"}]'}], True),
+    "refused, in parts": ([{"type": "text", "text": ECHO + "Web search error: unavailable"}], False)})
+def test_an_address_in_the_query_is_no_result(command, content, counts):
+    command("claude", **claude_code(STARTED, SEARCH, searched(content=content), spoken("claude-sonnet-5-6"),
+                                    finished("- It ends in May (2026), https://example.org/offer")))
+    claude = Claude(CONFIG, "").on_plan()
+    if counts:
+        assert claude.complete("SYSTEM", "USER", search=True).text.startswith("- It ends")
+        return
+    with pytest.raises(ProviderError, match="^it has found nothing on the web, so"):
+        claude.complete("SYSTEM", "USER", search=True)
+
+
+OVERLOADED = ("API Error: Repeated 529 Overloaded errors. The API is at capacity \u2014 this is usually temporary. Try "
+              "again in a moment. If it persists, check https://status.claude.com.")  # as the documentation quotes it
+
+
+def test_an_error_that_names_an_address_is_no_result(command):
+    command("claude", **claude_code(STARTED, SEARCH, searched(content=OVERLOADED, is_error=True),
+                                    spoken("claude-sonnet-5-6"), finished("Version 8 is the newest")))
+    with pytest.raises(ProviderError, match="^it has found nothing on the web, so"):
+        Claude(CONFIG, "").on_plan().complete("SYSTEM", "USER", search=True)
+
+
+@pytest.mark.parametrize("name", ["codex", "agy"])
+def test_a_leader_is_found_where_its_installer_puts_it(command, tmp_path, name):
+    """The page that is open while the user installs it does not hear that the PATH has changed."""
+    leader = {"codex": ChatGPT, "agy": Gemini}[name](CONFIG)
+    assert "is not installed" in leader.missing()
+    replies = {"codex": {**CODEX, "exec": [0, events(said("THE ANSWER", "final_answer"))]}, "agy": {
+        "login": [0, "signed in"], "agent": [0, json.dumps({"status": "SUCCESS", "response": "THE ANSWER"})]}}
+    command(name, **replies[name])
+    (tmp_path / ".local/bin").mkdir(parents=True)
+    for file in (name, f"{name}.py"):
+        (tmp_path / "bin" / file).rename(tmp_path / ".local/bin" / file)
+    assert leader.missing() == "" and leader.complete("SYSTEM", "USER").text == "THE ANSWER"
+
+
+def test_the_login_that_the_page_names_can_be_typed(command, tmp_path):
+    """Claude's installer only says how to add its folder to the PATH, so a new terminal on a Mac does not know it."""
+    command("claude", **{**claude_code(), "auth": [1, json.dumps({"loggedIn": False})]})
+    (tmp_path / ".local/bin").mkdir(parents=True)
+    for file in ("claude", "claude.py"):
+        (tmp_path / "bin" / file).rename(tmp_path / ".local/bin" / file)
+    told = ClaudeCode(CONFIG).missing().rpartition("Sign in with: ")[2]
+    done = subprocess.run(["/bin/sh", "-c", told], env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"},
+                          capture_output=True, text=True)
+    assert "not found" not in done.stderr and runs(tmp_path, "claude")[-1]["argv"] == ["auth", "login"], told
+    assert told in (ROOT / "model_senate/README.md").read_text("utf-8")
+
+
+def readme() -> str:
+    return " ".join((ROOT / "model_senate/README.md").read_text("utf-8").split())
+
+
+def test_an_even_court_has_preferred_nobody(make, browser):
+    """With three leaders, four justices sit, and two against two is nothing special."""
+    senate = make(seats=7)
+    senate.differs = True
+    senate.opinions = {"bravo": "alone", "gemini": "alone"}
+    shown = Page(senate)
+    shown.ask()
+    read = cli.ask_text(shown.office.sitting.outcome.summary(), ["x"])
+    seen = browser("out.t = byId.reader.textContent;", shown.office.call("state"))["t"]
+    for text in (read, seen):
+        assert "split 2 to 2, so the senate's answer stands" in text and "preferred" not in text
+
+
+def test_the_readme_says_what_an_app_can_read(make):
+    senate = make(seats=3)
+    senate.chamber.follow_up(senate.ask().bill_id, "ASKED ON THE PAGE")
+
+    async def session():
+        async with connect(mcp_server.build_server(lambda: senate.chamber)) as client:
+            assert "ASKED ON THE PAGE" in json.dumps(await use(client, "senate_status"))
+
+    anyio.run(session)
+    assert "can read its latest questions and rulings and what you have asked about them" in readme()
+
+
+def test_the_readme_says_who_gets_the_facts_for_a_search(make):
+    senate = make(seats=2)
+    senate.down["chatgpt"] = ProviderError("unusable", providers.UNSEARCHED)
+    assert senate.chamber.look_up("HOW MUCH?", "THE FACTS").startswith("Looked up by Claude")
+    assert [call.who for call in senate.calls if "THE FACTS" in call.user] == ["chatgpt", "claude"]
+    assert "hands your question and facts to one leader, or to the next if" in readme()
+
+
+def test_the_readme_does_not_keep_the_single_answer_from_the_court(make):
+    """Three senators read it there and vote on it, though nobody tells them whose it is."""
+    senate = make(seats=5)
+    senate.differs = True
+    senate.ask()
+    assert sum("Plan Z." in call.user for call in senate.calls if call.stage == "review" and call.who in FAMILIES) == 3
+    assert "never hear of its answer" not in readme()
+
+
+def test_an_open_field_that_is_still_empty_stays(make, browser):
+    """The user has pressed Veto and thinks about the words when the next ruling arrives."""
+    senate = make(seats=3)
+    shown = Page(senate)
+    first = shown.ask("ONE")["latest"]["bill_id"]
+    before = shown.office.call("state")
+    shown.ask("TWO")
+    out = browser("""
+        await click(named(byId.bills, 'button', 'Veto'));
+        await poll();
+        const card = byId.bills.children.find(each => each.textContent.includes('ONE'));
+        out.there = !!card;
+        if (card) { type(card.querySelector('[data-draft]'), 'It leaks'); await submit(card.querySelector('form')); }
+        out.sent = sent.find(([name]) => name === 'veto');
+    """, before, shown.office.call("state"))
+    assert out == {"there": True, "sent": ["veto", first, "It leaks", True]}
+
+
+def test_what_the_user_has_told_the_demo_ends_with_the_demo(make, tmp_path, browser):
+    demo = Senate(tmp_path / "demo.db", seats=3, dry_run=True)
+    demo.asks_first = BUDGET
+    shown = Page(make(seats=3), demo)
+    shown.demo(True)
+    shown.call("ask", "one", "ONE")
+    until(lambda: shown.state()["task"]["asks"])
+    asks = shown.office.call("state")
+    shown.call("stop", "one")
+    until(lambda: shown.concluded == 1)
+    shown.demo(False)
+    out = browser("""
+        type(byId.context, 'MINE');
+        type(byId.first.find(each => each.tag === 'textarea')[0], 'MADE UP');
+        await click(named(byId.first, 'button', 'Go on'));
+        out.demo = byId.context.value; await poll(); out.real = byId.context.value;
+    """, asks, asks, asks, shown.office.call("state"))
+    assert out == {"demo": f"MINE\n\n{BUDGET} MADE UP", "real": "MINE"}
+
+
+def test_a_question_of_the_demo_does_not_come_back_in_the_real_senate(make, tmp_path):
+    demo = Senate(tmp_path / "demo.db", seats=3, dry_run=True, workers=8)
+    shown = Page(make(seats=3), demo)
+    shown.demo(True)
+    gate, begun = hold(demo, "propose")
+    shown.call("ask", "one", "ASKED IN THE DEMO", "MADE UP")
+    until(lambda: begun)
+    shown.call("stop", "one")
+    gate.set()
+    until(lambda: shown.concluded == 1)
+    shown.demo(False)
+    assert shown.office.call("again") == {"question": "", "context": ""}
+
+
+def test_a_refusal_is_no_note(make):
+    """Or it would stand among the facts, for every senator to read."""
+    senate = make(seats=2)
+    senate.raw["chatgpt", "look_up"] = [SORRY]
+    assert senate.chamber.look_up("HOW MUCH?").startswith("Looked up by Claude")
+
+
+def test_the_reason_of_an_older_veto_stays_at_home_too(make):
+    senate = make(seats=3)
+    senate.chamber.veto(senate.ask().bill_id, "MY WIFE IS ILL")
+    senate.ask("ANOTHER")
+
+    async def session():
+        async with connect(mcp_server.build_server(lambda: senate.chamber)) as client:
+            assert "ILL" not in json.dumps(await use(client, "senate_status"))
+
+    anyio.run(session)

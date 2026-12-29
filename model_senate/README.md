@@ -17,8 +17,8 @@ it, and the Supreme Court](page.png)
 3. Ask your question.
 
 Nothing has to be installed, and Gemini takes part at once. ChatGPT joins when you press **Connect ChatGPT** and enter a
-code. For Claude, run `claude setup-token` once on your own computer and save the token in Colab's Secrets as
-`CLAUDE_CODE_OAUTH_TOKEN`.
+code. For Claude, [install Claude Code](https://code.claude.com/docs/en/setup) on your own computer, run
+`claude setup-token` there once, and save the token in Colab's Secrets as `CLAUDE_CODE_OAUTH_TOKEN`.
 
 Colab forgets everything when a session ends. To go on where you stopped:
 
@@ -85,8 +85,8 @@ back, puts the decision into one sentence, answers alone for comparison, looks s
 
 | Leader | Speaker in | What it needs | What it costs |
 | --- | --- | --- | --- |
-| ChatGPT | Q4 and Q1 | `curl -fsSL https://chatgpt.com/codex/install.sh \| sh`, then, in a new terminal, `codex login` with your ChatGPT account | Your plan's quota, then any credits already on your account |
-| Claude | Q2 | `curl -fsSL https://claude.ai/install.sh \| bash`, then, in a new terminal, `claude auth login` with your Claude account. Or `ANTHROPIC_API_KEY` | Your plan's quota, then usage credits if you have switched them on. The key is billed |
+| ChatGPT | Q4 and Q1 | `curl -fsSL https://chatgpt.com/codex/install.sh \| sh`, then `~/.local/bin/codex login` with your ChatGPT account | Your plan's quota, then any credits already on your account |
+| Claude | Q2 | `curl -fsSL https://claude.ai/install.sh \| bash`, then `~/.local/bin/claude auth login` with your Claude account. Or `ANTHROPIC_API_KEY` | Your plan's quota, then usage credits if you have switched them on. The key is billed |
 | Gemini | Q3 | The [Antigravity CLI](https://antigravity.google/docs/cli/install), then `agy login` with your Google account. Nothing in Colab | Your plan's quota |
 
 The page and `python3 -m model_senate.cli status` show what is ready.
@@ -201,8 +201,8 @@ one connection open (in LangChain, with `async with client.session("senate") as 
    an answer: no free request is used before that. An app gets that question as the result, and calls again with the
    answer. The rule `ask_first` switches it off.
 2. **Blind proposals.** Every senator answers on its own. An answer is a bill. The page shows them when all are in.
-   Meanwhile, one leader answers alone as well: the next one after the Speaker. The senators never hear of its answer,
-   and nobody votes on it.
+   Meanwhile, one leader answers alone as well: the next one after the Speaker. No senator hears of its answer before
+   the vote is over, and it does not take part in the vote.
 3. **Roll call.** The bills lose their authors' names and get random labels. Each senator puts the answer of every bill
    into a few words, ranks its best three, and may challenge a bill that contains a specific error. Nobody can vote for
    their own bill: such a ballot goes back once and is then dropped.
@@ -275,7 +275,7 @@ plan's limit is reached, Claude tells, and the page says so. Gemini cannot do it
 
 **You can ask back about a ruling.** One leader answers from the record, in its own name: the one who wrote the ruling
 up, or the next. That is no vote. It changes nothing about the ruling, and signs nothing. A key that is billed is never
-used for it, and if usage credits pay, the page says so.
+used for it, and if Claude's usage credits pay, the page says so.
 
 ## Who gets a seat
 
@@ -380,10 +380,10 @@ up to the same limit of $5.
   If a leader recuses itself from the framing, your own words go with them. What you answer to a question of the Speaker
   goes to all of them, and so does the reason of a veto, but only if you ask again with it. What you ask about a ruling
   goes to one leader, or to the next if that one fails, with the record of the session. An app that uses the senate can
-  read its latest questions and rulings, also those from the page, and so can the provider of that app. **Look it up for
-  me** hands your question and facts to one leader, who sends what it searches for to OpenAI's or Anthropic's web
-  search. Leave out secrets and personal data. On Vercel, the senate uses providers that promise not to train on
-  prompts, if a model has any.
+  read its latest questions and rulings and what you have asked about them, also on the page, and so can the provider of
+  that app. **Look it up for me** hands your question and facts to one leader, or to the next if that one finds nothing.
+  Whoever searches sends what it searches for to OpenAI's or Anthropic's web search. Leave out secrets and personal
+  data. On Vercel, the senate uses providers that promise not to train on prompts, if a model has any.
 - Google lets people read prompts to Colab's AI and to `agy`. Vercel's terms allow it to train on what a free account
   sends until you opt out in the team settings.
 - The model lists and rankings come from the hosts, huggingface.co, epoch.ai and metr.org. These requests say nothing

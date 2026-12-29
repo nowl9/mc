@@ -628,7 +628,7 @@ const parted = (source, end) => { const at = source.search(end); return at < 0 ?
 const SENTENCE = /(?<=\.)\s/, BLOCK = /\n(?=\s*\n|\s*(?:[-*+]|\d+[.)])\s)/;  // the ends of the first sentence, and of the first paragraph or item of a list
 const HEADING = /^(?:#.*|\*\*.*\*\*|.*:)\s*\n\s*/, NUMBER = /(\d+ (?:of(?: the)?|to) \d+|All \d+)/;
 const DECIDED = {floor: 'of-senate', court: 'of-court'};
-const VIEW = ({model, judged}) => `One model’s own view (${model}). ` + (judged ? 'The Supreme Court preferred the senate’s.' : 'Nobody has voted on it.');
+const VIEW = ({model, judged}) => `One model’s own view (${model}). ` + (judged ? 'It found no majority in the Supreme Court.' : 'Nobody has voted on it.');
 /* The answer of the leader who was asked alone, or the senate's if the Court has preferred that one. Whoever is to say which one is better has read both
    by then, because the buttons stand below it. */
 const single = ({bill_id, asked_alone: alone, ours, next_best: other}) => {
