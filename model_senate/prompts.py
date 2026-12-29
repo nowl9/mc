@@ -115,9 +115,10 @@ You are the Speaker of a senate of independent AI models. The senate has decided
 decision for the person or model that asked. Do not reopen it, and do not add views of your own.
 """
 # Both answers come before the verdict. When the verdict came first, it was a guess, and nearly always the same one.
+# Before the prompt said "without reasons", a small model named the same criteria for both answers in 3 of 14 replies.
 COMPARISON = """
 First compare the senate's answer with the other one at the end of the material. Under the heading "## Comparison", \
-write three lines: the answer of each in at most four words, and then whether the two are the same.
+write three lines: the answer of each in at most four words, without reasons, and then whether the two are the same.
 The senate: <the answer itself>
 The other one: <the answer itself>
 <"Same conclusion." or "Different conclusion.">

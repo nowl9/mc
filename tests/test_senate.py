@@ -5166,8 +5166,9 @@ def test_which_decision_becomes_the_headline(text, gist):
 
 @cases("prompt, rule", {
     "a docket is in the language of the question": (prompts.FRAME, "Write in the language of the sender"),
-    "the decision is in the language of the docket": (prompts.write_up(text=False), "in the language of the docket")})
-def test_the_language_is_kept(prompt, rule):
+    "the decision is in the language of the docket": (prompts.write_up(text=False), "in the language of the docket"),
+    "two answers are compared, and not their reasons": (prompts.write_up(text=False, compare=True), "without reasons")})
+def test_a_rule_that_real_models_needed_stays_in_the_prompt(prompt, rule):
     assert rule in prompt
 
 
@@ -6621,6 +6622,17 @@ def test_a_pending_bill_is_signed_before_the_midterms_count_the_merit(make, hold
     assert family(senate.ask().author) == "golf"  # in the last seat, so without this bill it would be the first to go
     senate.clock.moment = datetime(2027, 1, 2, tzinfo=timezone.utc)
     assert {family(swap.unseated) for swap in hold(senate).swaps} == {"echo", "foxtrot"}
+
+
+def test_a_ruling_whose_time_is_up_is_signed_before_the_next_session_counts_the_merit(make):
+    """The merit decides who sits on its Court."""
+    senate, seen = make(seats=3, pocket_sign_on_next_query=False), []
+    senate.ask()
+    senate.clock.moment += timedelta(hours=25)
+    usual = senate.propose
+    senate.propose = lambda call: (seen.append(senate.ledger.scores()[model("alpha")].score), usual(call))[1]
+    senate.ask("ANOTHER")
+    assert seen == [1, 1, 1]
 
 
 @pytest.mark.parametrize("count", [0, 1, 3])
