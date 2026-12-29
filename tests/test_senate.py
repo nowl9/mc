@@ -14427,6 +14427,12 @@ def test_a_clock_that_is_set_back_does_not_lock_the_button(make, browser):
     assert out["asked"] == 2
 
 
+def test_the_button_fades_in_for_as_long_as_it_takes_no_click():
+    """Or somebody who is faster than that would wonder why nothing happens."""
+    source = page.HTML.read_text("utf-8")
+    assert "#ms-ask { animation: ms-wake .6s ease-in; }" in source and "performance.now() - back < 600)" in source
+
+
 def test_an_open_field_keeps_its_card_before_anything_is_typed(make, browser):
     """Whoever has pressed Veto begins to type in the next second, perhaps when the next ruling signs this one."""
     shown = Page(make(seats=3))

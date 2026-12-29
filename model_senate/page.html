@@ -132,6 +132,8 @@
 .ms .working .disc::before { content: ""; position: absolute; inset: -7px; border-radius: 50%; border: 3px solid var(--hue); border-right-color: transparent; animation: ms-turn 1.1s linear infinite; }
 .ms .won .disc::after { content: "★"; position: absolute; right: -11px; top: -9px; width: 24px; height: 24px; border-radius: 50%; background: var(--ink); color: var(--page); font-size: 13px; line-height: 24px; }
 @keyframes ms-turn { to { transform: rotate(1turn); } }
+#ms-ask { animation: ms-wake .6s ease-in; }  /* for as long as a click on it is taken for one on "Stop", which was in its place */
+@keyframes ms-wake { from { opacity: .3; } }
 @media (prefers-reduced-motion: reduce) { .ms .working .disc::before { animation: none; } }
 .ms .way { display: flex; flex-wrap: wrap; gap: 4px 14px; padding: 0; list-style: none; font-size: 14px; color: var(--dim); }
 .ms .way li::before { content: "○"; display: inline-block; width: 1.4em; }
