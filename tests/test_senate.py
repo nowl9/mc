@@ -4684,6 +4684,14 @@ def test_the_page_shows_what_the_strong_model_says(make, browser):
     assert senate.ledger.compared()["preferred_it"] == 1
 
 
+def test_which_answer_the_user_prefers_reaches_the_drive(make):
+    senate, saved = make(seats=5), []
+    senate.differs = True
+    shown = Page(senate, after=lambda ledger: saved.append(ledger.compared()["preferred_it"]))
+    shown.prefer(shown.ask()["latest"]["bill_id"], "alone")
+    until(lambda: 1 in saved)
+
+
 @pytest.mark.parametrize("chosen", ["the senate", "Claude"])
 def test_a_leader_whose_answer_was_before_the_court_is_still_there(make, browser, chosen):
     """Whoever wants to know what it has said, and which model it was, clicks on its seat or reads it in the ruling."""
@@ -6502,6 +6510,17 @@ def test_a_recall_is_told_from_a_veto(make, browser):
     """, shown.office.call("state"))
     assert out["text"].startswith("Turned out wrong") and "It turned out wrong: It was wrong" in out["text"]
     assert "Alpha 120B, turned out wrong, " in out["past"]
+
+
+def test_a_second_recall_hears_when_the_first_one_was(make):
+    """And not when the ruling was signed."""
+    senate = make(seats=3)
+    bill = senate.ask("ONE").bill_id
+    senate.ask("TWO")
+    senate.clock.moment += timedelta(days=40)
+    senate.chamber.veto(bill, "It was wrong", late=True)
+    with pytest.raises(LedgerError, match="already vetoed on 2027-02-02 at "):
+        senate.chamber.veto(bill, "again", late=True)
 
 
 def test_what_is_recalled_in_time_is_vetoed(make):
@@ -9122,7 +9141,8 @@ def test_nobody_is_told_that_nobody_has_voted_where_the_court_has(make, browser,
 def test_the_command_line_names_the_model_of_a_leader_whose_answer_has_won(make):
     senate = make(seats=5)
     senate.differs, senate.opinions = True, dict.fromkeys(("bravo", "charlie", "delta", "gemini"), "alone")
-    assert ", by Claude (claude-court). It is signed on" in cli.ask_text(senate.ask().summary(), ["x"])
+    told = cli.ask_text(senate.ask().summary(), ["x"])
+    assert ", by Claude (claude-court). It is signed on" in told and "SAYS, ASKED ALONE" not in told, "it is the ruling"
 
 
 def test_the_command_line_opens_with_the_decision_and_how_sure_the_senate_is(capsys, tmp_path):
@@ -12258,6 +12278,19 @@ def test_a_leader_who_is_asked_back_reads_names_and_no_labels(make):
     senate.chamber.follow_up(senate.ask().bill_id, "WHY?")
     told = senate.calls[-1].user
     assert f"{model('alpha')} adds up, and {model('bravo')} forgets the wiring." in told and "Bill_" not in told
+
+
+@pytest.mark.parametrize("judged", [False, True], ids=["without a vote", "before the Court"])
+def test_a_leader_who_is_asked_back_reads_the_single_answer_once(make, judged):
+    senate = make(seats=5)
+    senate.differs = judged
+    bill = senate.ask().bill_id
+    senate.chamber.follow_up(bill, "WHY?")
+    senate.chamber.follow_up(bill, "AND WHAT ELSE?")
+    told = senate.calls[-1].user
+    assert told.count("The answer that claude gave alone.") == 1 and "WHY?" in told, "and what was asked before"
+    assert ("What Claude has answered alone, without a vote" in told) is not judged and (
+        "===== Answer of Claude [" in told) is judged
 
 
 def test_a_question_about_a_ruling_can_be_stopped(make):
