@@ -53,7 +53,8 @@ python3 -B -m model_senate.cli --dry-run ask "Should we rebuild it or repair it?
 ```
 
 The suite also runs with Python 3.12 and 3.14, and with `mcp` 1.x and 2.x. It must not depend on the date: run it once
-under a faked clock in another quarter. After a change to a rule, break the rule on a copy and see that a test fails.
+under a faked clock in another quarter, with an offset such as `FAKETIME=+137d`, so that all processes share one clock.
+After a change to a rule, break the rule on a copy and see that a test fails.
 
 ## What is easy to break
 
