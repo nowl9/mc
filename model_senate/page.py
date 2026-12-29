@@ -272,7 +272,7 @@ class Office:
         self.sitting: Sitting | None = None  # the latest session
         self.task: Task | None = None  # the latest thing that the user has asked for and can stop
         self.notes: dict[str, str] | None = None  # what was looked up for the next question, and for which click
-        self.cut_off = ""  # the question of a session that has ended with its program
+        self.lost: dict[str, str] = {}  # the question and the facts of a session that has ended with its program
         # The question and the facts that were sent last, for a tab that is loaded again, and the session they are for
         self._box: tuple[str, str, Sitting | None] = "", "", None
         self._past = PAST_RULINGS  # how many of them the page lists
@@ -343,7 +343,7 @@ class Office:
                 raise SenateError("There is no question yet.")
             if missing := chamber.floor.missing():
                 raise SenateError(missing)
-            self._earlier, self._past, self.notes, self.cut_off = chamber.session, PAST_RULINGS, None, ""
+            self._earlier, self._past, self.notes, self.lost = chamber.session, PAST_RULINGS, None, {}
             self.sitting = Sitting(lambda: chamber, question, context, is_here=True,
                                    today=date.fromisoformat(today) if today else None,
                                    about=self._about(ticket, "session", chamber))
@@ -364,14 +364,15 @@ class Office:
             question, context, sitting = self._box
             if text:
                 self._box = question, "\n\n".join(filter(None, (context, f"{task.asks} {text}"))), sitting
+            task.about["began"] = self._chamber().now()  # the senate has only waited so far
             task.reply(str(text))
 
     def again(self, bill_id: int = 0, cut_off: bool = False) -> dict[str, Any]:
         """A question and its facts, to be asked once more: those of a ruling that the user has rejected, with the
         reason, or of a session that was ``cut_off``. Or else the latest one here, as long as it has no ruling, for a
         tab that was loaded again. This is no part of the view, because the facts can be as long as a book."""
-        if cut_off:
-            return self._chamber().ledger.cut_off()
+        if cut_off:  # as the page has offered it. Another program can have taken the note away since
+            return self.lost
         if bill_id:
             old = self._chamber().ledger.session_of(int(bill_id))
             answer = old["record"].get("gist") or one_line(old["ruling"], 300)
@@ -592,7 +593,7 @@ class Office:
             if chamber is self.chamber:  # shown at once, because the model lists can take a while
                 self.status, self.scores, self.models = status, scores, models
                 if not chamber.ledger.dry_run and not self._deliberating():
-                    self.cut_off = one_line(chamber.ledger.cut_off().get("question", ""), 200)
+                    self.lost = chamber.ledger.cut_off() or self.lost
             roster = chamber.roster()
             status = {**chamber.status(), "hosts": status["hosts"]}
             if chamber is self.chamber:
@@ -661,7 +662,7 @@ class Office:
             "question_signs": bool(chamber and chamber.config.pocket_sign_on_next_query),
             "rulings": self._rulings(chamber, who, now, plainer) if chamber else [],
             "older": len(self.rulings) >= self._past, "compared": self.compared, "notes": self.notes,
-            "cut_off": "" if self.is_demo else self.cut_off,
+            "cut_off": "" if self.is_demo else one_line(self.lost.get("question", ""), 200),
             "latest": self._latest(sitting, who, plainer), "senate": self._senate(roster, who),
             "session": scene(session, who) if session else None,
             "overtaken": session is not None and session is self._overtaken}

@@ -391,7 +391,7 @@ class Ledger:
         with self._lock:
             try:
                 yield self._db
-            except sqlite3.Error as exc:
+            except (OverflowError, sqlite3.Error) as exc:  # the first for a number that is no bill's
                 raise LedgerError(f"cannot use the ledger {self.path}: {exc}") from exc
 
     @contextlib.contextmanager

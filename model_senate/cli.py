@@ -14,9 +14,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import select
 import shlex
 import sys
 import textwrap
+import time
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -27,9 +29,9 @@ from .config import SenateError, load_constitution, resolve_db_path
 from .dryrun import NOTICE, SCENARIOS, open_dry_run
 from .hosts import CLASSES, Floor
 from .ledger import Ledger, stamp
-from .providers import ChatGPT, Claude, Gemini, die_with_children, fetch
+from .providers import ChatGPT, Claude, Gemini, call_off, die_with_children, fetch
 from .scout import CREDITS, TITLES
-from .whip import CREDIT, Roster
+from .whip import CREDIT, ERRAND, Errand, Roster
 
 
 def shared_options(**defaults: Any) -> argparse.ArgumentParser:
@@ -272,7 +274,7 @@ def read_context(options: argparse.Namespace) -> str:
         return options.context
     try:
         text = sys.stdin.read() if options.context_file == "-" else Path(options.context_file).read_text("utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
+    except (AttributeError, OSError, UnicodeDecodeError) as exc:  # the first if there is no stdin at all
         raise SenateError(f"cannot read the context: {exc}") from exc
     return "\n\n".join(filter(None, (options.context, text)))
 
@@ -286,19 +288,32 @@ def tell(message: str) -> None:
         sys.stderr = open(os.devnull, "w")
 
 
+TERMINAL = "/dev/tty"  # and not stdin, which can hold the facts
+
+
 def somebody_is_there() -> bool:
     """Whether this program can ask the user something. A shell has the terminal if the program runs in the background,
     with "&", and suspends it when it reads from there."""
     try:
-        return sys.stderr.isatty() and os.tcgetpgrp(sys.stdin.fileno()) == os.getpgrp()
-    except (AttributeError, OSError, ValueError):  # stdin is closed, or no terminal
+        with open(TERMINAL) as terminal:
+            return sys.stderr.isatty() and os.tcgetpgrp(terminal.fileno()) == os.getpgrp()
+    except (AttributeError, OSError, ValueError):  # there is no terminal
         return False
 
 
 def ask_on_terminal(question: str) -> str:
-    """The user's reply. It is empty after Enter alone or Ctrl-D."""
-    tell(f"\n{question}\nYour answer, or Enter to go on without:")
-    return sys.stdin.readline()
+    """The user's reply. It is empty after Enter alone or Ctrl-D. A text that is pasted has several lines, and they are
+    there at once. None may stay behind, or the shell would run them as commands when the session is over. And what was
+    typed before the question is no answer to it."""
+    import termios  # Windows has none, and no terminal of this kind
+    with open(TERMINAL) as terminal:
+        termios.tcflush(terminal, termios.TCIFLUSH)
+        tell(f"\n{question}\nYour answer, or Enter to go on without:")
+        reply = terminal.readline()
+        while select.select([terminal], [], [], 0.3)[0] and (line := terminal.readline()):
+            reply += line
+        termios.tcflush(terminal, termios.TCIFLUSH)
+    return reply
 
 
 def execute(options: argparse.Namespace) -> tuple[dict[str, Any], str, int]:
@@ -379,17 +394,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     options = build_parser().parse_args(argv)
     if options.dry_run:
         tell(NOTICE)
+    errand = Errand()
+    token = ERRAND.set(errand)
     try:
         result, text, code = execute(options)
     except SenateError as exc:
         tell(f"error: {exc}")
         return 1
     except KeyboardInterrupt:
+        call_off(errand)  # the calls that wait for their turn are not made, and give it back to the next question
         tell("interrupted")
+        time.sleep(0.5)
         return 130
+    finally:
+        ERRAND.reset(token)
     if hasattr(sys.stdout, "reconfigure"):  # a ruling must not be lost to a terminal that cannot show a dash
         sys.stdout.reconfigure(errors="backslashreplace")
-    print(json.dumps(result, indent=2) if options.json else text)
+    try:
+        print(json.dumps(result, indent=2) if options.json else text, flush=True)
+    except BrokenPipeError:  # as after "| head"
+        sys.stdout = open(os.devnull, "w")
     return code
 
 

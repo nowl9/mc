@@ -22,7 +22,6 @@ model that has nothing against a question.
 from __future__ import annotations
 
 import contextlib
-import contextvars
 import itertools
 import logging
 import queue
@@ -45,6 +44,7 @@ from .replies import (
     ALONE, LABEL, Docket, Malformed, Opinion, about_refusals, compared, declines, heed, parse_ballot, parse_docket,
     parse_opinion, relabel, split_ruling)
 from .scout import Get, key
+from .threads import in_thread, side_by_side
 from .whip import (
     ERRAND, SEATED_HOSTS, Bench, CalledOff, Errand, Host, ModelCard, Roster, Whip, host_of, merit_order, quorum, series)
 
@@ -175,11 +175,6 @@ def shorten(body: str, limit: int) -> str:
     if len(body) <= limit:
         return body
     return f"{body[:limit]}\n[cut: the bill goes on for another {len(body) - limit} characters]"
-
-
-def in_thread(work: Callable[[], None]) -> None:
-    """Do this in a daemon thread that is on the same errand as this one."""
-    threading.Thread(target=contextvars.copy_context().run, args=(work,), daemon=True).start()
 
 
 # -------------------------------------------------------------------- the outcome
@@ -455,40 +450,12 @@ class Session:
     def unmask(self, text: str) -> str:
         """What a model says about "Bill_2", with the author in the place of the label. The user has not seen the
         labels, and could take one for a bill of the ledger."""
-        authors = {desk.bill.label: desk.bill.author for desk in self.desks if desk.bill}
+        authors = {bill.label: bill.author for bill in self.bills()}
         return LABEL.sub(lambda match: authors.get(match[0], match[0]), relabel(text, authors))
 
     def together(self, jobs: Sequence[Callable[[], T]]) -> list[T]:
-        """Run the jobs side by side and return their results in order.
-
-        The threads are daemons and the first error is raised at once, so that Ctrl-C never has to wait for slow
-        endpoints.
-        """
-        waiting, finished = queue.SimpleQueue(), queue.SimpleQueue()
-        for job in enumerate(jobs):
-            waiting.put(job)
-
-        def work() -> None:
-            while True:
-                try:
-                    index, job = waiting.get_nowait()
-                except queue.Empty:
-                    return
-                try:
-                    finished.put((index, job(), None))
-                except BaseException as exc:
-                    finished.put((index, None, exc))
-                    return
-
-        for _ in range(min(self.chamber.workers, len(jobs))):
-            in_thread(work)
-        results: dict[int, T] = {}
-        for _ in jobs:
-            index, result, error = finished.get()
-            if error is not None:
-                raise error
-            results[index] = result
-        return [results[index] for index in range(len(jobs))]
+        """Run the jobs side by side and return their results in order."""
+        return side_by_side(jobs, self.chamber.workers)
 
     @contextlib.contextmanager
     def meanwhile(self, job: Callable[[], T | None]) -> Iterator[Callable[[], T | None]]:
@@ -692,20 +659,20 @@ class Session:
             ballots = self.vote(brief, public) if len(public) > 1 else []
             tally = self.tally = count_votes(tuple(public), ballots, self.config.supermajority,
                                              self.config.points_from_ballots)
+            ballots = aim(ballots, tally.order)
+
+            present = sum(desk.asked for desk in self.desks)
+            needed = quorum(self.config.quorum, present)
+            court, decided_by, enacted = None, "nobody", None
+            if public and not self.declined:
+                why = self.unsettled(len(public), tally, ballots, present, needed)
+                if why:  # the Court does not see the single answer, so it does not wait for it either
+                    court = self.hold_court(brief, public, tally, ballots, why)
+                    decided_by, enacted = self.verdict(court)
+                else:
+                    decided_by, enacted = "floor", tally.winner
             if not self.declined:  # or the user would wait for an answer that nobody gets to see
                 self.alone = answered_alone()
-        ballots = aim(ballots, tally.order)
-
-        present = sum(desk.asked for desk in self.desks)
-        needed = quorum(self.config.quorum, present)
-        court, decided_by, enacted = None, "nobody", None
-        if public and not self.declined:
-            why = self.unsettled(len(public), tally, ballots, present, needed)
-            if why:
-                court = self.hold_court(brief, public, tally, ballots, why)
-                decided_by, enacted = self.verdict(court)
-            else:
-                decided_by, enacted = "floor", tally.winner
         self.enacted = enacted
         decision = told = describe(decided_by, enacted, tally, court, present, self.declined)
         if decided_by in ("plurality", "nobody"):
@@ -780,7 +747,9 @@ class Session:
         reply, who = "", LEADER_TITLES[self.speaker]
         if self._ask_user:
             self.progress(f"{who} has a question for you")
-            reply = clean(self._ask_user(docket.ask_first))
+            asked_at = self.chamber.now()
+            reply = clean(self._ask_user(docket.ask_first))  # which can take until tomorrow
+            self.today += self.chamber.now().astimezone().date() - asked_at.astimezone().date()
         if reply:
             self.context = "\n\n".join(filter(None, (self.context, prompts.asked_back(docket.ask_first, reply))))
             with contextlib.suppress(LedgerError):
@@ -921,7 +890,8 @@ class Session:
         if self.rival:
             reviewed = (leading, self.rival.label)
             reason = "an answer from outside this vote comes to another conclusion"
-            body = re.sub(rf"\b{self.rival.author}\b", WITHHELD, self.rival.body) if (
+            names = "|".join(map(re.escape, (self.alone.model, self.rival.author)))
+            body = re.sub(rf"(?<![^\W_])(?:{names})(?![^\W_])", WITHHELD, self.rival.body) if (
                 self.rival.author not in brief) else self.rival.body
             public = {**public, self.rival.label: shorten(body, self.config.max_bill_chars)}
         challenges = [ballot for ballot in ballots if ballot.challenged]
@@ -1123,8 +1093,9 @@ class Chamber:
         ERRAND.get().check()
         self.ledger.pocket_sign(now, self.window)
         if self.ledger.midterms_due(Quarter.of(now)) and not self.whip.absent():
-            self._untold, scouted = self.whip.hold_midterms(now, signs=self.config.pocket_sign_on_next_query,
-                                                            progress=progress)
+            held, scouted = self.whip.hold_midterms(now, signs=self.config.pocket_sign_on_next_query,
+                                                    progress=progress)
+            self._untold = held or self._untold  # none if another program was faster
             roster = replace(self.whip.convene(now), warnings=scouted.warnings)
             ERRAND.get().check()  # that took a while, and the page can show the next session by now
         session = self.session = Session(self, roster, question, context, now, today or now.astimezone().date(),

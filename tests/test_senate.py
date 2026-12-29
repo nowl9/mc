@@ -4715,6 +4715,36 @@ def test_the_single_answer_without_a_ruling(make, browser, shown_alone):
     assert ("WHAT CLAUDE SAYS, ASKED ALONE" in printed) == shown_alone
 
 
+def test_nobody_reads_the_label_of_a_leaders_answer(make):
+    senate = make()
+    senate.differs = True
+    senate.review = lambda call, usual=senate.review: usual(call) if call.who != "gemini" else (
+        f"RECUSED: {senate.labels(call)['alone']} asks for something that I may not judge")
+    recusal, = senate.ask().recusals
+    assert recusal.why == "\u201cClaude asks for something that I may not judge\u201d"
+
+
+def test_the_model_of_a_leader_is_taken_out_of_its_answer(make):
+    senate = make()
+    senate.differs, senate.alone = True, lambda call: "Plan Z. claude-court (Claude) would wait."
+    senate.ask()
+    files = [call.user for call in senate.calls if call.stage == "review"]
+    assert files and all("Plan Z. [name withheld] ([name withheld]) would wait." in file for file in files)
+
+
+def test_a_court_that_sits_anyway_does_not_wait_for_the_single_answer(make):
+    senate = make(seats=4, workers=8)
+    senate.challenges["bravo"] = "{alpha}: its total is wrong"
+    shown, (gate, begun) = Page(senate), hold(senate, "alone")
+    shown.call("ask", "one", "ONE")
+    try:
+        until(lambda: begun and "gemini" in senate.asked("review"), 5)
+    finally:
+        gate.set()
+    until(lambda: shown.concluded == 1)
+    assert shown.state()["latest"]["asked_alone"]["agrees"] is True, "it is compared all the same"
+
+
 def test_the_court_has_not_refused_what_it_has_never_seen(make):
     senate = make()
     senate.differs = True
@@ -6704,6 +6734,22 @@ def test_a_session_does_not_go_on_after_a_restart_of_the_computer(tmp_path, monk
     clock = time.clock_gettime
     monkeypatch.setattr(time, "clock_gettime", lambda which: clock(which) % 60)  # started a moment ago
     assert ledger.cut_off() == {"question": "WHY?", "context": "THE FACTS"}
+
+
+def test_a_list_that_another_thread_stores_at_the_same_moment(make):
+    senate = make(seats=3)
+    ledger, usual, reads = senate.ledger, senate.ledger.cached_models, []
+
+    def cached_models(host: str = "openrouter"):
+        found = usual(host)
+        reads.append(host)
+        if len(reads) == 2:
+            ledger.cache_models(senate.catalogue, senate.clock.now())
+        return found
+
+    ledger.cached_models = cached_models
+    roster = senate.chamber.roster()
+    assert len(roster.active) == 3 and roster.fetched_at
 
 
 def test_the_ledger_itself_refuses_what_cannot_be(make):
@@ -8855,6 +8901,25 @@ def test_the_documents_name_every_scenario():
     assert f"on the page the first {shown_in_turn} in turn" in " ".join(cli.build_parser().format_help().split())
 
 
+def test_what_ends_in_a_message_and_not_in_a_traceback(capsys, tmp_path, monkeypatch):
+    db = ("--dry-run", "--db", str(tmp_path / "dry.db"))
+    for argv in (("veto", "9" * 20, "x"), ("followup", "9" * 20, "x"), ("status", "--past", "9" * 20)):
+        code, _, errors = run_cli(capsys, *db, *argv)
+        assert code == 1 and "error: cannot use the ledger" in errors
+    monkeypatch.setattr(sys, "stdin", None)
+    code, _, errors = run_cli(capsys, *db, "ask", "x", "--context-file", "-")
+    assert code == 1 and "cannot read the context" in errors
+
+
+def test_a_reader_that_goes_away_is_no_crash(tmp_path):
+    command = [sys.executable, "-B", "-m", "model_senate.cli", "--dry-run", "--db", tmp_path / "dry.db", "ask"]
+    with subprocess.Popen([*command, "Q " + "x " * 50_000], cwd=ROOT, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as ask:
+        ask.stdout.readline()
+        ask.stdout.close()
+        assert b"Traceback" not in ask.stderr.read() and ask.wait(60) == 0
+
+
 def test_the_command_line_starts_as_documented():
     result = subprocess.run([sys.executable, "-m", "model_senate.cli", "--help"], cwd=ROOT, capture_output=True,
                             text=True, timeout=60)
@@ -10680,6 +10745,18 @@ def test_a_question_stays_in_its_field_until_there_is_a_ruling(make, browser):
     assert browser("out.court = byId['court-text'].textContent;", silence)["court"] == "There was nothing to decide."
 
 
+def test_a_question_that_the_page_has_offered_is_still_there_after_one_in_another_program(make):
+    senate = make(seats=3)
+    cut_off(senate.ledger, "MY QUESTION", "MY FACTS")
+    shown = Page(senate)
+    assert shown.view["cut_off"] == "MY QUESTION"
+    make(seats=3).ask("ANOTHER, ON THE COMMAND LINE")
+    shown.look()
+    assert shown.view["cut_off"] == "MY QUESTION"
+    assert shown.office.call("again", 0, True) == {"question": "MY QUESTION", "context": "MY FACTS"}
+    assert shown.ask("THE NEXT ONE")["cut_off"] == ""
+
+
 def test_the_page_brings_back_the_question_of_a_session_that_was_cut_off(make, browser):
     senate = make(seats=3)
     cut_off(senate.ledger, "WHY?\n\nAND HOW?", "THE FACTS")
@@ -11200,6 +11277,37 @@ def test_the_midterms_of_a_question_that_was_stopped_are_told_with_the_next_ruli
     assert shown.ask("ANOTHER")["latest"]["midterms"] == "", "once is enough"
 
 
+STOPPED = """
+import os, signal, sys, threading, time
+sys.path[:0] = [{root!r}, {tests!r}]
+from test_senate import Senate
+from model_senate import cli, whip
+senate = Senate({db!r}, seats=6, workers=64)
+senate.chamber.clock = time.monotonic
+pacer, usual, calls = senate.router._pacer, senate.router._send, []
+pacer.now, pacer._sleep = time.time, whip.pause
+def send(method, url, *rest):
+    if {slow!r} in url:
+        calls.append(url) or len(calls) == 1 and threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start()
+        time.sleep(20)
+    return usual(method, url, *rest)
+senate.router._send = send
+cli.open_chamber = lambda options: senate.chamber
+began = time.monotonic()
+code = cli.main(["ask", "Q"])
+print(code, time.monotonic() - began, len(calls), senate.ledger.booked_until() - time.time())
+"""
+
+
+@pytest.mark.parametrize("slow", ["/key", "/chat/completions"])
+def test_ctrl_c_ends_a_session_at_once_and_for_good(tmp_path, slow):
+    """Whatever host is slow. The calls that were planned are not made, and the next question does not wait for them."""
+    code = STOPPED.format(root=str(ROOT), tests=str(ROOT / "tests"), db=str(tmp_path / "senate.db"), slow=slow)
+    done = subprocess.run([sys.executable, "-B", "-c", code], cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    ended, seconds, calls, booked = map(float, done.stdout.split())
+    assert (ended, calls) == (130, 1) and seconds < 5 and booked < 3.5, done.stderr
+
+
 def test_a_stopped_session_leaves_its_slots_to_the_next_one(make):
     """Otherwise, the next question would wait for as long as the stopped one had planned to take."""
     senate = make(seats=5, workers=8)
@@ -11474,6 +11582,22 @@ def test_a_tab_that_is_loaded_again_knows_what_the_user_has_answered(make):
     assert shown.office.call("again") == {"question": "", "context": ""}, "it has its ruling"
 
 
+def test_the_user_can_sleep_over_the_question(make):
+    senate = make(seats=3, workers=8)
+    senate.asks_first = BUDGET
+    shown, (gate, begun) = Page(senate), hold(senate, "propose")
+    shown.call("ask", "one", "ONE", "", "2026-12-24")
+    until(lambda: shown.state()["task"]["asks"])
+    senate.clock.moment += timedelta(hours=30)
+    shown.call("reply", "one", "500 euros")
+    until(lambda: len(begun) == 3)
+    seconds = shown.office.call("state")["seconds"]
+    gate.set()
+    until(lambda: shown.concluded == 1)
+    assert "Today is Friday, 25 December 2026." in next(call.user for call in senate.calls if call.stage == "propose")
+    assert seconds < 60, "the clock tells how long the senate has worked"
+
+
 def test_an_app_gets_the_question_and_calls_again(make):
     senate = make(seats=3)
     senate.asks_first = BUDGET
@@ -11522,8 +11646,9 @@ def test_an_app_that_has_given_up_finds_the_question_later(make):
 # A terminal, where a shell runs a script in the foreground or in the background, and what the user types there: after
 # the question, or some time later. The result goes to a file.
 SHELL = """
-import os, pty, signal, sys, time
-script, result, typed, behind = *sys.argv[1:3], sys.argv[3].encode().decode("unicode_escape"), sys.argv[4] == "&"
+import os, pty, select, signal, sys, time
+script, result, typed, how = *sys.argv[1:3], sys.argv[3].encode().decode("unicode_escape"), sys.argv[4]
+behind = how == "&"
 shell, terminal = pty.fork()
 if not shell:
     signal.signal(signal.SIGTTOU, signal.SIG_IGN)
@@ -11532,14 +11657,20 @@ if not shell:
         os.setpgid(0, 0)
         behind or os.tcsetpgrp(0, os.getpgrp())
         os.dup2(os.open(result, os.O_CREAT | os.O_WRONLY), 1)
-        os.execv(sys.executable, [sys.executable, "-B", script])
+        if how == "<":
+            os.dup2(os.open(script + ".facts", os.O_RDONLY), 0)
+        os.execv(sys.executable, [sys.executable, "-B", script, *(["--context-file", "-"] if how == "<" else [])])
     _, status = os.waitpid(job, os.WUNTRACED)
     if os.WIFSTOPPED(status):
         os.kill(job, signal.SIGKILL)
     os.tcsetpgrp(0, os.getpgrp())
+    left = os.read(0, 99) if select.select([0], [], [], 0)[0] else b""
+    os.write(1, f"LEFT {left!r} ".encode())
     os.write(1, ("SUSPENDED" if os.WIFSTOPPED(status) else f"ENDED {status}").encode())
     os._exit(0)
 said = b""
+if how == "early":
+    os.write(terminal, b"\\n")
 while not behind and b"Enter to go on without" not in said:
     said += os.read(terminal, 4096)
 time.sleep(4 if behind else 0)
@@ -11559,27 +11690,36 @@ from model_senate import cli
 senate = test_senate.Senate(__file__ + ".db", seats=3)
 senate.asks_first = {BUDGET!r}
 cli.open_chamber = lambda options: senate.chamber
-code = cli.main(["ask", "Q", "--json"])
+code = cli.main(["ask", "Q", "--json", *sys.argv[1:]])
 print("SENT", next(call.user for call in senate.calls if call.stage == "propose"))
 sys.exit(code)
 """
 
 
-def in_a_shell(tmp_path: Path, typed: str, behind: str = "") -> tuple[str, str]:
-    """What the terminal has shown, and the result."""
+def in_a_shell(tmp_path: Path, typed: str, how: str = "") -> tuple[str, str]:
+    """What the terminal has shown, and the result. ``how`` is "&" for the background, "<" if the facts come from a
+    file, and "early" if somebody has pressed Enter before there was a question."""
     (tmp_path / "ask.py").write_text(ASK)
-    done = subprocess.run([sys.executable, "-B", "-c", SHELL, tmp_path / "ask.py", tmp_path / "result", typed, behind],
+    (tmp_path / "ask.py.facts").write_text("THE FACTS")
+    done = subprocess.run([sys.executable, "-B", "-c", SHELL, tmp_path / "ask.py", tmp_path / "result", typed, how],
                           capture_output=True, text=True, timeout=60)
     assert done.returncode == 0, done.stderr
     return done.stdout, (tmp_path / "result").read_text()
 
 
-@cases("typed, reply", {"a reply": (r"500 euros\n", "500 euros"), "Enter": (r"\n", ""), "Ctrl-D": (r"\x04", "")})
-def test_the_question_back_on_a_terminal(tmp_path, typed, reply):
-    shown, output = in_a_shell(tmp_path, typed)
+@cases("typed, how, reply", {
+    "a reply": (r"500 euros\n", "", "500 euros"), "Enter": (r"\n", "", ""), "Ctrl-D": (r"\x04", "", ""),
+    "a text that is pasted": (r"500 euros.\n\nrm -r notes\n", "", "500 euros.\n\nrm -r notes"),
+    "after an impatient Enter": (r"500 euros\n", "early", "500 euros"),
+    "with facts from a file": (r"500 euros\n", "<", "500 euros"),
+})
+def test_the_question_back_on_a_terminal(tmp_path, typed, how, reply):
+    """What stays in the terminal is run by the shell as soon as the session is over."""
+    shown, output = in_a_shell(tmp_path, typed, how)
     result, sent = output.split("SENT")
-    assert "ENDED 0" in shown and BUDGET in shown and json.loads(result)["docket"]["reply"] == reply
-    assert (f"The sender answered: {reply}" in sent) is bool(reply)
+    assert "ENDED 0" in shown and BUDGET in shown and "LEFT b''" in shown
+    assert json.loads(result)["docket"]["reply"] == reply and (f"The sender answered: {reply}" in sent) is bool(reply)
+    assert ("THE FACTS" in sent) is (how == "<")
 
 
 def test_a_session_in_the_background_of_a_shell_is_not_suspended(tmp_path):

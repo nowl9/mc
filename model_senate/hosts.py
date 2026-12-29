@@ -16,13 +16,14 @@ import math
 import re
 import urllib.error
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Callable, Mapping
 
 from .config import VERCEL_CREDIT, ConstitutionConfig
 from .ledger import OPENROUTER, SPENDING_DAYS, Ledger
 from .providers import Host, OpenRouter, ProviderError, one_line, send
+from .threads import side_by_side
 from .whip import ModelCard, Pacer, dearest_rates
 
 Describe = Callable[[str], Mapping[str, Any] | None]
@@ -62,8 +63,7 @@ class Nvidia(Host):
             if not model_id or "nim_type_preview" not in labels.get("general", ()):  # it has no free endpoint
                 continue
             offers.append((model_id, resource["name"], describe(model_id)))
-        with ThreadPoolExecutor(8) as pool:
-            return list(pool.map(lambda offer: self._entry(*offer), offers))
+        return side_by_side([partial(self._entry, *offer) for offer in offers], 8)
 
     @staticmethod
     def _plain(model_id: str) -> str:
@@ -453,10 +453,7 @@ class Floor:
                     self.hosts[name].closed = exc
                 return exc
 
-        if not calls:
-            return {}, []
-        with ThreadPoolExecutor(len(calls)) as pool:
-            answers = dict(zip(calls, pool.map(ready, calls), strict=True))
+        answers = dict(zip(calls, side_by_side([partial(ready, name) for name in calls]), strict=True))
         return ({name: str(answer) for name, answer in answers.items() if isinstance(answer, ProviderError)},
                 [answer for answer in answers.values() if isinstance(answer, str) and answer])
 
@@ -468,6 +465,5 @@ class Floor:
         def stands(host: Host) -> str:
             return host.missing() or host.refusal(ask) or ", ".join(filter(None, ("ready", host.usage())))
 
-        with ThreadPoolExecutor(len(self.hosts)) as pool:
-            return dict(zip((host.title for host in self.hosts.values()), pool.map(stands, self.hosts.values()),
-                            strict=True))
+        return dict(zip((host.title for host in self.hosts.values()),
+                        side_by_side([partial(stands, host) for host in self.hosts.values()]), strict=True))

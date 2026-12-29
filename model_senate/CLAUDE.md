@@ -40,6 +40,7 @@ search for every model, and confidence in percent.
 | `providers.py`, `hosts.py` | The leaders' commands and OpenRouter; NVIDIA and Vercel with its spending cap |
 | `page.py`, `page.html`, `colab.py` | The page, on the user's computer and in a notebook |
 | `cli.py`, `mcp_server.py` | The command line, and the server for LLM apps |
+| `threads.py` | Work side by side that holds up nobody, not even Ctrl-C |
 | `dryrun.py` | Scripted models that go through the whole procedure, without a key |
 
 ## How to check a change

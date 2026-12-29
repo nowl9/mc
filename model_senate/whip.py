@@ -13,15 +13,16 @@ import re
 import threading
 import time
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
+from functools import partial
 from typing import Any, Callable, Collection, Iterable, Mapping, Protocol, Sequence
 
 from .config import HOSTS, ConstitutionConfig, Quarter, SenateError
 from .ledger import OPENROUTER, Ledger, Midterms, Score, Seat, Swap, stamp
 from .scout import TITLES, Get, Scout, Standing, key, read
+from .threads import side_by_side
 
 SPECIALIST_WORDS = frozenset(
     "embed embedding embeddings rerank reranker audio speech voice tts stt asr whisper music image video ocr "
@@ -90,7 +91,7 @@ class Errand:
         self._called_off.wait(seconds)
 
 
-NOBODYS = Errand()  # what nobody can stop from here, such as a question on the command line
+NOBODYS = Errand()  # what nobody can stop from here
 ERRAND: ContextVar[Errand] = ContextVar("errand", default=NOBODYS)  # the one that this thread is on
 
 
@@ -482,8 +483,7 @@ class Whip:
         wanted = [source for source, weight in self.config.ranking_weights.items() if weight and self._get]
         if not wanted:
             return []
-        with ThreadPoolExecutor(len(wanted)) as pool:
-            found = dict(zip(wanted, pool.map(look, wanted), strict=True))
+        found = dict(zip(wanted, side_by_side([partial(look, source) for source in wanted]), strict=True))
         known, warnings = self.ledger.rankings(), []
         for source, result in found.items():
             if isinstance(result, Exception):
@@ -514,8 +514,9 @@ class Whip:
     def catalogue(self, host: Host, now: datetime, fetch: Callable[[], Iterable[Mapping[str, Any]]], *,
                   refresh: bool = False) -> tuple[list[dict[str, Any]], datetime, str]:
         """A host's model list, its age and a warning. A list past its cache time is still used if the host is down."""
+        stale = self._stale(host, now)  # first, because another thread can store the list between the two
         models, fetched_at = self.ledger.cached_models(host.name)
-        if not refresh and not self._stale(host, now):
+        if not refresh and not stale:
             return models, fetched_at, ""
         try:
             live = [{name: entry[name] for name in CATALOGUE_FIELDS if name in entry} for entry in fetch()
@@ -565,11 +566,11 @@ class Whip:
 
         present = {self._router.name} if entries and not self._router.missing() else set()  # whose models can be called
         if others:
-            with ThreadPoolExecutor(len(others)) as pool:
-                for host, (found, warning) in zip(others, pool.map(offers, others), strict=True):
-                    entries += found
-                    warnings += [warning] if warning else []
-                    present |= {host.name} if found else set()
+            for host, (found, warning) in zip(others, side_by_side([partial(offers, host) for host in others]),
+                                              strict=True):
+                entries += found
+                warnings += [warning] if warning else []
+                present |= {host.name} if found else set()
 
         cards, excluded = [], []
         for entry in entries:

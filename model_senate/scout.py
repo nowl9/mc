@@ -21,10 +21,11 @@ import itertools
 import json
 import re
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, partial
 from typing import Callable, Mapping, Sequence
+
+from .threads import side_by_side
 
 Get = Callable[[str], bytes]
 
@@ -79,14 +80,14 @@ def arena(get: Get) -> list[str]:
         return [row["row"] for row in json.loads(get(f"{ARENA}?{query}"))["rows"]]
 
     rows: list[dict] = []
-    with ThreadPoolExecutor(PAGES_AT_ONCE) as pool:  # Hugging Face can take seconds for each
-        while len(rows) % (PAGES_AT_ONCE * PAGE) == 0:
-            starts = range(len(rows), len(rows) + PAGES_AT_ONCE * PAGE, PAGE)
-            found = [row for rows_of_a_page in pool.map(page, starts) for row in rows_of_a_page]
-            table = [*itertools.takewhile(lambda row: row["category"] == "overall", found)]
-            rows += table
-            if not table:
-                break
+    while len(rows) % (PAGES_AT_ONCE * PAGE) == 0:  # Hugging Face can take seconds for each page
+        starts = range(len(rows), len(rows) + PAGES_AT_ONCE * PAGE, PAGE)
+        found = [row for rows_of_a_page in side_by_side([partial(page, start) for start in starts])
+                 for row in rows_of_a_page]
+        table = [*itertools.takewhile(lambda row: row["category"] == "overall", found)]
+        rows += table
+        if not table:
+            break
     if [row["rank"] for row in rows] != sorted(row["rank"] for row in rows) or rows[0]["rank"] != 1:
         raise ValueError("the rows are not in the order of the ranks")
     return [row["model_name"] for row in rows]
