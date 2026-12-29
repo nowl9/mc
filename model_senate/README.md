@@ -113,14 +113,15 @@ The page and `python3 -m model_senate.cli status` show what is ready.
 export OPENROUTER_API_KEY=...
 python3 -m model_senate.cli ask "Which of these two designs should we build?" --context-file designs.md
 python3 -m model_senate.cli veto 12 "It ignores the budget"
+python3 -m model_senate.cli recall 9 "The part does not fit"
 python3 -m model_senate.cli status
 python3 -m model_senate.cli roster
 python3 -m model_senate.cli midterms
 ```
 
-Instead of the first key, or next to it, you can set `NVIDIA_API_KEY` and `AI_GATEWAY_API_KEY`. `status` shows merit,
-open bills, the latest sessions and what is ready, `roster` who is seated, who is on the bench and who may not sit.
-`midterms` replaces the two senators with the least merit now.
+Instead of the first key, or next to it, you can set `NVIDIA_API_KEY` and `AI_GATEWAY_API_KEY`. `recall` takes back a
+ruling that was signed already. `status` shows merit, open bills, the latest sessions and what is ready, `roster` who is
+seated, who is on the bench and who may not sit. `midterms` replaces the two senators with the least merit now.
 
 `--json` prints any result as JSON. A session takes a few minutes, because calls to OpenRouter start 3.5 seconds apart.
 With `--dry-run` before the command, every model is scripted, and `--scenario` shows a `consensus`, a `challenge`, a
@@ -191,13 +192,16 @@ one connection open (in LangChain, with `async with client.session("senate") as 
    that you can check them. If a leader recuses itself from this, the next one does it, and the senators see your own
    words, too. Otherwise, neutral words could hide what is wrong with a question.
 2. **Blind proposals.** Every senator answers on its own. An answer is a bill. The page shows them when all are in.
-3. **Roll call.** The bills lose their authors' names and get random labels. Each senator ranks its best three, and may
-   challenge a bill that contains a specific error. Nobody can vote for their own bill: such a ballot goes back once and
-   is then dropped.
-4. **Decision.** A bill passes with 60% of the first choices, or 60% of the ranked-choice points, if at least 60% of the
-   seats took part and nobody raised a challenge. Otherwise the Supreme Court chooses between the top two: the three
-   senators with the most merit, and the leaders who are not Speaker. A senator whose own bill is before the Court is
-   recused, and the next in merit sits instead.
+3. **Roll call.** The bills lose their authors' names and get random labels. Each senator ranks its best three, says
+   which others come to the same conclusion as its first choice, and may challenge a bill that contains a specific
+   error. Nobody can vote for their own bill: such a ballot goes back once and is then dropped.
+4. **Decision.** Each senator has one vote. It counts for its first choice, and for every other bill that it calls the
+   same answer, if most of the others agree with that. So good answers do not take votes from each other. A bill passes
+   with 60% of the votes, if at least 60% of the seats took part and nobody raised a challenge. From seven votes on, a
+   bill also passes if it alone leads with 60% of the ranked-choice points. Otherwise the Supreme Court chooses between
+   the bill with the most votes and the next one that comes to another conclusion: the three senators with the most
+   merit, and the leaders who are not Speaker. A senator whose own bill is before the Court is recused, and the next in
+   merit sits instead.
 5. **Ruling.** The Speaker writes up the majority ruling and the minority dissent.
 
 If a senator does not answer, a model from the bench stands in for it during that session, provided that its family
@@ -213,14 +217,15 @@ themselves from the answers or from the vote than take part, there is no ruling:
 model that has nothing against a question.
 
 **You are the Executive.** A ruling is signed after 24 hours, or when the next question is asked. Until then you can
-veto it, which settles the merit of everyone involved:
+veto it. If a signed one turns out wrong, even after weeks, you can still recall it. Both settle the merit of everyone
+involved:
 
 | Event | Merit |
 | --- | --- |
 | A senator's bill is signed | +1 |
-| Its bill is vetoed | -2 |
-| It ranked a vetoed bill first | -2 |
-| It challenged a vetoed bill, or left it off its ballot | +2 |
+| Its bill is vetoed or recalled | -2, instead of the +1 |
+| It ranked a vetoed bill first, or called it the same answer as its first choice | -2 |
+| It challenged a vetoed bill, or its ballot does not name it at all | +2 |
 
 ## Who gets a seat
 
@@ -288,8 +293,12 @@ up to the same limit of $5.
 - **Whoever words a question or answers it is told nothing of a senate.** Small models took it for a parliament and
   wrote laws.
 - **A YEA on a vetoed bill costs 2 points**, as the text says. The score formula has no term for it, so it got one.
-- **NAY** means that a senator could have ranked the bill and left it off its ballot. A second or third choice is
+- **NAY** means that a senator could have named the bill and left it off its ballot. A second or third choice is
   neither YEA nor NAY.
+- **Answers that come to the same conclusion count together,** and with fewer than seven votes only first choices
+  count. Both change the specification. In simulated votes of twelve good senators, a right answer passed in 1 to 65 of
+  100 cases before, depending on how much their tastes agree, and in about 90 now. With six senators who vote by
+  chance, points let an answer pass in 27 of 100 votes, and first choices alone in 4.
 - **A challenge is only rewarded if it was aimed at the bill that is vetoed**, and it needs a reason. One without a
   reason is ignored, and the vote still counts.
 - **Recusal covers the authors of both bills under review** as well as the author of the challenged bill.

@@ -61,6 +61,10 @@ under a faked clock in another quarter. After a change to a rule, break the rule
 - **A call of the page returns at once.** In Colab, one that waits blocks the notebook. What takes time runs in a
   thread.
 - **The leaders are coding agents.** Every tool that a call does not need is switched off, and they get no key.
-- **The ledger has a version.** Whoever changes a table converts older files when they are opened, in one transaction.
+- **The ledger has a version.** Whoever adds to it converts older files when they are opened, in one transaction. Add
+  tables, not columns: an app can keep its MCP server for weeks, and that older program must be able to go on writing
+  into the ledger that a newer one has converted.
+- **"First choices only" needs the count of equal answers.** Alone, it would double the Court's sittings in a small
+  senate.
 - **Small models misread a lot.** `replies.py` is lenient where a slip does no harm and strict where it would cost
   somebody a vote. Its rules were measured on 41,000 real replies: test a change on real text, not only on examples.

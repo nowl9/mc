@@ -34,7 +34,7 @@ from .ledger import Ledger, Score, stamp
 from .providers import die_with_children
 from .replies import LABEL
 from .scout import CREDITS, key
-from .whip import CREDIT, Roster, host_of
+from .whip import CREDIT, Roster, host_of, series
 
 LABS = {"ChatGPT": "OpenAI", "Claude": "Anthropic", "Gemini": "Google"}
 HTML = Path(__file__).with_name("page.html")
@@ -88,7 +88,7 @@ class Directory:
         return re.sub(r"[\w.-]+/[\w.-]+(?:[:@]\w+)?", name, text)
 
     def votes(self, rows: Sequence[Mapping[str, Any]], winner: str | None) -> list[dict[str, Any]]:
-        return [{"name": self.face(row["author"])["name"], "points": row["points"],
+        return [{"name": self.face(row["author"])["name"], "points": row["points"], "votes": row["votes"],
                  "first_choices": row["first_choices"], "won": row["author"] == winner} for row in rows]
 
     def recused(self, rows: Sequence[Mapping[str, str]]) -> list[dict[str, str]]:
@@ -146,6 +146,7 @@ def scene(session: Session, who: Directory) -> dict[str, Any]:
                                     "You can read it when all have answered."),
             "voice": {**who.face(voice), "recused": recused} if voice != senator else None,
             "voter": who.face(ballot.senator)["name"] if ballot and ballot.senator != voice else "",
+            "votes": tally.votes[label] if counted else None,
             "points": tally.points[label] if counted else None,
             "first_choices": tally.first_choices[label] if counted else None,
             "won": label is not None and label == session.enacted,
@@ -170,7 +171,7 @@ def scene(session: Session, who: Directory) -> dict[str, Any]:
         "absent": {LEADER_TITLES[leader]: why for leader, why in session.absent.items()},
         "recused": {leader: aside[key(leader)] for leader in LABS if key(leader) in aside},
         "seats": [*map(seat, session.desks)],
-        "court": {"why": " ".join(court.why), "reviewed": [*map(name, court.reviewed)],
+        "court": {"why": series(court.why), "reviewed": [*map(name, court.reviewed)],
                   "recused": [who.face(model_id)["name"] for model_id in court.recused],
                   "justices": [*map(justice, session.sitting)]} if court else None}
 

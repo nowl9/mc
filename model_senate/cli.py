@@ -2,6 +2,7 @@
 
     python3 -m model_senate.cli ask "Which of these two designs should we build?" --context-file designs.md
     python3 -m model_senate.cli veto 12 "It ignores the budget"
+    python3 -m model_senate.cli recall 12 "It turned out wrong: the budget was cut"
     python3 -m model_senate.cli status | roster | midterms
 
 Add ``--dry-run`` to any of them to see the procedure with scripted models.
@@ -91,8 +92,9 @@ def ask_text(result: Mapping[str, Any], command: Sequence[str]) -> str:
                      f"{bullets(result['docket']['criteria'])}")
     parts.append(f"HOW IT WAS DECIDED\n\n{result['decision']}")
     if result["floor_vote"]:
-        votes = [(bill["author"], bill["first_choices"], bill["points"]) for bill in result["floor_vote"]]
-        parts.append(table([("Floor vote", "1st choices", "points"), *votes], right=(1, 2)))
+        votes = [(bill["author"], bill["votes"], bill["first_choices"], bill["points"])
+                 for bill in result["floor_vote"]]
+        parts.append(table([("Floor vote", "votes", "1st choices", "points"), *votes], right=(1, 2, 3)))
     if result["court"]:
         court = result["court"]
         models = {justice: f" ({model})" if model != justice else "" for justice, model in court["models"].items()}
@@ -121,7 +123,7 @@ def ask_text(result: Mapping[str, Any], command: Sequence[str]) -> str:
 def veto_text(result: Mapping[str, Any]) -> str:
     changes = [(change["senator"], f"{change['before']} -> {change['after']}", " and ".join(change["reasons"]))
                for change in result["changes"]]
-    return (f"Bill {result['bill_id']} is vetoed: {result['reason']}\n\n"
+    return (f"Bill {result['bill_id']} is {'recalled' if result['recalled'] else 'vetoed'}: {result['reason']}\n\n"
             + table([("Senator", "merit", "why"), *changes]))
 
 
@@ -259,8 +261,8 @@ def execute(options: argparse.Namespace) -> tuple[dict[str, Any], str, int]:
                    *(["--db", options.db] if options.db else []),
                    *(["--constitution", options.constitution] if options.constitution else [])]
         return result, ask_text(result, command), 0 if result["ruling"] else 1
-    if options.command == "veto":
-        result = asdict(chamber.veto(options.bill_id, options.reason))
+    if options.command in ("veto", "recall"):
+        result = asdict(chamber.veto(options.bill_id, options.reason, late=options.command == "recall"))
         return result, veto_text(result), 0
     if options.command == "status":
         result = chamber.status(ask=True)
@@ -292,9 +294,11 @@ def build_parser() -> argparse.ArgumentParser:
     ask.add_argument("question", metavar="QUESTION")
     ask.add_argument("--context", default="", metavar="TEXT", help="facts that the senators need")
     ask.add_argument("--context-file", default="", metavar="FILE", help="the same, from a file, or - for stdin")
-    veto = command("veto", "veto a bill that is not signed yet")
-    veto.add_argument("bill_id", type=int, metavar="BILL")
-    veto.add_argument("reason", metavar="REASON")
+    for name, help in (("veto", "veto a bill that is not signed yet"),
+                       ("recall", "take back a ruling that has turned out wrong, also after it was signed")):
+        veto = command(name, help)
+        veto.add_argument("bill_id", type=int, metavar="BILL")
+        veto.add_argument("reason", metavar="REASON")
     command("status", "show the merit of the senators, open bills, latest sessions, and what is ready to use")
     roster = command("roster", "show who is seated, who is on the bench, and who may not sit")
     roster.add_argument("--refresh", action="store_true",

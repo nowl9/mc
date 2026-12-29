@@ -41,7 +41,7 @@ from .replies import (
     ALONE, LABEL, Docket, Malformed, Opinion, about_refusals, declines, heed, parse_ballot, parse_docket, parse_opinion,
     relabel, split_ruling)
 from .scout import Get, key
-from .whip import ROUNDING, SEATED_HOSTS, Bench, Host, ModelCard, Roster, Whip, host_of, merit_order, quorum
+from .whip import SEATED_HOSTS, Bench, Host, ModelCard, Roster, Whip, host_of, merit_order, quorum, series
 
 T = TypeVar("T")
 
@@ -81,34 +81,54 @@ class Leader(Protocol):
 @dataclass(frozen=True)
 class Tally:
     order: tuple[str, ...]  # labels, best first
+    votes: Mapping[str, int]  # the ballots that count for a bill
+    voters: Mapping[str, int]  # those that could, which are all but its author's
     first_choices: Mapping[str, int]
     points: Mapping[str, int]  # Borda count: 3 for a first choice, 2 for a second, 1 for a third
+    alike: Mapping[str, tuple[str, ...]]  # the other bills that come to the same conclusion
     ballots: int
+    needed: int  # how many votes a bill needs
     winner: str | None  # the bill with a supermajority
 
 
-def count_votes(labels: Sequence[str], ballots: Sequence[Ballot], supermajority: float) -> Tally:
-    """A bill has a supermajority if that share of the ballots ranked it first, or else if it alone leads the Borda
-    count with that share of the points it would have if every ballot had ranked it first. Bills that tie keep the
-    order of ``labels``."""
+def find_alike(labels: Sequence[str], ballots: Sequence[Ballot]) -> dict[str, tuple[str, ...]]:
+    """Which bills come to the same conclusion. A ballot names its first choice and those that it calls the same answer.
+    Of the ballots that name one of two bills, and had both on their paper, most have to name both."""
+    named = [({ballot.ranking[0], *ballot.same}, ballot.barred) for ballot in ballots]
+
+    def agreed(one: str, other: str) -> bool:
+        found = [len(bills & {one, other}) for bills, own in named if own not in (one, other)]
+        return found.count(2) > found.count(1)
+
+    return {label: tuple(other for other in labels if other != label and agreed(label, other)) for label in labels}
+
+
+def count_votes(labels: Sequence[str], ballots: Sequence[Ballot], supermajority: float, points_from: int) -> Tally:
+    """A ballot counts for its first choice, and for each bill that it calls the same answer if most others agree.
+    A bill passes with this share of the ballots, and if several do, the one with the most first choices wins. From
+    ``points_from`` ballots on, a bill that alone leads the Borda count also passes with this share of the points that
+    a bill can have. The bills are ordered by their votes, then by their points, and then as in ``labels``."""
     valid = [ballot for ballot in ballots if not ballot.problem]
     firsts, points = dict.fromkeys(labels, 0), dict.fromkeys(labels, 0)
     for ballot in valid:
         firsts[ballot.ranking[0]] += 1
         for label, worth in zip(ballot.ranking, BORDA, strict=False):
             points[label] += worth
+    alike = find_alike(labels, valid)
+    votes = {label: firsts[label] + sum(label in ballot.same and label in alike[ballot.ranking[0]] for ballot in valid)
+             for label in labels}
+    voters = {label: sum(ballot.barred != label for ballot in valid) for label in labels}
 
-    order = sorted(labels, key=lambda label: (points[label], firsts[label]), reverse=True)
-    needed, winner = supermajority * len(valid) - ROUNDING, None
-    if valid:
-        favourite = max(order, key=lambda label: firsts[label])
-        leads_alone = all(points[order[0]] > points[label] for label in order[1:])
-        if firsts[favourite] >= needed:
-            winner = favourite
-        elif leads_alone and points[order[0]] >= BORDA[0] * needed:
-            winner = order[0]
+    order = sorted(labels, key=lambda label: (votes[label], points[label]), reverse=True)
+    needed = quorum(supermajority, len(valid))
+    passed = [label for label in order if valid and votes[label] >= needed]
+    if not passed and len(valid) >= points_from:
+        most, *rest = sorted(points.values(), reverse=True)
+        if most >= quorum(supermajority, BORDA[0] * len(valid)) and most not in rest:
+            passed = [label for label in order if points[label] == most]
+    winner = max(passed, key=lambda label: firsts[label], default=None)
     order.sort(key=lambda label: label != winner)
-    return Tally(tuple(order), firsts, points, len(valid), winner)
+    return Tally(tuple(order), votes, voters, firsts, points, alike, len(valid), needed, winner)
 
 
 def aim(ballots: Sequence[Ballot], order: Sequence[str]) -> list[Ballot]:
@@ -152,7 +172,7 @@ def shorten(body: str, limit: int) -> str:
 
 @dataclass(frozen=True)
 class Court:
-    why: tuple[str, ...]
+    why: tuple[str, ...]  # clauses that can follow a "because"
     reviewed: tuple[str, ...]  # the bill that led on the floor comes first
     recused: tuple[str, ...]
     opinions: tuple[Opinion, ...]
@@ -228,8 +248,9 @@ class Outcome:
             "framed_by": asdict(self.framed_by) if self.framed_by else None,
             "speaker": self.speaker,
             "written_by": self.written_by.model if self.written_by else None,
-            "floor_vote": [{"author": author[label], "first_choices": self.tally.first_choices[label],
-                            "points": self.tally.points[label]} for label in self.tally.order],
+            "floor_vote": [{"author": author[label], "votes": self.tally.votes[label],
+                            "first_choices": self.tally.first_choices[label], "points": self.tally.points[label]}
+                           for label in self.tally.order],
             "court": {"reviewed": [author[label] for label in self.court.reviewed],
                       "votes": {opinion.justice: author[opinion.vote] for opinion in self.court.opinions},
                       "models": {opinion.justice: opinion.model for opinion in self.court.opinions},
@@ -240,24 +261,41 @@ class Outcome:
         }
 
 
-def describe(decided_by: str, enacted: str | None, tally: Tally, court: Court | None, declined: bool = False) -> str:
-    """How the bill was chosen. ``declined`` says that most models recused themselves."""
+def describe(decided_by: str, enacted: str | None, tally: Tally, court: Court | None, present: int,
+             declined: bool = False) -> str:
+    """How the answer was chosen, for somebody who does not know the procedure. The first sentence says how many were
+    for it, and each one can stand alone. ``present`` is the number of seats that could take part, and ``declined``
+    says that most models recused themselves."""
     if decided_by == "nobody":
         return (f"{'More models recused themselves than took part' if declined else 'No senator answered'}, so the "
                 "senate adjourned without a ruling.")
-    if decided_by == "floor":
-        return (f"The floor passed the bill with {tally.first_choices[enacted]} of {tally.ballots} first choices and "
-                f"{tally.points[enacted]} of {BORDA[0] * tally.ballots} points, and no senator challenged it.")
-    why = " ".join(court.why)
-    leading = "the only bill" if len(tally.order) == 1 else "the bill that led on the floor" if tally.ballots else \
-        "the bill whose author has the most merit"
+    votes, many, agreeing = tally.votes[enacted], len(tally.order), 1 + len(tally.alike[enacted])
+    # "At least", because the voters overlook some of them, but hardly ever name one too many.
+    together = "" if agreeing == 1 else (f" {'All' if agreeing == many else f'At least {agreeing} of the'} {many} "
+                                         "answers came to this conclusion on their own.")
+    if decided_by == "floor":  # "the other senators", because nobody may vote for their own answer
+        voters, silent = tally.voters[enacted], present - tally.ballots
+        who = f"{votes} of the {voters}" if votes < voters else "Both" if voters == 2 else f"All {voters}"
+        what = "conclusion" if votes > tally.first_choices[enacted] else "answer"
+        won = "" if votes >= tally.needed else (f". With the second and third choices, it has {tally.points[enacted]} "
+                                                f"of {BORDA[0] * tally.ballots} points, more than any other")
+        missing = f" {silent} senator{'s' if silent > 1 else ''} did not vote." if silent > 0 else ""
+        return f"{who} other senators voted for this {what}{won}, and nobody challenged it.{missing}{together}"
+    why = series(court.why)
+    leading = "the only answer" if many == 1 else "the answer that led the vote" if tally.ballots else \
+        "the answer whose author has the most merit"
     if decided_by == "plurality":
-        return f"No justice could sit, so {leading} stands, unreviewed. {why}"
-    votes = Counter(opinion.vote for opinion in court.opinions)
-    ayes, noes = votes[enacted], votes.total() - votes[enacted]
-    chose = f"The Supreme Court chose the bill by {ayes} to {noes}." if ayes != noes else \
-        f"The Supreme Court split {ayes} to {noes}, so {leading} stands."
-    return f"{chose} It convened for this reason: {why}"
+        return (f"No justice could sit, so {leading} stands, unreviewed. The Court had to decide because {why}."
+                f"{together}")
+    chosen = Counter(opinion.vote for opinion in court.opinions)
+    ayes, noes = chosen[enacted], chosen.total() - chosen[enacted]
+    if many == 1:
+        said = "The Supreme Court could only review this answer, because there was no other."
+    elif ayes == noes:
+        said = f"The Supreme Court split {ayes} to {noes}, so {leading} stands."
+    else:
+        said = f"The Supreme Court chose this answer by {ayes} to {noes}."
+    return f"{said} The Court sat because {why}.{together}"
 
 
 @dataclass
@@ -559,7 +597,8 @@ class Session:
         # In the order of merit, which decides between bills that tie.
         public = {desk.bill.label: self.published(desk, brief) for desk in self.leaderboard() if desk.bill}
         ballots = self.vote(brief, public) if len(public) > 1 else []
-        tally = self.tally = count_votes(tuple(public), ballots, self.config.supermajority)
+        tally = self.tally = count_votes(tuple(public), ballots, self.config.supermajority,
+                                         self.config.points_from_ballots)
         ballots = aim(ballots, tally.order)
 
         present = sum(desk.asked for desk in self.desks)
@@ -573,7 +612,7 @@ class Session:
             else:
                 decided_by, enacted = "floor", tally.winner
         self.enacted = enacted
-        decision = describe(decided_by, enacted, tally, court, self.declined)
+        decision = describe(decided_by, enacted, tally, court, present, self.declined)
         if decided_by in ("plurality", "nobody"):
             self.warn(decision)
         (ruling, dissent), written_by = ("", ""), None
@@ -694,26 +733,27 @@ class Session:
         """Why the floor cannot settle the matter itself. Empty if it can."""
         why = []
         if filed < needed:
-            why.append(f"There was no quorum: {filed} of {present} seats filed a bill, and {needed} must.")
+            why.append(f"only {filed} of {present} senators answered")
         elif tally.ballots < needed:
-            why.append(f"There was no quorum: {tally.ballots} of {present} seats cast a valid ballot, and {needed} "
-                       "must.")
-        if not tally.winner:
-            why.append(f"No bill won a supermajority of {self.config.supermajority:.0%}.")
+            why.append(f"only {tally.ballots} of {present} senators cast a valid vote")
+        if tally.ballots and not tally.winner:
+            why.append(f"no answer won {self.config.supermajority:.0%} of the vote")
         challenges = sum(ballot.challenged is not None for ballot in ballots)
         if challenges:
-            why.append("A senator raised a constitutional challenge." if challenges == 1 else
-                       f"{challenges} senators raised a constitutional challenge.")
+            why.append("a senator challenged an answer" if challenges == 1 else
+                       f"{challenges} senators challenged an answer")
         return tuple(why)
 
     def hold_court(self, brief: str, public: Mapping[str, str], tally: Tally, ballots: Sequence[Ballot],
                    why: tuple[str, ...]) -> Court:
-        """The senators with the most merit and the leaders who are not Speaker review the top two bills.
+        """The senators with the most merit and the leaders who are not Speaker review the leading bill and the best one
+        that comes to another conclusion. If there is none, it is the second.
 
         A senator recuses itself if it wrote a bill under review or a challenged bill, and the next on the leaderboard
         sits instead. The same goes for a senator that does not answer, and for a stand-in in the seat of an author.
         """
-        reviewed = tally.order[:2]
+        leading, *others = tally.order
+        reviewed = (leading, *sorted(others, key=lambda label: label in tally.alike[leading])[:1])
         challenges = [ballot for ballot in ballots if ballot.challenged]
         contested = {*reviewed, *(ballot.challenged for ballot in challenges)}
         authors = {desk.bill.author for desk in self.desks if desk.bill and desk.bill.label in contested}
@@ -727,7 +767,7 @@ class Session:
             elif len(fit) < places:
                 recused.append(seat.model_id)
         self.stage, self.court = "court", Court(why, reviewed, tuple(recused), ())
-        self.progress(f"The Supreme Court convenes. {' '.join(why)}")
+        self.progress(f"The Supreme Court convenes, because {series(why)}")
         for model_id in recused:
             self.progress(f"{model_id} is recused: its own bill is before the Court")
 
@@ -736,7 +776,7 @@ class Session:
         # Sorted by their random labels, so that the order does not tell which bill led. Models favour what they read
         # first, so every second justice reads the two in the other order.
         files = itertools.cycle([prompts.case_file(brief, {label: public[label] for label in labels}, briefs,
-                                                   " ".join(why), self.key())
+                                                   f"The Court sits because {series(why)}.", self.key(), tally.alike)
                                  for labels in (sorted(reviewed), sorted(reviewed, reverse=True))])
         next_in_line, lock = iter(fit), threading.Lock()
 
@@ -923,10 +963,11 @@ class Chamber:
             return outcome
         return replace(outcome, veto_until=None, next_question_signs_it=False)
 
-    def veto(self, bill_id: int, reason: str) -> Veto:
+    def veto(self, bill_id: int, reason: str, *, late: bool = False) -> Veto:
+        """``late`` is for a ruling that has turned out wrong. It can be recalled at any time, with the same effect."""
         now = self.now()
         self.ledger.pocket_sign(now, self.window)  # a bill whose window has closed is signed, not pending
-        return self.ledger.veto(bill_id, clean(reason), now)
+        return self.ledger.veto(bill_id, clean(reason), now, late=late)
 
     def roster(self, *, refresh: bool = False) -> Roster:
         return self.whip.convene(self.now(), refresh=refresh)

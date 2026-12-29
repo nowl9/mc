@@ -140,15 +140,16 @@ def build_server(senate: Callable[[], Chamber], wait_seconds: float = WAIT_SECON
         return standing
 
     @server.tool()
-    async def veto_bill(bill_id: int, reason: str) -> dict[str, Any]:
+    async def veto_bill(bill_id: int, reason: str, turned_out_wrong: bool = False) -> dict[str, Any]:
         """Veto a ruling on behalf of the human user. This power is theirs alone.
 
         Call it only after they have told you to veto this bill, and give their reason in their words. Never veto on
         your own judgement; tell them your objection instead. A veto is final. It costs the bill's author and those who
         voted for it merit, and rewards those who opposed it. A bill can be vetoed until its veto_until, and by default
-        only until the next question.
+        only until the next question. After that, the user can still recall it if it has turned out wrong: then set
+        turned_out_wrong.
         """
-        return asdict(await off_loop(lambda: senate().veto(bill_id, reason)))
+        return asdict(await off_loop(lambda: senate().veto(bill_id, reason, late=turned_out_wrong)))
 
     @server.tool()
     async def run_midterms() -> dict[str, Any]:

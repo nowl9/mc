@@ -15,6 +15,7 @@ from .providers import ProviderError, clean, one_line
 
 CHOICES = ("1st_choice", "2nd_choice", "3rd_choice")
 BALLOT_KEYS = (*CHOICES, "constitutional_challenge", "challenge_reason", "dissent_note")
+SAME = "same_answer"  # a ballot without it, or with nonsense in it, counts all the same
 LABEL = re.compile(r"(?<![^\W_])Bill_\d+(?![^\W_])")  # no \b, because an underscore around it can mean italics
 KEYED = re.compile(rf"({LABEL.pattern})[^\S\n]*\[[0-9a-f]{{8}}\]")  # with the key that is printed beside it
 ALONE = re.compile(rf"^[^\w\n]*({LABEL.pattern})[^\w\n]*\n+(?=.)", re.MULTILINE)  # as a title above a text
@@ -367,6 +368,14 @@ def _choice(said: Any, labels: Collection[str | None]) -> Any:
     return named[0] if len(named) == 1 and not in_words(LABEL.sub("", text)) else said
 
 
+def _same(said: Any, others: Sequence[str]) -> tuple[str, ...]:
+    """Which of the ``others`` a voter has listed, however it spells them. What makes no sense is left out."""
+    words = " ".join(f"Bill_{item}" if str(item).isdigit() else str(item)
+                     for item in (said if isinstance(said, list) else [said]))
+    named = LABEL.findall(relabel(words, others))
+    return tuple(label for label in others if label in named)
+
+
 def parse_ballot(reply: str, senator: str, eligible: Sequence[str], own: str | None) -> Ballot:
     """Read a ballot, and enforce the self-voting ban: only the labels in ``eligible`` can be ranked."""
     data = read_json(reply, CHOICES[0])
@@ -404,7 +413,8 @@ def parse_ballot(reply: str, senator: str, eligible: Sequence[str], own: str | N
         reason = ""
     named = [label for label in LABEL.findall(reason) if label in eligible]
     return Ballot(senator, tuple(ranking), challenged=named[0] if named else None, challenge_reason=reason,
-                  dissent_note=note, barred=own)
+                  dissent_note=note, barred=own,
+                  same=_same(data.get(SAME), [label for label in eligible if label != ranking[0]]))
 
 
 @dataclass(frozen=True)

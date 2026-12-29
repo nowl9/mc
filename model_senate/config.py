@@ -90,6 +90,7 @@ class ConstitutionConfig:
     max_seats: int = 12
     quorum: float = 0.60
     supermajority: float = 0.60
+    points_from_ballots: int = 7  # with fewer, only first choices count: in a small vote, points let chance decide
     ballot_reprompts: int = 1  # a ballot that breaks the rules is sent back this many times, then dropped
 
     # Paid seats. Off by default, so that a session on the floor costs nothing.
@@ -172,7 +173,7 @@ class ConstitutionConfig:
         _require(0 <= self.vercel_cap_dollars <= VERCEL_CREDIT, f"vercel_cap_dollars: must be between 0 and "
                                                                 f"{VERCEL_CREDIT:g}, the credit that Vercel gives away")
         for name in ("max_seats", "openrouter_daily_requests", "senator_max_tokens", "leader_max_tokens",
-                     "max_bill_chars", "merit_justices"):
+                     "max_bill_chars", "merit_justices", "points_from_ballots"):
             _require(getattr(self, name) >= 1, f"{name}: must be at least 1")
         for name in ("model_cache_hours", "senator_timeout_seconds", "leader_timeout_seconds"):
             _require(getattr(self, name) > 0, f"{name}: must be above 0")

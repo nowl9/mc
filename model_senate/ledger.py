@@ -5,8 +5,8 @@ every affected score at once, and a score can never drift from the record.
 
 How a ranked ballot counts when a bill is vetoed:
 
-* YEA: the senator ranked the bill first. NAY: it could have ranked the bill and left it off its ballot. A second or
-  third choice is neither.
+* YEA: the senator ranked the bill first, or called it the same answer as its first choice. NAY: it could have named the
+  bill and left it off its ballot. A second or third choice is neither.
 * A senator's own bill is on neither list, because the self-voting ban kept it from ranking that bill.
 * A constitutional challenge counts when it was aimed at the vetoed bill.
 """
@@ -26,9 +26,9 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .config import Quarter, SenateError
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
-# What version 2 added. A ledger of version 1 gets it when it is opened.
+# What version 2 added. A ledger of version 1 gets it when it is opened, and then what version 3 added.
 SINCE_VERSION_1 = """
 ALTER TABLE cached_models ADD COLUMN host TEXT NOT NULL DEFAULT 'openrouter';
 
@@ -47,6 +47,78 @@ CREATE TABLE spending (
     settled     INTEGER NOT NULL
 );
 CREATE INDEX spending_by_time ON spending (host, called_at);
+"""
+
+# Only new tables, and a view with the same columns. A program with version 2 of this package may still have the ledger
+# open, such as the MCP server of an app that has been running for weeks. It goes on as if nothing had happened.
+SINCE_VERSION_2 = """
+CREATE TABLE same_answers (                 -- the bills that a ballot calls the same answer as its first choice
+    bill_id     INTEGER NOT NULL REFERENCES bills (id),
+    senator     TEXT NOT NULL,
+    PRIMARY KEY (bill_id, senator)
+);
+
+CREATE TABLE answers_alone (                -- what one strong model said without the senate
+    session_id  INTEGER PRIMARY KEY REFERENCES sessions (id),
+    leader      TEXT NOT NULL,
+    model       TEXT NOT NULL,
+    answer      TEXT NOT NULL,
+    agrees      INTEGER,                    -- whether it came to the senate's conclusion. NULL if nobody could compare
+    difference  TEXT NOT NULL,
+    preferred   TEXT CHECK (preferred IN ('senate', 'alone'))   -- by the user, where the two differ
+);
+
+CREATE TABLE follow_ups (                   -- questions about a ruling. One leader answers them, without a vote
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id  INTEGER NOT NULL REFERENCES sessions (id),
+    asked_at    TEXT NOT NULL,
+    question    TEXT NOT NULL,
+    leader      TEXT NOT NULL,
+    model       TEXT NOT NULL,
+    answer      TEXT NOT NULL
+);
+CREATE INDEX follow_ups_by_session ON follow_ups (session_id);
+
+-- score = surviving_authored + 2 * vindicated_dissents - 2 * vetoed_authored - 2 * vetoed_yeas
+-- The last term is the penalty for voting YEA on a bill that the Executive vetoed. It is 0 for everyone else.
+-- The Court can also choose a leader's answer. No senator had it on its paper, so it moves nobody's merit. A leader is
+-- told by its name: that of every other model has a slash.
+DROP VIEW IF EXISTS senator_scores;
+CREATE VIEW senator_scores AS
+WITH facts (senator, cast_one, surviving, vindicated, vetoed, yea) AS (
+    SELECT senator, problem = '', 0, 0, 0, 0
+      FROM ballots
+    UNION ALL
+    SELECT author, 0, status = 'signed', 0, status = 'vetoed', 0
+      FROM bills
+     WHERE status IN ('signed', 'vetoed')
+       AND author LIKE '%/%'
+    UNION ALL
+    SELECT ballots.senator,
+           0,
+           0,
+           ballots.challenged_bill IS bills.id
+               OR bills.id NOT IN (first_choice, ifnull(second_choice, 0), ifnull(third_choice, 0),
+                                   ifnull(same_answers.bill_id, 0)),
+           0,
+           bills.id IN (first_choice, ifnull(same_answers.bill_id, 0))
+      FROM ballots
+      JOIN bills ON bills.session_id = ballots.session_id
+      LEFT JOIN same_answers ON same_answers.bill_id = bills.id AND same_answers.senator = ballots.senator
+     WHERE bills.status = 'vetoed'
+       AND bills.author LIKE '%/%'
+       AND ballots.problem = ''
+       AND ballots.barred_bill IS NOT bills.id
+)
+SELECT senator,
+       sum(cast_one)   AS ballots_cast,
+       sum(surviving)  AS surviving_authored,
+       sum(vindicated) AS vindicated_dissents,
+       sum(vetoed)     AS vetoed_authored,
+       sum(yea)        AS vetoed_yeas,
+       sum(surviving) + 2 * sum(vindicated) - 2 * sum(vetoed) - 2 * sum(yea) AS score
+  FROM facts
+ GROUP BY senator;
 """
 
 SCHEMA = """
@@ -89,7 +161,7 @@ CREATE TABLE bills (
     body        TEXT NOT NULL,
     status      TEXT NOT NULL CHECK (status IN ('defeated', 'pending', 'signed', 'vetoed')),
     enacted_at  TEXT,
-    closed_at   TEXT,                       -- when it was signed or vetoed
+    closed_at   TEXT,                       -- when it was signed or vetoed. A recall after that does not change it
     UNIQUE (session_id, label)
 );
 CREATE INDEX bills_by_status ON bills (status);
@@ -121,41 +193,7 @@ CREATE TABLE midterm_history (
     held_at     TEXT NOT NULL,
     swaps       TEXT NOT NULL               -- [{"unseated": ..., "score": ..., "seated": ...}], as JSON
 );
-
--- score = surviving_authored + 2 * vindicated_dissents - 2 * vetoed_authored - 2 * vetoed_yeas
--- The last term is the penalty for voting YEA on a bill that the Executive vetoed. It is 0 for everyone else.
-CREATE VIEW senator_scores AS
-WITH facts (senator, cast_one, surviving, vindicated, vetoed, yea) AS (
-    SELECT senator, problem = '', 0, 0, 0, 0
-      FROM ballots
-    UNION ALL
-    SELECT author, 0, status = 'signed', 0, status = 'vetoed', 0
-      FROM bills
-     WHERE status IN ('signed', 'vetoed')
-    UNION ALL
-    SELECT ballots.senator,
-           0,
-           0,
-           ballots.challenged_bill IS bills.id
-               OR bills.id NOT IN (first_choice, ifnull(second_choice, 0), ifnull(third_choice, 0)),
-           0,
-           bills.id = first_choice
-      FROM ballots
-      JOIN bills ON bills.session_id = ballots.session_id
-     WHERE bills.status = 'vetoed'
-       AND ballots.problem = ''
-       AND ballots.barred_bill IS NOT bills.id
-)
-SELECT senator,
-       sum(cast_one)   AS ballots_cast,
-       sum(surviving)  AS surviving_authored,
-       sum(vindicated) AS vindicated_dissents,
-       sum(vetoed)     AS vetoed_authored,
-       sum(yea)        AS vetoed_yeas,
-       sum(surviving) + 2 * sum(vindicated) - 2 * sum(vetoed) - 2 * sum(yea) AS score
-  FROM facts
- GROUP BY senator;
-""" + SINCE_VERSION_1
+""" + SINCE_VERSION_1 + SINCE_VERSION_2
 
 
 SESSION_IN = "session in process "  # the key of a note in ``meta``
@@ -209,6 +247,7 @@ class Ballot:
     dissent_note: str = ""
     barred: str | None = None  # the senator's own bill
     problem: str = ""  # why the ballot was dropped; empty if it counted
+    same: tuple[str, ...] = ()  # the bills that it calls the same answer as its first choice
 
 
 @dataclass(frozen=True)
@@ -259,6 +298,7 @@ class Veto:
     question: str
     reason: str
     changes: tuple[ScoreChange, ...]
+    recalled: bool = False  # whether the bill had been signed already
 
 
 def stamp(moment: datetime) -> str:
@@ -309,8 +349,8 @@ class Ledger:
                 for statement in _statements(SCHEMA):
                     db.execute(statement)
                 self._set_meta(db, "kind", kind)
-            elif version == 1:
-                for statement in _statements(SINCE_VERSION_1):
+            elif 0 < version < SCHEMA_VERSION:
+                for statement in _statements("".join((SINCE_VERSION_1, SINCE_VERSION_2)[version - 1:])):
                     db.execute(statement)
             elif version != SCHEMA_VERSION:
                 raise LedgerError(f"{self.path} has ledger version {version}; this package reads {SCHEMA_VERSION}")
@@ -567,6 +607,8 @@ class Ledger:
                     (session, ballot.senator, ids[first], ids[second], ids[third], ballot.challenged is not None,
                      ids[ballot.challenged], ballot.challenge_reason, ballot.dissent_note, ids[ballot.barred],
                      ballot.problem))
+                db.executemany("INSERT INTO same_answers VALUES (?, ?)",
+                               [(ids[label], ballot.senator) for label in ballot.same])
         return ids[record.enacted]
 
     def has_sat(self) -> bool:
@@ -622,12 +664,14 @@ class Ledger:
                     "recusals": record.get("recusals", []), "docket": record.get("docket"),
                     "framed_by": record.get("framed_by"),
                     "written_by": (record.get("written_by") or {}).get("model"),
-                    "floor_vote": [{"author": author[label], "first_choices": tally["first_choices"][label],
+                    "floor_vote": [{"author": author[label], "votes": tally.get("votes", tally["first_choices"])[label],
+                                    "first_choices": tally["first_choices"][label],
                                     "points": tally["points"][label]} for label in tally["order"]]}
 
         return [told(row) for row in self._rows(
             "SELECT sessions.id, convened_at, question, speaker, decided_by, ruling, dissent, record, "
-            "bills.id AS bill_id, author, status, reason AS veto_reason FROM sessions "
+            "bills.id AS bill_id, author, reason AS veto_reason, "
+            "CASE WHEN vetoed_at > closed_at THEN 'recalled' ELSE status END AS status FROM sessions "
             "LEFT JOIN bills ON bills.session_id = sessions.id AND status <> 'defeated' "
             "LEFT JOIN vetoes ON vetoes.bill_id = bills.id "
             "WHERE sessions.id IN (SELECT id FROM sessions ORDER BY id DESC LIMIT ?) OR (? AND status = 'pending') "
@@ -642,12 +686,14 @@ class Ledger:
     # ---------------------------------------------------------------- the Executive
 
     def pocket_sign(self, now: datetime, window: timedelta, *, new_query: bool = False) -> list[int]:
-        """Sign every pending bill whose veto window has closed, or every pending bill when a new query arrives."""
+        """Sign every pending bill whose veto window has closed, or every pending bill when a new query arrives. The
+        window closes at its time, even if nobody looks at the ledger for weeks."""
         with self._transaction() as db:
-            due = [row["id"] for row in db.execute("SELECT id, enacted_at FROM bills WHERE status = 'pending'")
-                   if new_query or datetime.fromisoformat(row["enacted_at"]) + window <= now]
+            ends = {row["id"]: datetime.fromisoformat(row["enacted_at"]) + window
+                    for row in db.execute("SELECT id, enacted_at FROM bills WHERE status = 'pending'")}
+            due = [bill_id for bill_id, end in ends.items() if new_query or end <= now]
             db.executemany("UPDATE bills SET status = 'signed', closed_at = ? WHERE id = ?",
-                           [(stamp(now), bill_id) for bill_id in due])
+                           [(stamp(min(now, ends[bill_id])), bill_id) for bill_id in due])
         return due
 
     def pending_bills(self) -> list[dict[str, Any]]:
@@ -655,10 +701,10 @@ class Ledger:
                           "JOIN sessions ON sessions.id = session_id WHERE status = 'pending' ORDER BY bills.id")
         return [{**row, "enacted_at": datetime.fromisoformat(row["enacted_at"])} for row in rows]
 
-    def veto(self, bill_id: int, reason: str, now: datetime) -> Veto:
-        """Veto a pending bill and return every score that moved."""
+    def veto(self, bill_id: int, reason: str, now: datetime, *, late: bool = False) -> Veto:
+        """Veto a pending bill, or with ``late`` also recall a signed one, and return every score that moved."""
         if not reason:
-            raise LedgerError("a veto needs a reason")
+            raise LedgerError(f"a {'recall' if late else 'veto'} needs a reason")
         with self._transaction() as db:
             bill = db.execute("SELECT bills.*, question FROM bills JOIN sessions ON sessions.id = session_id "
                               "WHERE bills.id = ?", (bill_id,)).fetchone()
@@ -666,10 +712,13 @@ class Ledger:
                 raise LedgerError(f"there is no bill {bill_id}")
             if bill["status"] == "defeated":
                 raise LedgerError(f"bill {bill_id} was defeated on the floor, so there is nothing to veto")
-            if bill["status"] != "pending":
-                raise LedgerError(f"bill {bill_id} was already {bill['status']} at {bill['closed_at']}")
+            signed = bill["status"] == "signed"
+            if bill["status"] != "pending" and not (signed and late):
+                raise LedgerError(f"bill {bill_id} was already {bill['status']} at {bill['closed_at']}"
+                                  + (". If it has turned out wrong, you can still recall it" if signed else ""))
             before = self.scores()
-            db.execute("UPDATE bills SET status = 'vetoed', closed_at = ? WHERE id = ?", (stamp(now), bill_id))
+            db.execute("UPDATE bills SET status = 'vetoed', closed_at = ? WHERE id = ?",
+                       (bill["closed_at"] if signed else stamp(now), bill_id))
             db.execute("INSERT INTO vetoes VALUES (?, ?, ?)", (bill_id, reason, stamp(now)))
             changes = []
             for senator, after in sorted(self.scores().items()):
@@ -680,7 +729,7 @@ class Ledger:
                            if getattr(after, name) > getattr(old, name)]
                 if reasons:
                     changes.append(ScoreChange(senator, old.score, after.score, tuple(reasons)))
-        return Veto(bill_id, bill["author"], bill["question"], reason, tuple(changes))
+        return Veto(bill_id, bill["author"], bill["question"], reason, tuple(changes), signed)
 
     def scores(self) -> dict[str, Score]:
         """Merit by senator. One that has neither voted nor recused itself yet is absent: its score is 0. A recusal

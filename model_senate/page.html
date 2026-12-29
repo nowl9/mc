@@ -447,7 +447,7 @@ const moving = ({notebook}) => el('div', null,
   el('p', {class: 'small dim'}, 'Without the first step, the senate starts anew there. What you do in Colab does not come back here by itself.'));
 
 /* ---- rulings, and the desk of the Executive */
-const STATUS = {pending: 'Waits for you', signed: 'Signed', vetoed: 'Vetoed', unrecorded: 'Not on record', null: 'No ruling'};
+const STATUS = {pending: 'Waits for you', signed: 'Signed', vetoed: 'Vetoed', recalled: 'Turned out wrong', unrecorded: 'Not on record', null: 'No ruling'};
 const veto = (bill, title) => {
   const mine = (view.demo ? 'demo ' : '') + bill.bill_id, draft = drafts[mine], reason = el('input', {placeholder: 'Why? It stays on record.', 'aria-label': 'Your reason', 'data-draft': 'yes',
     value: draft, oninput: () => { drafts[mine] = reason.value; }});
@@ -490,15 +490,15 @@ const reader = () => {
   if (whole) whole.hidden = !whole.open && title.scrollHeight <= title.clientHeight + 2;  // the title shows it all
 };
 const page = ruling => {
-  const votes = [...ruling.votes].sort((one, two) => two.points - one.points), most = Math.max(1, ...votes.map(seat => seat.points));
+  const votes = [...ruling.votes].sort((one, two) => two.won - one.won || two.votes - one.votes || two.points - one.points), most = Math.max(1, ...votes.map(seat => seat.votes));
   const [opener, form] = ruling.veto_until ? veto(ruling, 'Veto this ruling') : [];
   const asides = [
     ruling.decision && el('div', null, el('h3', null, 'How it was decided'), el('p', {class: 'small'}, ruling.decision),
       ruling.framed_by && el('details', {class: 'small', style: 'margin-top:8px'}, el('summary', null, 'The question as the senate got it'), el('p', {style: 'white-space:pre-wrap;margin-top:6px'}, lines(ruling.docket.question)),
         el('p', {class: 'dim', style: 'margin-top:8px'}, `Worded by ${ruling.framed_by.leader} (${ruling.framed_by.model}).${ruling.docket.own_words ? ' The senators saw your own words, too, because a leader recused itself.' : ''} The answers were judged on:`), el('ul', {style: 'padding-left:1.2em'}, ruling.docket.criteria.map(each => el('li', null, each))))),
-    votes.length > 1 && el('div', null, el('h3', null, 'The floor vote'), el('p', {class: 'small dim'}, 'Points: 3 for a first choice, 2 for a second, 1 for a third'),
-      el('div', {class: 'votes'}, votes.map(seat => [el('span', null, (seat.won ? '★ ' : '') + seat.name), ' ', el('b', null, seat.points),
-        el('div', {class: 'track' + (seat.won ? ' won' : ''), title: `${seat.name}: ${count(seat.points, 'point', 'points')}, ${count(seat.first_choices, 'first choice', 'first choices')}`}, el('i', {style: `width:${100 * seat.points / most}%`}))]))),
+    votes.length > 1 && el('div', null, el('h3', null, 'The floor vote'), el('p', {class: 'small dim'}, 'A vote also counts for answers that the voter calls the same'),
+      el('div', {class: 'votes'}, votes.map(seat => [el('span', null, (seat.won ? '★ ' : '') + seat.name), ' ', el('b', null, seat.votes),
+        el('div', {class: 'track' + (seat.won ? ' won' : ''), title: `${seat.name}: ${count(seat.votes, 'vote', 'votes')}, ${count(seat.first_choices, 'first choice', 'first choices')}, ${count(seat.points, 'point', 'points')}`}, el('i', {style: `width:${100 * seat.votes / most}%`}))]))),
     ruling.recusals && ruling.recusals.length > 0 && el('div', null, el('h3', null, 'Who recused itself'),
       el('ul', {class: 'small', style: 'padding-left:1.2em'}, ruling.recusals.map(each => el('li', null, el('b', null, each.name), ` from ${each.from}: `, linked(each.why))))),
     ruling.midterms && el('div', null, el('h3', null, 'Midterms before this session'), el('p', {class: 'small'}, lines(ruling.midterms))),
@@ -513,7 +513,7 @@ const page = ruling => {
     el('div', {class: asides.length ? 'columns' : 'block'},
       el('div', null, ruling.ruling ? text(ruling.ruling) : el('p', null, 'The senate gave no ruling.'),
         ruling.dissent && el('div', {class: 'dissent'}, el('h3', {style: 'margin-bottom:6px'}, 'Minority dissent'), text(ruling.dissent)),
-        ruling.veto_reason && el('p', null, el('b', null, 'You vetoed it: '), ruling.veto_reason),
+        ruling.veto_reason && el('p', null, el('b', null, ruling.status === 'recalled' ? 'It turned out wrong: ' : 'You vetoed it: '), ruling.veto_reason),
         opener && el('div', {class: 'veto'}, opener, form)),
       asides.length > 0 && el('div', null, asides)));
 };
@@ -538,7 +538,7 @@ const chamber = () => {
   };
   const senators = (session ? session.seats : view.senate ? view.senate.seats : []).map(seat => ({...seat, key: seat.id, chamber: 'senate', kind: 'senator', stage,
     look: seat.won ? 'won' : !stage ? '' : over ? (seat.bill || seat.ranking.length ? '' : 'silent') : stage === 'docket' ? 'waiting' : {done: '', replaced: 'recused'}[seat.state] ?? seat.state,
-    line: seat.points !== null && seat.points !== undefined ? count(seat.points, 'point', 'points')
+    line: seat.votes !== null && seat.votes !== undefined ? count(seat.votes, 'vote', 'votes')
       : over ? (seat.ranking.length ? 'voted' : seat.state === 'recused' ? 'recused' : seat.bill ? 'answered' : 'no answer')
       : stage ? DOING[stage][seat.state] || 'waits' : seat.free ? 'free at ' + seat.host : seat.host + ' credit'}));
   const sits = session && session.court;
@@ -561,7 +561,7 @@ const chamber = () => {
   $('way').replaceChildren(...STAGES.map(([name, title], place) => over && (name === 'court' && !sits || name === 'vote' && !voted) ? null
     : el('li', {class: name === 'ruling' && end && !end.ruling ? '' : stage === 'done' || place < here ? 'past' : place === here ? 'here' : ''}, name === 'ruling' && end
       ? el('a', {href: '#ms-reader', onclick: event => { event.preventDefault(); read(undefined); }}, end.ruling ? 'Read the ruling' : 'Why no ruling') : title)).filter(Boolean));
-  $('court-text').textContent = sits ? `${sits.why} It chooses between ${sits.reviewed.join(' and ')}.` + (sits.recused.length ? ` Recused as authors: ${sits.recused.join(', ')}.` : '')
+  $('court-text').textContent = sits ? `Sits because ${sits.why}. It chooses between ${sits.reviewed.join(' and ')}.` + (sits.recused.length ? ` Recused as authors: ${sits.recused.join(', ')}.` : '')
     : over ? senators.some(seat => seat.won) ? 'Not needed this time. One answer won the floor, and nobody challenged it.' : 'There was nothing to decide.'
     : !rules.supermajority ? ''  // they cannot be read, and a message says so
     : `Convenes if no answer wins ${Math.round(100 * rules.supermajority)}% of the vote, or if a senator finds an error in one. The ${rules.merit_justices === 1 ? 'senator' : word(rules.merit_justices) + ' senators'} with the most merit then ${able.length ? 'join' : 'decide'}${rules.merit_justices === 1 ? 's' : ''}${able.length ? ' ' + able.join(' and ') : ''}.`;

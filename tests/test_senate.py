@@ -51,7 +51,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from model_senate import cli, colab, dryrun, mcp_server, page, prompts, providers, whip  # noqa: E402
-from model_senate.chamber import Chamber, Duty, Outcome, Recusal, anonymise, count_votes  # noqa: E402
+from model_senate.chamber import (  # noqa: E402
+    Chamber, Court, Duty, Outcome, Recusal, anonymise, count_votes, describe)
 from model_senate.config import (  # noqa: E402
     LEADERS, ConfigError, ConstitutionConfig, SenateError, from_dict, load_constitution, resolve_db_path)
 from model_senate.hosts import Floor, Nvidia, Vercel  # noqa: E402
@@ -59,7 +60,7 @@ from model_senate.ledger import Ballot, Bill, Ledger, LedgerError, Score, Seat, 
 from model_senate.providers import (  # noqa: E402
     ChatGPT, Claude, ClaudeAPI, ClaudeCode, Gemini, Leader, OpenRouter, ProviderError, Reply)
 from model_senate.replies import (  # noqa: E402
-    BALLOT_KEYS, Docket, Malformed, about_refusals, heed, parse_ballot, parse_docket, parse_opinion, read_json,
+    BALLOT_KEYS, Docket, Malformed, Opinion, about_refusals, heed, parse_ballot, parse_docket, parse_opinion, read_json,
     split_ruling)
 from model_senate.scout import Ranking, Scout, Standing, read  # noqa: E402
 from model_senate.whip import Bench, ModelCard, Pacer, Roster, Whip, WhipError, elect, rank, screen  # noqa: E402
@@ -164,6 +165,7 @@ class Senate:
         self.votes: dict[str, list[str]] = {}  # voter -> a ranking for each attempt, such as "alpha bravo"
         self.challenges: dict[str, str] = {}  # challenger -> reason, in which "{alpha}" is the label of alpha's bill
         self.notes: dict[str, str] = {}  # voter -> dissent note
+        self.agreed = ""  # the families whose bills come to the same conclusion, as everybody notices
         self.opinions: dict[str, str] = {}  # justice -> the family whose bill it votes for
         self.raw: dict[tuple[str, str], list[str]] = {}  # (who, stage) -> replies that are used up first
         self.down: dict = {}  # who, or (who, stage) -> what the call fails with; a list is used up
@@ -227,8 +229,10 @@ class Senate:
         usual = " ".join([name for name in self.favourites if name in labels and name != call.who][:3])
         attempts = self.votes.get(call.who, [usual])
         ranking = attempts[min("previous reply was rejected" in call.user, len(attempts) - 1)].split()
+        twins = [name for name in self.agreed.split() if name in labels and ranking[0] in self.agreed.split()]
         return ballot_json(*(labels[name] for name in ranking), note=self.notes.get(call.who, "").format(**labels),
-                           reason=self.challenges.get(call.who, "").format(**labels))
+                           reason=self.challenges.get(call.who, "").format(**labels),
+                           same_answer=[labels[name] for name in twins])
 
     def review(self, call: Call) -> str:
         labels = self.labels(call)
@@ -3194,12 +3198,13 @@ def test_every_model_is_told_the_date_where_the_asker_is(make):
 def test_a_model_gives_its_reasons_before_it_decides():
     """In a JSON reply, a verdict that comes first is a guess, and the reasons defend it."""
     assert [*read_json(prompts.VOTE, "1st_choice")] == [
-        "dissent_note", "challenge_reason", "constitutional_challenge", "1st_choice", "2nd_choice", "3rd_choice"]
+        "dissent_note", "challenge_reason", "constitutional_challenge", "1st_choice", "2nd_choice", "3rd_choice",
+        "same_answer"]
     assert [*read_json(prompts.REVIEW, "vote")] == ["opinion", "vote"]
 
 
 def test_the_forms_in_the_prompts_are_what_the_parsers_accept():
-    assert set(read_json(prompts.VOTE, "1st_choice")) == set(BALLOT_KEYS)
+    assert set(read_json(prompts.VOTE, "1st_choice")) == {*BALLOT_KEYS, "same_answer"}
     assert parse_ballot(prompts.VOTE, "voter", ["Bill_X", "Bill_Y"], None).ranking == ("Bill_X", "Bill_Y")
     assert len(parse_docket(prompts.FRAME).criteria) == 2
     assert parse_opinion(prompts.REVIEW, "justice", ["Bill_X"]).vote == "Bill_X"
@@ -3248,7 +3253,7 @@ charlie/charlie-120b:free voted
 delta/delta-120b:free is asked again: there is no valid JSON object in the reply
 delta/delta-120b:free's ballot was dropped: there is no valid JSON object in the reply
 echo/echo-120b:free voted
-The Supreme Court convenes. A senator raised a constitutional challenge.
+The Supreme Court convenes, because a senator challenged an answer
 alpha/alpha-120b:free is recused: its own bill is before the Court
 delta/delta-120b:free is recused: its own bill is before the Court
 charlie/charlie-120b:free filed an opinion
@@ -3594,15 +3599,43 @@ def test_a_senator_that_insists_on_itself_loses_its_ballot(make):
     dropped = next(ballot for ballot in outcome.ballots if family(ballot.senator) == "alpha")
     assert dropped.ranking == () and dropped.problem.startswith("1st_choice is the voter's own bill")
     assert any("alpha/alpha-120b:free's ballot was dropped" in warning for warning in outcome.warnings)
-    assert outcome.summary()["floor_vote"][0] == {"author": model("alpha"), "first_choices": 6, "points": 18}
+    assert outcome.summary()["floor_vote"][0] == {
+        "author": model("alpha"), "votes": 6, "first_choices": 6, "points": 18}
+
+
+@cases("said, same", {
+    "a list": (["Bill_3", "Bill_4"], ("Bill_3", "Bill_4")),
+    "one label": ("Bill_4", ("Bill_4",)),
+    "in words": ("Bill 3 and Bill_4 say the same", ("Bill_3", "Bill_4")),
+    "only the numbers": ([4, "3"], ("Bill_3", "Bill_4")),
+    "with marks": (["**Bill_3**", "Bill_3 [1a2b3c4d]"], ("Bill_3",)),
+    "its first choice, too": (["Bill_1", "Bill_3"], ("Bill_3",)),
+    "its own bill": (["Bill_2", "Bill_3"], ("Bill_3",)),
+    "a bill that does not exist": (["Bill_9"], ()),
+    "an empty list": ([], ()), "nothing": (None, ()), "a word": ("none", ()), "an object": ({"Bill_x": 1}, ()),
+    "a list of nonsense": ([None, {}, ["Bill"], True], ()),
+})
+def test_what_a_voter_says_about_equal_answers(said, same):
+    """Whatever it is, it never costs the vote."""
+    ballot = parse_ballot(ballot_json("Bill_1", same_answer=said), "voter", ["Bill_1", "Bill_3", "Bill_4"], "Bill_2")
+    assert ballot == Ballot("voter", ("Bill_1",), barred="Bill_2", same=same)
+
+
+def test_a_ballot_need_not_say_anything_about_equal_answers():
+    assert parse_ballot(ballot_json("Bill_1"), "voter", ["Bill_1", "Bill_3"], None).same == ()
 
 
 # ------------------------------------------------------------------------------------------ the count
 
 
-def tally(*rankings: str, labels: str = "ABCDEFG", supermajority: float = 0.6):
-    return count_votes(labels, [Ballot(str(number), tuple(ranking)) for number, ranking in enumerate(rankings)],
-                       supermajority)
+def tally(*votes: str, labels: str = "ABCDEFG", supermajority: float = 0.6, points_from: int = 1):
+    """The count of such ballots as "aBC=DE": the author of A ranks B before C, and says that D and E come to the same
+    conclusion as B."""
+    def ballot(number: int, vote: str) -> Ballot:
+        own, ranking, same = re.fullmatch("([a-z]?)([A-Z]+)(?:=([A-Z]*))?", vote).groups()
+        return Ballot(str(number), tuple(ranking), barred=own.upper() or None, same=tuple(same or ""))
+
+    return count_votes(labels, [ballot(*vote) for vote in enumerate(votes)], supermajority, points_from)
 
 
 @cases("rankings, winner", {
@@ -3630,11 +3663,114 @@ def test_the_count():
     result = tally("ABC", "ACB", "BCD", "CBA")
     assert result.points == {"A": 7, "B": 8, "C": 8, "D": 1, "E": 0, "F": 0, "G": 0}
     assert result.first_choices == {"A": 2, "B": 1, "C": 1, "D": 0, "E": 0, "F": 0, "G": 0}
-    assert result.order == tuple("BCADEFG") and result.winner is None
+    assert result.order == tuple("ABCDEFG") and result.winner is None, "the most votes, and then the most points"
     assert tally("AB", "AB", "AB", "BC", "BC").order[:2] == ("A", "B"), "the winner leads, whatever its points"
     assert tally("A", "A", "B", supermajority=0.7).winner is None
-    dropped = count_votes("AB", [Ballot("1", ("A",)), Ballot("2", problem="voted for itself")], 0.6)
+    dropped = count_votes("AB", [Ballot("1", ("A",)), Ballot("2", problem="voted for itself")], 0.6, 1)
     assert (dropped.ballots, dropped.winner) == (1, "A")
+
+
+@cases("votes, winner", {
+    "all five say the same": (["aB=CDE", "bA=CDE", "cA=BDE", "dA=BCE", "eA=BCD"], "A"),
+    "all five say the same, and nobody votes alike": (["aB=CDE", "bC=ADE", "cD=ABE", "dE=ABC", "eA=BCD"], "A"),
+    "nobody notices it": (["aB", "bC", "cD", "dE", "eA"], None),
+    "one voter alone says so": (["aB=C", "bA", "cA", "dC", "eC"], None),
+    "two say so, and nobody else is asked about it": (["aD", "bA=B", "cA", "dB=A", "eB=A"], "A"),
+    "two say so, and two deny it": (["aB=C", "dB=C", "eC", "fC"], None),
+    "two say so, and one denies it": (["aB=C", "dB=C", "eC"], "B"),
+    "three against two": (["aB=C", "bA=C", "cA=B", "dE", "eD"], None),
+    "four against one": (["aB=CD", "bA=CD", "cA=BD", "dA=BC", "eA"], "A"),
+    "a chain is no circle": (["dA=B", "eA=B", "aB=C", "dB=C", "cE", "bC", "dF", "aF"], None),
+    "one bill has the votes itself": (["AB", "AB", "AB", "BA=A", "BA=A"], "A"),
+})
+def test_answers_with_the_same_conclusion_count_together(votes, winner):
+    assert tally(*votes, points_from=99).winner == winner
+
+
+def test_no_ballot_counts_for_its_authors_own_bill_through_another_one():
+    result = tally("aB=C", "bA=C", "cA=B", "dA=BC", "eD", points_from=99)
+    assert result.votes == {"A": 3, "B": 3, "C": 3, "D": 1, "E": 0, "F": 0, "G": 0}
+    assert (result.first_choices["B"], result.winner) == (1, "A"), "the one with the most first choices"
+
+
+@cases("ballots, winner", {"six": (6, None), "seven": (7, "A")})
+def test_points_let_chance_decide_a_small_vote(ballots, winner):
+    votes = ["AB", "AB", "AC", "BA", "CA", "DA", "EA"][:ballots]
+    assert tally(*votes).winner == "A" and tally(*votes, points_from=7).winner == winner
+
+
+
+@cases("votes, winner", {
+    "all five say the same": (["aB=CDE", "bA=CDE", "cA=BDE", "dA=BCE", "eA=BCD"], "A"),
+    "all five say the same, and nobody votes alike": (["aB=CDE", "bC=ADE", "cD=ABE", "dE=ABC", "eA=BCD"], "A"),
+    "nobody says so": (["aB", "bC", "cD", "dE", "eA"], None),
+    "one says so, and two deny it": (["aB=C", "bA", "cA", "dC", "eC"], None),
+    "one calls everything the same": (["aB=CDE", "bA", "cA", "dE", "eD"], None),
+    "one does not say so": (["bA=C", "dA=C", "eC", "aE", "cE"], "C"),  # its vote does not count for A
+    "three against two": (["aB=C", "bA=C", "cA=B", "dE", "eD"], None),
+    "what lies between two others, though nobody ranks it": (["aB=E", "bA=E", "cA=E", "dB=E", "eC", "fD"], "E"),
+    "the one with the most first choices": (["aC=B", "bC", "cB", "dB=C", "eB=C"], "B"),
+})
+def test_a_vote_counts_for_every_answer_that_the_voter_calls_the_same(votes, winner):
+    assert tally(*votes, points_from=99).winner == winner
+
+
+@cases("votes, alike", {
+    "all agree": (["bA=C", "cA=B", "dA=BC"], "BC"), "most agree": (["bA=C", "dA=C", "eA"], "C"),
+    "half of them": (["bA=C", "dA"], ""), "nobody says so": (["bA", "dA", "eC"], ""),
+    "its author cannot tell": (["cA", "cA", "dA=C"], "C"),
+    "those who prefer the other one can": (["bA=C", "dA=C", "eC", "fC"], ""),
+    "and may agree": (["bA", "dC=A", "eC=A"], "C"),
+    "so can those who prefer a third one": (["bA", "cD=AB", "eD=AB", "fD=A"], "BD"),
+})
+def test_which_answers_come_to_the_same_conclusion(votes, alike):
+    result = tally(*votes).alike
+    assert "".join(result["A"]) == alike and all("A" in result[other] for other in alike)
+
+
+@cases("rules, decided_by", {"by default": ({}, "court"), "if wanted": ({"points_from_ballots": 6}, "floor")})
+def test_second_choices_do_not_pass_an_answer_in_a_small_senate(make, rules, decided_by):
+    senate = make(seats=6, **rules)
+    senate.votes = {"alpha": ["bravo"], "bravo": ["alpha"], "charlie": ["alpha"], "delta": ["bravo alpha"],
+                    "echo": ["charlie alpha"], "foxtrot": ["delta alpha"]}
+    outcome = senate.ask()
+    assert outcome.decided_by == decided_by and max(outcome.tally.points.values()) == 12, "of 18"
+
+
+FIVE = ["bA", "cA", "dA", "eA", "fA", "gB", "aB"]
+
+
+@cases("votes, opinions, told", {
+    "first choices": (FIVE, None, "5 of the 6 other senators voted for this answer, and nobody challenged it."),
+    "all who could": (FIVE[:5] + ["gA", "aB"], None, (
+        "All 6 other senators voted for this answer, and nobody challenged it.")),
+    "a senate of three": (["bA", "cA", "aB"], None, (
+        "Both other senators voted for this answer, and nobody challenged it.")),
+    "equal answers": (["bA=C", "cA", "dA=C", "eC=A", "fC=A", "gB", "aB"], None, (
+        "5 of the 6 other senators voted for this conclusion, and nobody challenged it. At least 2 of the 7 answers "
+        "came to this conclusion on their own.")),
+    "points": (["bAC", "cAB", "dAB", "aBC", "eBA", "fCA", "gDA"], None, (
+        "3 of the 6 other senators voted for this answer. With the second and third choices, it has 15 of 21 points, "
+        "more than any other, and nobody challenged it.")),
+    "all justices": (FIVE, "AAAAA", "The Supreme Court chose this answer by 5 to 0. The Court sat because WHY."),
+    "a tie": (FIVE, "ABAB", (
+        "The Supreme Court split 2 to 2, so the answer that led the vote stands. The Court sat because WHY.")),
+    "no justice": (FIVE, "", (
+        "No justice could sit, so the answer that led the vote stands, unreviewed. The Court had to decide because "
+        "WHY.")),
+})
+def test_what_a_person_reads_about_how_an_answer_was_chosen(votes, opinions, told):
+    counted = tally(*votes, points_from=7)
+    court = None if opinions is None else Court(("WHY",), counted.order[:2], (), tuple(
+        Opinion(str(number), label, "") for number, label in enumerate(opinions)))
+    decided_by = "floor" if court is None else "court" if opinions else "plurality"
+    assert describe(decided_by, "A", counted, court, len(votes)) == told
+
+
+@cases("present, told", {"all": (7, ""), "but one": (8, " 1 senator did not vote."),
+                         "but five": (12, " 5 senators did not vote.")})
+def test_a_vote_does_not_hide_who_took_no_part_in_it(present, told):
+    assert describe("floor", "A", tally(*FIVE), None, present).endswith(f"nobody challenged it.{told}")
 
 
 # ------------------------------------------------------------------------------------------ adjudication
@@ -3648,7 +3784,7 @@ def test_the_floor_passes_a_bill_with_a_supermajority(make):
     assert outcome.decided_by == "floor" and family(outcome.author) == "alpha" and outcome.court is None
     assert senate.asked("review") == []
     assert outcome.ruling.startswith("[chatgpt] Plan A.") and outcome.dissent == "[chatgpt] NOTE ONE NOTE TWO"
-    assert outcome.decision.startswith("The floor passed the bill with 5 of 7 first choices")
+    assert outcome.decision == "5 of the 6 other senators voted for this answer, and nobody challenged it."
 
 
 def test_no_dissent_is_said_plainly(make):
@@ -3660,7 +3796,7 @@ def test_the_court_convenes_without_a_supermajority(make):
     senate.votes = {name: ["alpha"] for name in FAMILIES} | {name: ["bravo"] for name in ("alpha", "delta", "echo")}
     outcome = senate.ask()
     assert outcome.tally.first_choices[outcome.court.reviewed[0]] == 4
-    assert outcome.decided_by == "court" and outcome.court.why == ("No bill won a supermajority of 60%.",)
+    assert outcome.decided_by == "court" and outcome.court.why == ("no answer won 60% of the vote",)
 
 
 def test_one_challenge_convenes_the_court_despite_a_supermajority(make):
@@ -3669,7 +3805,7 @@ def test_one_challenge_convenes_the_court_despite_a_supermajority(make):
     outcome = senate.ask()
     assert outcome.tally.winner == outcome.enacted and outcome.tally.first_choices[outcome.enacted] == 6
     assert outcome.decided_by == "court"
-    assert outcome.court.why == ("A senator raised a constitutional challenge.",)
+    assert outcome.court.why == ("a senator challenged an answer",)
 
 
 @pytest.mark.parametrize("reason", ["", "n/a", "None.", "-", "Not applicable", "Bill_1", "Bill 2: n/a"], ids=repr)
@@ -3709,7 +3845,7 @@ def test_every_justice_reads_the_top_two_bills_and_every_challenge(make):
     outcome = senate.ask()
     files = [[(name, body) for name, _, body in FENCED.findall(call.user)]
              for call in senate.calls if call.stage == "review"]
-    assert outcome.court.why == ("3 senators raised a constitutional challenge.",)
+    assert outcome.court.why == ("3 senators challenged an answer",)
     label = {family(bill.author): bill.label for bill in outcome.bills}
     assert label["bravo"] < label["alpha"], "the leading bill has the higher label, and the order does not tell it"
     one, other = [label["bravo"], label["alpha"]], [label["alpha"], label["bravo"]]
@@ -3720,6 +3856,23 @@ def test_every_justice_reads_the_top_two_bills_and_every_challenge(make):
             (f"Challenge to {label['alpha']}", f"{label['alpha']}: REASON ONE"),
             (f"Challenge to {label['alpha']}", f"{label['alpha']}: REASON TWO"),
             (f"Challenge to {label['charlie']}, which is not under review", f"{label['charlie']}: REASON THREE")])
+
+
+def test_the_court_does_not_choose_between_two_answers_that_say_the_same(make):
+    senate = make(seats=5)
+    senate.agreed = "alpha bravo charlie"
+    senate.votes = {name: ["alpha"] for name in FAMILIES} | {"alpha": ["bravo"], "echo": ["delta"]}
+    senate.challenges["echo"] = "{alpha}: its total is wrong"
+    outcome = senate.ask()
+    author = {bill.label: family(bill.author) for bill in outcome.bills}
+    assert [author[label] for label in outcome.tally.order[:2]] == ["alpha", "bravo"], "the two with the most votes"
+    assert [author[label] for label in outcome.court.reviewed] == ["alpha", "delta"]
+    assert outcome.decision.endswith("At least 3 of the 5 answers came to this conclusion on their own.")
+
+    senate.agreed = "alpha bravo charlie delta echo"
+    outcome = senate.ask()
+    assert outcome.court.reviewed == outcome.tally.order[:2], "if all say the same, the second one gets its chance"
+    assert outcome.decision.endswith("All 5 answers came to this conclusion on their own.")
 
 
 MERIT = {name: 14 - 2 * place for place, name in enumerate(FAMILIES[:7])}  # alpha 14 ... golf 2
@@ -3805,7 +3958,7 @@ def test_the_courts_majority_decides_and_its_minority_dissents(make):
     senate.opinions = {"charlie": "bravo", "delta": "bravo", "echo": "alpha", "claude": "bravo", "gemini": "alpha"}
     outcome = senate.ask()
     assert family(outcome.author) == "bravo" and outcome.ruling.startswith("[chatgpt] Plan B.")
-    assert outcome.decision.startswith("The Supreme Court chose the bill by 3 to 2")
+    assert outcome.decision.startswith("The Supreme Court chose this answer by 3 to 2")
     for name, text in (("charlie", outcome.ruling), ("claude", outcome.ruling), ("echo", outcome.dissent),
                        ("gemini", outcome.dissent), ("golf", "OPINION OF golf")):
         assert f"OPINION OF {name}" in text
@@ -3826,6 +3979,28 @@ def test_a_justice_can_only_choose_a_bill_under_review(make):
     for opinion in ('" "', "null", '["x"]'):
         with pytest.raises(Malformed, match="must give your reasons"):
             parse_opinion(f'{{"vote": "Bill_5", "opinion": {opinion}}}', "justice", ("Bill_5", "Bill_2"))
+
+
+def test_a_challenge_to_an_equal_answer_concerns_the_one_under_review_too(make):
+    senate = make()
+    senate.agreed = "alpha bravo charlie"
+    senate.challenges = {"golf": "{charlie}: 6 x 2 is 12, not 10", "foxtrot": "{echo}: it has no date"}
+    outcome = senate.ask()
+    label = {family(bill.author): bill.label for bill in outcome.bills}
+    assert outcome.court.reviewed == (label["alpha"], label["delta"])
+    for file in {call.user for call in senate.calls if call.stage == "review"}:
+        assert [name for name, _, _ in FENCED.findall(file)][2:] == [
+            f"Challenge to {label['echo']}, which is not under review",
+            f"Challenge to {label['charlie']}, which comes to the same conclusion as {label['alpha']}"]
+
+
+def test_a_court_without_a_choice_does_not_boast_of_its_votes(make):
+    senate = make()
+    senate.down = {name: RATE_LIMITED for name in FAMILIES if name != "golf"}
+    outcome = senate.ask()
+    assert outcome.decided_by == "court" and len(outcome.court.opinions) == 2
+    assert outcome.decision == ("The Supreme Court could only review this answer, because there was no other. The "
+                                "Court sat because only 1 of 7 senators answered.")
 
 
 def test_a_split_court_leaves_the_floors_leader(make):
@@ -3856,7 +4031,7 @@ def test_without_any_justice_the_floors_leader_stands_unreviewed(make):
     senate.missing = {"claude": "no key", "gemini": "not signed in"}
     outcome = senate.ask()
     assert outcome.decided_by == "plurality" and family(outcome.author) == "alpha"
-    assert "so the bill that led on the floor stands, unreviewed" in outcome.decision
+    assert "so the answer that led the vote stands, unreviewed" in outcome.decision
     assert outcome.decision in outcome.warnings
 
 
@@ -3868,7 +4043,7 @@ def test_a_bill_that_nobody_voted_on_does_not_pass_for_a_favourite(make):
     senate.missing = {"claude": "no key", "gemini": "not signed in"}
     outcome = senate.ask()
     assert outcome.decided_by == "plurality" and family(outcome.author) == "charlie"
-    assert "so the bill whose author has the most merit stands, unreviewed" in outcome.decision
+    assert "so the answer whose author has the most merit stands, unreviewed" in outcome.decision
 
 
 def test_a_bill_without_a_rival_does_not_pass_for_a_favourite_either(make):
@@ -3878,7 +4053,8 @@ def test_a_bill_without_a_rival_does_not_pass_for_a_favourite_either(make):
     senate.down["golf", "review"] = RATE_LIMITED
     outcome = senate.ask()
     assert outcome.decided_by == "plurality" and family(outcome.author) == "golf"
-    assert "so the only bill stands, unreviewed. There was no quorum: 1 of 7 seats filed a bill" in outcome.decision
+    assert outcome.decision == ("No justice could sit, so the only answer stands, unreviewed. The Court had to decide "
+                                "because only 1 of 7 senators answered.")
 
 
 # ------------------------------------------------------------------------------------------ the write-up
@@ -4059,7 +4235,7 @@ def test_rate_limits_never_crash_a_session(make, seats, quorum, failing, decided
     assert (outcome.decided_by, len(outcome.bills)) == (decided_by, answered)
     assert bool(senate.asked("vote")) is (answered > 1), "a single bill needs no roll call"
     if decided_by == "court":
-        assert outcome.court.why[0].startswith(f"There was no quorum: {answered} of {seats} seats filed a bill")
+        assert outcome.court.why[0] == f"only {answered} of {seats} senators answered"
     if decided_by == "nobody":
         assert (outcome.bill_id, outcome.veto_until, outcome.ruling) == (None, None, "")
         assert "adjourned" in outcome.decision
@@ -4097,13 +4273,13 @@ def test_the_roll_call_needs_a_quorum_too(make):
     senate = make()
     senate.down = {(name, "vote"): RATE_LIMITED for name in ("alpha", "bravo", "charlie")}
     outcome = senate.ask()
-    assert outcome.court.why == ("There was no quorum: 4 of 7 seats cast a valid ballot, and 5 must.",)
+    assert outcome.court.why == ("only 4 of 7 senators cast a valid vote",)
 
 
 def test_a_ballot_that_was_dropped_does_not_help_the_quorum(make):
     senate = make()
     senate.raw = {(name, "vote"): ["no", "no"] for name in ("alpha", "bravo", "charlie")}
-    assert senate.ask().court.why == ("There was no quorum: 4 of 7 seats cast a valid ballot, and 5 must.",)
+    assert senate.ask().court.why == ("only 4 of 7 senators cast a valid vote",)
 
 
 def test_the_bench_stands_in_for_a_rate_limited_senator(make):
@@ -4691,7 +4867,7 @@ def test_a_seat_with_somebody_who_could_speak_counts_all_the_same(make, trouble)
     senate.raw[recused, "propose"], senate.down[busy] = [NO], RATE_LIMITED
     senate.down["bravo"] = RATE_LIMITED
     outcome = senate.ask()
-    assert (outcome.quorum, len(outcome.bills)) == (3, 2) and "2 of 4 seats filed" in outcome.decision
+    assert (outcome.quorum, len(outcome.bills)) == (3, 2) and "2 of 4 senators answered" in outcome.decision
 
 
 def test_congestion_counts_for_the_quorum_unless_the_senator_has_recused_itself(make):
@@ -5035,7 +5211,7 @@ def test_a_ruling_that_no_justice_may_review_stands_unreviewed(make):
     senate.raw = {(name, "review"): [NO] for name in ("charlie", "claude", "gemini")}
     outcome = senate.ask()
     assert outcome.decided_by == "plurality" and outcome.ruling, "the floor has not recused itself"
-    assert outcome.decision.startswith("No justice could sit, so the bill that led on the floor stands, unreviewed.")
+    assert outcome.decision.startswith("No justice could sit, so the answer that led the vote stands, unreviewed.")
 
 
 def test_a_recusal_shows_that_a_host_works(make):
@@ -5119,6 +5295,37 @@ def test_what_a_veto_means_for_a_voter(make, ranking, challenge, vindicated, yea
     senate.chamber.veto(outcome.bill_id, "no")
     score = senate.ledger.scores()[model("golf")]
     assert (score.vindicated_dissents, score.vetoed_yeas, score.score) == (vindicated, yeas, 2 * vindicated - 2 * yeas)
+
+
+def test_who_pays_for_a_ruling_that_won_through_equal_answers(make):
+    """Whoever has voted for it, also by calling it the same answer as its first choice."""
+    senate = make()
+    senate.agreed = "alpha bravo charlie"
+    senate.votes = {"alpha": ["bravo"], "bravo": ["alpha"], "charlie": ["alpha"], "delta": ["bravo"],
+                    "echo": ["charlie delta"], "foxtrot": ["golf alpha"], "golf": ["alpha"]}
+    outcome = senate.ask()
+    label = {family(bill.author): bill.label for bill in outcome.bills}
+    assert family(outcome.author) == "alpha" and outcome.tally.first_choices[label["alpha"]] == 3
+    assert outcome.decision == ("5 of the 6 other senators voted for this conclusion, and nobody challenged it. At "
+                                "least 3 of the 7 answers came to this conclusion on their own.")
+    veto = senate.chamber.veto(outcome.bill_id, "The conclusion is wrong")
+    assert {family(change.senator): change.reasons for change in veto.changes} == {
+        "alpha": ("wrote the bill",), "bravo": ("voted YEA",), "charlie": ("voted YEA",), "golf": ("voted YEA",),
+        "delta": ("voted YEA",), "echo": ("voted YEA",)}
+    assert senate.merit() == {name: 0 if name == "foxtrot" else -2 for name in FAMILIES[:7]}, "it was a second choice"
+
+
+def test_a_voter_that_does_not_call_it_the_same_answer_has_not_voted_for_it(make):
+    senate = make()
+    senate.agreed = "alpha bravo charlie"
+    senate.votes = {name: ["alpha"] for name in FAMILIES} | {"alpha": ["bravo"]}
+    usual = senate.vote
+    senate.vote = lambda call: ballot_json(senate.labels(call)["bravo"]) if call.who == "golf" else usual(call)
+    outcome = senate.ask()
+    alike = {family(bill.author) for bill in outcome.bills if bill.label in outcome.tally.alike[outcome.enacted]}
+    assert alike == {"bravo", "charlie"}, "in the eyes of the others"
+    senate.chamber.veto(outcome.bill_id, "no")
+    assert senate.merit()["golf"] == 2 and senate.merit()["alpha"] == -2
 
 
 def test_a_veto_tells_how_the_scores_moved(make):
@@ -5277,6 +5484,44 @@ def test_only_a_pending_bill_can_be_vetoed(make):
         with pytest.raises(LedgerError, match=complaint):
             senate.chamber.veto(bill_id, reason)
     assert senate.merit()["alpha"] == 0
+
+
+def test_a_ruling_that_turns_out_wrong_can_be_recalled(make):
+    """After a day, nobody knows yet whether it was right."""
+    senate = make()
+    senate.votes["golf"] = ["bravo charlie delta"]
+    bill = senate.ask().bill_id
+    senate.clock.sleep(40 * 24 * 3600)
+    assert senate.chamber.status()["last_session"]["status"] == "signed" and senate.merit()["alpha"] == 1
+    with pytest.raises(LedgerError, match=r"already signed at 2026-12-25T12:.*wrong, you can still recall it"):
+        senate.chamber.veto(bill, "It was wrong")
+    recall = senate.chamber.veto(bill, " The roof leaks ", late=True)
+    assert recall.recalled and recall.reason == "The roof leaks"
+    assert {family(change.senator): (change.before, change.after) for change in recall.changes} == {
+        "alpha": (1, -2), "golf": (0, 2), **dict.fromkeys(("bravo", "charlie", "delta", "echo", "foxtrot"), (0, -2))}
+    latest = senate.ledger.recent_sessions()[0]
+    assert (latest["status"], latest["veto_reason"]) == ("recalled", "The roof leaks")
+    for late in (False, True):
+        with pytest.raises(LedgerError, match="already vetoed"):
+            senate.chamber.veto(bill, "again", late=late)
+
+
+def test_what_is_recalled_in_time_is_vetoed(make):
+    senate = make()
+    bill = senate.ask().bill_id
+    with pytest.raises(LedgerError, match="a recall needs a reason"):
+        senate.chamber.veto(bill, " ", late=True)
+    assert not senate.chamber.veto(bill, "no", late=True).recalled
+    assert senate.ledger.recent_sessions()[0]["status"] == "vetoed"
+
+
+def test_a_recall_can_cost_a_senator_its_seat(make):
+    senate = make(seats=4, bench=2, midterm_seats=1)
+    senate.give_merit(bravo=1, charlie=1, delta=1)
+    bill = senate.ask().bill_id
+    senate.clock.moment = datetime(2027, 2, 1, tzinfo=timezone.utc)
+    senate.chamber.veto(bill, "It turned out wrong", late=True)
+    assert changes(senate.chamber.midterms()) == [("alpha", "echo")]
 
 
 # ------------------------------------------------------------------------------------------ midterms
@@ -5599,31 +5844,80 @@ def test_the_ledger_itself_refuses_what_cannot_be(make):
     assert len(senate.seated()) == 7
 
 
-def test_a_ledger_of_version_1_is_brought_up_to_date(make, tmp_path):
+def shape(file: Path) -> dict[str, list]:
+    """The tables and views of a ledger, with their columns."""
+    with contextlib.closing(sqlite3.connect(file)) as db:
+        names = [row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')")]
+        return {name: [row[1:] for row in db.execute(f"PRAGMA table_info({name})")] for name in names}
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_an_older_ledger_is_brought_up_to_date(make, tmp_path, version):
     senate = make(bench=2)
+    senate.chamber.veto(senate.ask().bill_id, "It ignores the budget")
     senate.ask()
     senate.chamber.midterms()
     before = (senate.ledger.seats(), senate.ledger.scores(), senate.ledger.last_midterms(), senate.router.usage())
     senate.ledger.close()
-    with contextlib.closing(sqlite3.connect(tmp_path / "senate.db")) as db:  # as version 1 wrote it
-        swaps = json.loads(db.execute("SELECT swaps FROM midterm_history").fetchone()[0])
-        db.execute("UPDATE midterm_history SET swaps = ?", (json.dumps(
-            [{name: swap[name] for name in ("unseated", "score", "seated")} for swap in swaps]),))
-        db.executescript("DROP TABLE rankings; DROP TABLE spending; ALTER TABLE cached_models DROP COLUMN host;"
-                         "PRAGMA user_version = 1;")
+    todays, file = shape(tmp_path / "senate.db"), tmp_path / "senate.db"
+    with contextlib.closing(sqlite3.connect(file)) as db:  # as that version wrote it
+        db.executescript("""
+            DROP VIEW senator_scores; DROP TABLE same_answers; DROP TABLE answers_alone; DROP TABLE follow_ups;
+            CREATE VIEW senator_scores AS SELECT 'nobody' AS senator, 0 AS ballots_cast, 0 AS surviving_authored,
+                0 AS vindicated_dissents, 0 AS vetoed_authored, 0 AS vetoed_yeas, 0 AS score;
+            PRAGMA user_version = 2;""")
+        if version == 1:
+            swaps = json.loads(db.execute("SELECT swaps FROM midterm_history").fetchone()[0])
+            db.execute("UPDATE midterm_history SET swaps = ?", (json.dumps(
+                [{name: swap[name] for name in ("unseated", "score", "seated")} for swap in swaps]),))
+            db.executescript("DROP TABLE rankings; DROP TABLE spending; ALTER TABLE cached_models DROP COLUMN host;"
+                             "PRAGMA user_version = 1;")
+        db.commit()
     again = make(bench=2)
     assert before == (again.ledger.seats(), again.ledger.scores(), again.ledger.last_midterms(), again.router.usage())
+    assert shape(file) == todays, "it has everything that a new one has"
     assert again.ledger.cached_models()[0] and again.ask().bill_id
     assert again.ledger.reserve("vercel", "x", 0.5, 0.0, 1.0) == 1 and again.ledger.spent("vercel", 0.0) == 0.5
-    with contextlib.closing(sqlite3.connect(tmp_path / "senate.db")) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+    with contextlib.closing(sqlite3.connect(file)) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+
+
+def test_a_leaders_answer_moves_nobodys_merit(make):
+    """Nobody could vote on it, so nobody has left it off a ballot."""
+    ledger = make().ledger
+    for turned_out_wrong in (False, True):
+        bill = ledger.record_session(SessionRecord(
+            Q4, Q4, "", "", "ChatGPT", "court", "", "",
+            [Bill("Bill_1", model("alpha"), ""), Bill("Bill_2", "Claude", "")],
+            [Ballot(model("bravo"), ("Bill_1",))], "Bill_2", {}))
+        if turned_out_wrong:
+            ledger.pocket_sign(Q4, timedelta(0))
+        assert ledger.veto(bill, "It is wrong", Q4 + HOUR, late=turned_out_wrong).changes == ()
+    assert {who: score.score for who, score in ledger.scores().items()} == {model("bravo"): 0}
+
+
+def test_a_program_of_the_version_before_can_go_on(make, tmp_path):
+    """An app can keep its MCP server for weeks. The ledger that a newer program has converted must take what it writes,
+    or its rulings would be lost."""
+    senate = make()
+    bill = senate.ask().bill_id
+    with contextlib.closing(sqlite3.connect(tmp_path / "senate.db")) as db:  # these are the statements of version 2
+        db.execute("INSERT INTO ballots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                   (1, "x", bill, None, None, 0, None, "", "", None, ""))
+        db.execute("INSERT INTO vetoes VALUES (?, ?, ?)", (bill, "no", "2026-12-24T12:00:00+00:00"))
+        db.execute("UPDATE bills SET status = 'vetoed', closed_at = '2026-12-24T12:00:00+00:00' WHERE id = ?", (bill,))
+        columns = [row[0] for row in db.execute("SELECT * FROM senator_scores WHERE senator = 'x'").description]
+        db.commit()
+    assert columns == ["senator", "ballots_cast", "surviving_authored", "vindicated_dissents", "vetoed_authored",
+                       "vetoed_yeas", "score"], "it makes an object with exactly these fields of a row"
+    assert senate.ledger.scores()["x"].score == -2
 
 
 def test_a_ledger_of_a_later_version_is_left_alone(tmp_path):
     Ledger(tmp_path / "senate.db").close()
     with contextlib.closing(sqlite3.connect(tmp_path / "senate.db")) as db:
-        db.execute("PRAGMA user_version = 3")
-    with pytest.raises(LedgerError, match="has ledger version 3"):
+        db.execute("PRAGMA user_version = 4")
+    with pytest.raises(LedgerError, match="has ledger version 4"):
         Ledger(tmp_path / "senate.db")
 
 
@@ -6584,8 +6878,8 @@ def test_the_mcp_tools(make):
             listed = (await client.list_tools()).tools
             tools = {tool.name: tool.model_dump(by_alias=True)["inputSchema"] for tool in listed}
             assert {name: list(schema.get("properties", {})) for name, schema in tools.items()} == {
-                "consult_senate": ["question", "context"], "veto_bill": ["bill_id", "reason"], "senate_status": [],
-                "run_midterms": []}
+                "consult_senate": ["question", "context"], "veto_bill": ["bill_id", "reason", "turned_out_wrong"],
+                "senate_status": [], "run_midterms": []}
             assert tools["consult_senate"]["required"] == ["question"]
             veto_tool = next(tool.description for tool in listed if tool.name == "veto_bill")
             assert "Call it only after they have told you to veto this bill" in veto_tool
@@ -6603,6 +6897,7 @@ def test_the_mcp_tools(make):
             assert veto["changes"][0] == {
                 "senator": model("alpha"), "before": 0, "after": -2, "reasons": ["wrote the bill"]}
             assert "already vetoed" in await use(client, "veto_bill", bill_id=ruling["bill_id"], reason="again")
+            assert not veto["recalled"]
             assert len((await use(client, "run_midterms"))["midterms"]["swaps"]) == 2
             assert (await use(client, "run_midterms"))["midterms"] is None
             assert "no question" in await use(client, "consult_senate", question=" ")
@@ -6946,9 +7241,9 @@ def run_cli(capsys, *argv: str) -> tuple[int, str, str]:
 
 
 @cases("scenario, decided_by, telling", {
-    "consensus": ("consensus", "floor", "The floor passed the bill with 5 of 7 first choices"),
+    "consensus": ("consensus", "floor", "5 of the 6 other senators voted for this answer, and nobody"),
     "challenge": ("challenge", "court", "contoso/harbor-large:free    (recused)"),
-    "congestion": ("congestion", "court", "There was no quorum: 3 of 7 seats filed a bill"),
+    "congestion": ("congestion", "court", "The Court sat because only 3 of 7 senators answered."),
     "recusal": ("recusal", "floor", "Who recused itself\n  ChatGPT, from framing the question: its provider would"),
 })
 def test_a_dry_run_needs_nothing_and_leaves_the_live_ledger_alone(capsys, tmp_path, scenario, decided_by, telling):
@@ -7030,7 +7325,7 @@ def test_a_dry_run_shows_its_scenario_whoever_has_a_seat(tmp_path, capsys):
     for _ in range(3):  # the leader and the challenger lose their seats first
         code, output, _ = run_cli(capsys, *command, "ask", "What now?", "--scenario", "challenge", "--json")
         ruling = json.loads(output)
-        assert ruling["decision"].endswith("A senator raised a constitutional challenge.")
+        assert ruling["decision"].endswith("The Court sat because a senator challenged an answer.")
         assert sorted(Counter(ruling["court"]["votes"].values()).values()) == [2, 3]
         leading = ruling["floor_vote"][0]["author"]
         assert leading != ruling["author"] and leading not in ruling["court"]["votes"], "the Court corrects the floor"
@@ -7070,6 +7365,15 @@ def test_every_command(capsys, tmp_path):
     assert code == 0 and re.search(r"contoso/harbor-large:free +0 -> -2 +wrote the bill", output)
     code, _, errors = run_cli(capsys, *db, "veto", str(bill), "again")
     assert code == 1 and "already vetoed" in errors
+    _, output, _ = run_cli(capsys, *db, "ask", "What now?", "--json")
+    other = json.loads(output)["bill_id"]
+    run_cli(capsys, *db, "ask", "And then?")
+    code, _, errors = run_cli(capsys, *db, "veto", str(other), "It was wrong")
+    assert code == 1 and "you can still recall it" in errors
+    code, output, _ = run_cli(capsys, *db, "recall", str(other), "It was wrong")
+    assert code == 0 and f"Bill {other} is recalled: It was wrong" in output and "wrote the bill" in output
+    code, output, _ = run_cli(capsys, *db, "status")
+    assert code == 0 and f"bill {other}, recalled" in output
     code, output, _ = run_cli(capsys, *db, "midterms")
     assert code == 0 and "gained it" in output
     code, output, _ = run_cli(capsys, *db, "midterms")
@@ -7169,13 +7473,13 @@ Worded by ChatGPT (chatgpt-routine). The answers were judged on
 
 HOW IT WAS DECIDED
 
-The floor passed the bill with 3 of 4 first choices and 9 of 12 points, and no senator challenged it.
+All 3 other senators voted for this answer, and nobody challenged it.
 
-  Floor vote                 1st choices  points
-  alpha/alpha-120b:free                3       9
-  bravo/bravo-120b:free                1       7
-  charlie/charlie-120b:free            0       5
-  delta/delta-120b:free                0       3
+  Floor vote                 votes  1st choices  points
+  alpha/alpha-120b:free          3            3       9
+  bravo/bravo-120b:free          1            1       7
+  charlie/charlie-120b:free      0            0       5
+  delta/delta-120b:free          0            0       3
 
 The Speaker who wrote this up is ChatGPT (chatgpt-routine).
 
@@ -7265,13 +7569,13 @@ Worded by ChatGPT (chatgpt-routine). The answers were judged on
 
 HOW IT WAS DECIDED
 
-The Supreme Court chose the bill by 3 to 1. It convened for this reason: A senator raised a constitutional challenge.
+The Supreme Court chose this answer by 3 to 1. The Court sat because a senator challenged an answer.
 
-  Floor vote                 1st choices  points
-  alpha/alpha-120b:free                3       9
-  bravo/bravo-120b:free                1       7
-  charlie/charlie-120b:free            0       5
-  foxtrot/foxtrot-120b:free            0       3
+  Floor vote                 votes  1st choices  points
+  alpha/alpha-120b:free          3            3       9
+  bravo/bravo-120b:free          1            1       7
+  charlie/charlie-120b:free      0            0       5
+  foxtrot/foxtrot-120b:free      0            0       3
 
   Justice                    voted for the bill of
   charlie/charlie-120b:free  alpha/alpha-120b:free
@@ -7854,7 +8158,7 @@ def test_the_desk_shows_the_rulings_of_other_programs_too(make):
     another.ask("WHY?")
     ruling = shown.state()["rulings"][0]
     assert (ruling["question"], ruling["written_by"]) == ("WHY?", "chatgpt-court")
-    assert ruling["decision"].startswith("The Supreme Court chose the bill") and "floor_vote" not in ruling
+    assert ruling["decision"].startswith("The Supreme Court chose this answer") and "floor_vote" not in ruling
     assert ruling["warnings"] == ["Bravo 120B at OpenRouter did not answer: Rate limit exceeded",
                                   "Gemini is absent: no login"]
     assert [(vote["name"], vote["won"]) for vote in ruling["votes"]] == [("Alpha 120B", True), ("Charlie 120B", False)]
@@ -8687,7 +8991,7 @@ def test_the_page_tells_the_models_apart(make, browser):
     assert out["chair"] == ["AnClaudeAnthropicSpeaker"]
     assert out["court"] == ["OAChatGPTOpenAInot set up", "GoGeminiGoogleready"]
     assert out["later"] == ["GoGeminiGoogleSpeaker"] and "ClaudeAnthropic" not in "".join(out["judged"])
-    assert re.fullmatch(r"DeDelta 120BDeltastand-in, \d points", out["seats"][1]), "not the senator that was silent"
+    assert re.fullmatch(r"DeDelta 120BDeltastand-in, \d votes?", out["seats"][1]), "not the senator that was silent"
     assert out["person"].startswith("DeDelta 120BDelta · delta/delta-120b:free")
     assert "It stands in for Bravo 120B from Bravo, which did not answer." in out["person"]
     assert "Plan D." in out["person"], "and its own answer"
@@ -8836,7 +9140,7 @@ def test_the_page_tells_who_has_recused_itself_and_why(make, browser):
     assert out["vote"][1] == "Bravo 120B: recused" and out["chair"] == ["Claude: Speaker"]
     assert "Gemini: is reading" in out["court"] and "Gemini: recused" in out["judged"]
     assert sum("Gemini" in line for line in out["judged"]) == 1
-    assert out["seats"][1].startswith("Bravo 120B: ") and out["seats"][1].endswith("points"), "it has filed a bill"
+    assert re.fullmatch(r"Bravo 120B: .*\d votes?", out["seats"][1]), "it has filed a bill"
     assert "stand-in" in out["seats"][0] and not any("recused" in look for look in out["looks"])
     for told in ("ChatGPT from framing the question", "Alpha 120B from answering", "Bravo 120B from the vote",
                  "Gemini from the Court"):
