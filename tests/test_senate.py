@@ -170,6 +170,7 @@ class Senate:
         self.raw: dict[tuple[str, str], list[str]] = {}  # (who, stage) -> replies that are used up first
         self.down: dict = {}  # who, or (who, stage) -> what the call fails with; a list is used up
         self.missing: dict[str, str] = {}  # leader -> why it cannot be used
+        self.asks_first = ""  # what the Speaker wants to know from the user
         self.offline = False  # whether the catalogue cannot be fetched
         self.remaining: int | None = 1000  # free requests that OpenRouter grants today
 
@@ -211,7 +212,8 @@ class Senate:
     # ---- the models
 
     def frame(self, call: Call) -> str:
-        return json.dumps({"question": "NEUTRAL QUESTION", "criteria": ["CRITERION ONE", "CRITERION TWO"]})
+        return json.dumps({"question": "NEUTRAL QUESTION", "criteria": ["CRITERION ONE", "CRITERION TWO"],
+                           "ask_first": self.asks_first})
 
     def propose(self, call: Call) -> str:
         return f"Plan {call.who[0].upper()}. Signed: {model(call.who)}, known as {title(call.who)}."
@@ -5746,7 +5748,8 @@ def test_the_ledger_tells_about_a_ruling_what_its_asker_was_told(make):
     assert session["written_by"] == "chatgpt-routine" and session["warnings"] == told["warnings"] != []
     assert session["framed_by"] == told["framed_by"] == {"leader": "ChatGPT", "model": "chatgpt-routine"}
     assert session["docket"] == told["docket"] == {
-        "question": "NEUTRAL QUESTION", "criteria": ["CRITERION ONE", "CRITERION TWO"], "own_words": False}
+        "question": "NEUTRAL QUESTION", "criteria": ["CRITERION ONE", "CRITERION TWO"], "own_words": False,
+        "ask_first": "", "reply": ""}
     assert (old["decision"], old["warnings"], old["written_by"], old["floor_vote"]) == ("", [], None, [])
     assert old["docket"] is old["framed_by"] is None
 
@@ -6897,7 +6900,8 @@ def test_the_mcp_tools(make):
             listed = (await client.list_tools()).tools
             tools = {tool.name: tool.model_dump(by_alias=True)["inputSchema"] for tool in listed}
             assert {name: list(schema.get("properties", {})) for name, schema in tools.items()} == {
-                "consult_senate": ["question", "context"], "veto_bill": ["bill_id", "reason", "turned_out_wrong"],
+                "consult_senate": ["question", "context", "ask_first"],
+                "veto_bill": ["bill_id", "reason", "turned_out_wrong"],
                 "senate_status": [], "run_midterms": []}
             assert tools["consult_senate"]["required"] == ["question"]
             veto_tool = next(tool.description for tool in listed if tool.name == "veto_bill")
@@ -7300,6 +7304,13 @@ def test_the_ruling_of_a_dry_run_tells_its_story(tmp_path, scenario, seats, ruli
     outcome = senate.consult("What now?")
     assert outcome.ruling == "[scripted] " + "\n\n".join(ruling)
     assert outcome.dissent == "[scripted] " + "\n\n".join(dissent)
+
+
+def test_a_dry_run_asks_back_before_the_challenge(tmp_path):
+    for scenario in dryrun.SCENARIOS:
+        senate, asked = dryrun.open_dry_run(CONFIG, tmp_path / f"{scenario}.db", scenario), []
+        senate.consult("What now?", ask_user=lambda question, asked=asked: asked.append(question) or "11")
+        assert asked == ["In how many weeks must it be done?"] * (scenario == "challenge"), scenario
 
 
 def test_a_dry_run_shows_the_ban_on_voting_for_oneself(tmp_path):
@@ -10204,6 +10215,221 @@ def test_the_button_that_stops_a_session(make, browser):
     """, before, during, during, shown.office.call("state"))
     assert out == {"before": True, "during": [False, True], "after": [True, False, "WHY?", True],
                    "sent": [["stop", ticket]]}, "the question stays in its field"
+
+
+# ------------------------------------------------------------------------------------------ one question first
+
+
+BUDGET = "What is your budget?"
+
+
+@pytest.mark.parametrize("asked, understood", [
+    (" What is\nyour budget? ", BUDGET), ("<What is your budget?>", BUDGET), ("", ""), ("None", ""), (None, ""),
+    (7, ""), (["x"], ""), ("n/a", "")], ids=repr)
+def test_what_counts_as_a_question_back(asked, understood):
+    """An odd one costs nobody the docket."""
+    docket = parse_docket(json.dumps({"question": "Q", "criteria": ["A", "B"], "ask_first": asked}))
+    assert (docket.question, docket.ask_first) == ("Q", understood)
+
+
+def test_the_senate_waits_for_the_users_reply(make):
+    senate = make(seats=3)
+    shown = Page(senate)
+    first = shown.ask("ONE")["latest"]["bill_id"]
+    senate.asks_first, spent = BUDGET, len(senate.requests)
+    shown.call("ask", "two", "TWO", "FACTS")
+    until(lambda: shown.state()["task"]["asks"])
+    assert shown.view["task"] == {"ticket": "two", "kind": "session", "asks": BUDGET} and shown.view["in_session"]
+    assert shown.view["stage"] == "ChatGPT has a question for you" and shown.desk == [first]
+    assert not any(url.endswith("/chat/completions") for _, url in senate.requests[spent:]), "no free request is spent"
+    shown.call("reply", "a tab that lags behind", "NO")
+    assert shown.call("reply", "two", " 500 euros \n")["task"]["asks"] == "", "the card is gone at once"
+    until(lambda: shown.concluded == 2)
+    told = f"FACTS\n\nThe sender was asked: {BUDGET}\nThe sender answered: 500 euros"
+    assert sum(told in call.user for call in senate.calls) == 3 + 3 + 1, "answers, ballots and the write-up"
+    assert senate.ledger._rows("SELECT context FROM sessions")[1][0] == told
+    docket = shown.state()["latest"]["docket"]
+    assert (docket["ask_first"], docket["reply"]) == (BUDGET, "500 euros") and shown.desk != [first]
+
+
+def test_the_senate_goes_on_without_a_reply(make):
+    senate = make(seats=3)
+    senate.asks_first = BUDGET
+    shown = Page(senate)
+    shown.call("ask", "one", "ONE")
+    until(lambda: shown.state()["task"]["asks"])
+    shown.call("reply", "one")
+    until(lambda: shown.concluded == 1)
+    assert shown.state()["latest"]["ruling"] and shown.view["latest"]["warnings"] == [
+        f"ChatGPT would have liked to know: {BUDGET} The senate went on without that."]
+    assert shown.call("reply", "one", "TOO LATE")["problem"] == ""
+
+
+def test_the_user_can_stop_instead_of_replying(make):
+    senate = make(seats=3)
+    senate.asks_first = BUDGET
+    shown = Page(senate)
+    shown.call("ask", "one", "ONE")
+    until(lambda: shown.state()["task"]["asks"])
+    assert shown.call("stop", "one")["task"] is None
+    until(lambda: senate.ledger.unfinished_sessions() == [])
+    assert senate.asked(*STAGES) == ["chatgpt"] and senate.ledger.recent_sessions() == []
+
+
+def test_the_question_back_can_be_switched_off(make):
+    senate = make(seats=3, ask_first=False)
+    senate.asks_first = BUDGET
+    outcome = senate.chamber.consult("Q", ask_user=lambda question: 1 / 0)
+    assert outcome.ruling and not outcome.warnings and outcome.docket.ask_first == ""
+
+
+def test_the_page_puts_the_question_to_the_reader(make, browser):
+    senate = make(seats=3)
+    shown = Page(senate)
+    before = shown.office.call("state")
+    senate.asks_first = BUDGET
+    shown.call("ask", "one", "ONE")
+    until(lambda: shown.state()["task"]["asks"])
+    asks = shown.office.call("state")
+    later = json.loads(json.dumps(asks))
+    later["version"], later["view"]["quarter"] = "later", "something has changed"
+    shown.call("reply", "one", "500 euros")
+    until(lambda: shown.concluded == 1)
+    out = browser("""
+        const input = () => byId.first.find(each => each.tag === 'input')[0];
+        type(byId.question, 'ONE'); await submit(byId.form);
+        Object.assign(out, {card: byId.first.textContent, title: document.title, stop: byId.stop.hidden});
+        await click(named(byId.first, 'button', 'Go on'));
+        type(input(), '500'); await poll(); out.typed = input().value;
+        await click(named(byId.first, 'button', 'Go on')); await poll();
+        Object.assign(out, {after: byId.first.children.length, sent: sent.filter(([name]) => name === 'reply'),
+          told: byId.reader.textContent.includes('Your answer: 500 euros')});
+    """, before, asks, asks, later, later, later, shown.office.call("state"))
+    assert out["card"] == f"ChatGPT has a question for you:{BUDGET}Go onGo on without" and not out["stop"]
+    assert out["title"].startswith("A question for you") and out["typed"] == "500"
+    assert (out["sent"], out["after"], out["told"]) == ([["reply", "one", "500"]], 0, True)
+
+
+def test_an_app_gets_the_question_and_calls_again(make):
+    senate = make(seats=3)
+    senate.asks_first = BUDGET
+
+    async def session():
+        async with connect(mcp_server.build_server(lambda: senate.chamber)) as client:
+            first = await use(client, "consult_senate", question="Q", context="C")
+            assert first == {"status": "one question first", "question": "Q", "asks": BUDGET,
+                             "next_step": mcp_server.ASK_THE_USER}
+            assert await use(client, "consult_senate", question="Q", context="C") == first, "it has lost the reply"
+            assert senate.asked(*STAGES) == ["chatgpt"] and senate.ledger.unfinished_sessions() == []
+            told = await use(client, "consult_senate", question="Q", context="C", ask_first=False)
+            assert told["ruling"] and BUDGET in told["warnings"][0], "nobody knew, and the user hears what was missing"
+            again = await use(client, "consult_senate", question="Q", context="C", ask_first=False)
+            assert again["bill_id"] == told["bill_id"], "nor does the same question cost a second session"
+            senate.calls.clear()
+            told = await use(client, "consult_senate", question="Q", context=f"{BUDGET} 500 euros", ask_first=False)
+            assert told["status"] == "decided" and told["ruling"] and senate.asked("frame") == ["chatgpt"]
+
+    anyio.run(session)
+
+
+def test_an_app_that_has_given_up_finds_the_question_later(make):
+    senate = make(seats=3)
+    senate.asks_first = BUDGET
+    gate, _ = hold(senate, "frame")
+
+    async def session():
+        async with connect(mcp_server.build_server(lambda: senate.chamber, wait_seconds=0)) as client:
+            for tool, arguments in (("consult_senate", {"question": "Q"}), ("senate_status", {})):
+                assert (await use(client, tool, **arguments))["status"] == "in session"
+            gate.set()
+            with anyio.fail_after(20):
+                while (told := await use(client, "senate_status"))["status"] == "in session":
+                    await anyio.sleep(0.01)
+            assert (told["status"], told["asks"]) == ("one question first", BUDGET)
+            assert "quarter" in await use(client, "senate_status"), "it is told once"
+            await use(client, "consult_senate", question="ANOTHER")
+            with anyio.fail_after(20):
+                while "in session" in await use(client, "consult_senate", question="A THIRD"):
+                    await anyio.sleep(0.01)  # nobody has fetched that question, and it keeps no other chat waiting
+
+    anyio.run(session)
+
+
+# A terminal, where a shell runs a script in the foreground or in the background, and what the user types there: after
+# the question, or some time later. The result goes to a file.
+SHELL = """
+import os, pty, signal, sys, time
+script, result, typed, behind = *sys.argv[1:3], sys.argv[3].encode().decode("unicode_escape"), sys.argv[4] == "&"
+shell, terminal = pty.fork()
+if not shell:
+    signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+    job = os.fork()
+    if not job:
+        os.setpgid(0, 0)
+        behind or os.tcsetpgrp(0, os.getpgrp())
+        os.dup2(os.open(result, os.O_CREAT | os.O_WRONLY), 1)
+        os.execv(sys.executable, [sys.executable, "-B", script])
+    _, status = os.waitpid(job, os.WUNTRACED)
+    if os.WIFSTOPPED(status):
+        os.kill(job, signal.SIGKILL)
+    os.tcsetpgrp(0, os.getpgrp())
+    os.write(1, ("SUSPENDED" if os.WIFSTOPPED(status) else f"ENDED {status}").encode())
+    os._exit(0)
+said = b""
+while not behind and b"Enter to go on without" not in said:
+    said += os.read(terminal, 4096)
+time.sleep(4 if behind else 0)
+os.write(terminal, typed.encode())
+try:
+    while part := os.read(terminal, 4096):
+        said += part
+except OSError:  # which is how a terminal says that it is over
+    pass
+print(said.decode())
+"""
+ASK = f"""
+import sys
+sys.path[:0] = [{str(ROOT)!r}, {str(ROOT / "tests")!r}]
+import test_senate
+from model_senate import cli
+senate = test_senate.Senate(__file__ + ".db", seats=3)
+senate.asks_first = {BUDGET!r}
+cli.open_chamber = lambda options: senate.chamber
+code = cli.main(["ask", "Q", "--json"])
+print("SENT", next(call.user for call in senate.calls if call.stage == "propose"))
+sys.exit(code)
+"""
+
+
+def in_a_shell(tmp_path: Path, typed: str, behind: str = "") -> tuple[str, str]:
+    """What the terminal has shown, and the result."""
+    (tmp_path / "ask.py").write_text(ASK)
+    done = subprocess.run([sys.executable, "-B", "-c", SHELL, tmp_path / "ask.py", tmp_path / "result", typed, behind],
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    return done.stdout, (tmp_path / "result").read_text()
+
+
+@cases("typed, reply", {"a reply": (r"500 euros\n", "500 euros"), "Enter": (r"\n", ""), "Ctrl-D": (r"\x04", "")})
+def test_the_question_back_on_a_terminal(tmp_path, typed, reply):
+    shown, output = in_a_shell(tmp_path, typed)
+    result, sent = output.split("SENT")
+    assert "ENDED 0" in shown and BUDGET in shown and json.loads(result)["docket"]["reply"] == reply
+    assert (f"The sender answered: {reply}" in sent) is bool(reply)
+
+
+def test_a_session_in_the_background_of_a_shell_is_not_suspended(tmp_path):
+    """The terminal is its stdin, too, but what is typed there is for the shell."""
+    shown, output = in_a_shell(tmp_path, r"ls\n", "&")
+    assert "ENDED 0" in shown and json.loads(output.split("SENT")[0])["ruling"]
+
+
+@pytest.mark.parametrize("stdin", [{"stdin": subprocess.DEVNULL}, {"input": "piped"}], ids=["none", "a pipe"])
+def test_nobody_is_asked_without_a_terminal(tmp_path, stdin):
+    (tmp_path / "ask.py").write_text(ASK)
+    done = subprocess.run([sys.executable, "-B", tmp_path / "ask.py"], capture_output=True, text=True, timeout=60,
+                          **stdin)
+    assert done.returncode == 0 and f"ChatGPT would have liked to know: {BUDGET}" in done.stderr
 
 
 # ------------------------------------------------------------------------------------------ Google Colab

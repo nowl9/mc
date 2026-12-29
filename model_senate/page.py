@@ -245,7 +245,7 @@ class Setup:
 class Office:
     """Answers the page. Its calls get plain JSON values and return a JSON object, always at once."""
 
-    CALLS = frozenset("state ask stop veto midterms demo look use_key connect".split())
+    CALLS = frozenset("state ask stop reply veto midterms demo look use_key connect".split())
     LOOKING = "Looking up the models, and what is ready to use"
 
     def __init__(self, live: Callable[[], Chamber], demo: Callable[[], Chamber], setup: Setup | None = None,
@@ -330,8 +330,9 @@ class Office:
             if missing := chamber.floor.missing():
                 raise SenateError(missing)
             self._earlier = chamber.session
-            self.sitting = Sitting(lambda: chamber, question, context, date.fromisoformat(today) if today else None,
-                                   self._about(ticket, "session", chamber))
+            self.sitting = Sitting(lambda: chamber, question, context, is_here=True,
+                                   today=date.fromisoformat(today) if today else None,
+                                   about=self._about(ticket, "session", chamber))
             self._begin(self.sitting, chamber)
 
     def stop(self, ticket: str) -> None:
@@ -340,6 +341,12 @@ class Office:
         task = self.task
         if task and task.about["ticket"] == ticket:
             task.stop()
+
+    def reply(self, ticket: str, text: str = "") -> None:
+        """To what the Speaker wants to know. An empty reply says: go on without."""
+        task = self.task
+        if task and task.about["ticket"] == ticket and task.asks:
+            task.reply(str(text))
 
     def veto(self, bill_id: int, reason: str) -> None:
         """At once: while it waited for a look at the model lists, the next question could sign the ruling, or Colab
@@ -554,7 +561,7 @@ class Office:
             "message": self.message,
             "caution": "" if self.is_demo else self.caution,
             "in_session": deliberating, "stage": task.stage if task else "",
-            "task": {name: task.about[name] for name in ("ticket", "kind")} if task else None,
+            "task": {**{name: task.about[name] for name in ("ticket", "kind")}, "asks": task.asks} if task else None,
             "quarter": status["quarter"] if status else "", "next_quarter": status["next_quarter"] if status else "",
             "midterms_due": bool(status and status["midterms_due"]),
             "midterms_held": last["held_at"] if last and last["quarter"] == status["quarter"] else "",

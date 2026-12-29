@@ -190,7 +190,10 @@ one connection open (in LangChain, with `async with client.session("senate") as 
 
 1. **Docket.** The Speaker rewords the question neutrally and sets two or three criteria. The ruling comes with both, so
    that you can check them. If a leader recuses itself from this, the next one does it, and the senators see your own
-   words, too. Otherwise, neutral words could hide what is wrong with a question.
+   words, too. Otherwise, neutral words could hide what is wrong with a question. If the best answer depends on a fact
+   that only you can know, the Speaker asks you for it first. The senate waits for you, and you can also go on without
+   an answer: no free request is used before that. An app gets that question as the result, and calls again with the
+   answer. The rule `ask_first` switches it off.
 2. **Blind proposals.** Every senator answers on its own. An answer is a bill. The page shows them when all are in.
 3. **Roll call.** The bills lose their authors' names and get random labels. Each senator ranks its best three, says
    which others come to the same conclusion as its first choice, and may challenge a bill that contains a specific

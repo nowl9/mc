@@ -91,6 +91,7 @@ class ConstitutionConfig:
     quorum: float = 0.60
     supermajority: float = 0.60
     points_from_ballots: int = 7  # with fewer, only first choices count: in a small vote, points let chance decide
+    ask_first: bool = True  # whether the Speaker may ask you for one missing fact before the senate begins
     ballot_reprompts: int = 1  # a ballot that breaks the rules is sent back this many times, then dropped
 
     # Paid seats. Off by default, so that a session on the floor costs nothing.

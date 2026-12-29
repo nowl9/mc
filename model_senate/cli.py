@@ -89,7 +89,9 @@ def ask_text(result: Mapping[str, Any], command: Sequence[str]) -> str:
             result["docket"]["own_words"]) else ""
         parts.append(f"THE QUESTION AS THE SENATE GOT IT\n\n{result['docket']['question']}\n\n"
                      f"Worded by {framed['leader']} ({framed['model']}).{too} The answers were judged on\n"
-                     f"{bullets(result['docket']['criteria'])}")
+                     f"{bullets(result['docket']['criteria'])}"
+                     + (f"\n\nYou were asked: {result['docket']['ask_first']}\nYour answer: {result['docket']['reply']}"
+                        if result["docket"]["reply"] else ""))
     parts.append(f"HOW IT WAS DECIDED\n\n{result['decision']}")
     if result["floor_vote"]:
         votes = [(bill["author"], bill["votes"], bill["first_choices"], bill["points"])
@@ -246,6 +248,21 @@ def tell(message: str) -> None:
         sys.stderr = open(os.devnull, "w")
 
 
+def somebody_is_there() -> bool:
+    """Whether this program can ask the user something. A shell has the terminal if the program runs in the background,
+    with "&", and suspends it when it reads from there."""
+    try:
+        return sys.stderr.isatty() and os.tcgetpgrp(sys.stdin.fileno()) == os.getpgrp()
+    except (AttributeError, OSError, ValueError):  # stdin is closed, or no terminal
+        return False
+
+
+def ask_on_terminal(question: str) -> str:
+    """The user's reply. It is empty after Enter alone or Ctrl-D."""
+    tell(f"\n{question}\nYour answer, or Enter to go on without:")
+    return sys.stdin.readline()
+
+
 def execute(options: argparse.Namespace) -> tuple[dict[str, Any], str, int]:
     """Run one command. Returns its result as JSON and as text, and the exit code."""
     chamber = open_chamber(options)
@@ -256,7 +273,8 @@ def execute(options: argparse.Namespace) -> tuple[dict[str, Any], str, int]:
             seconds = int(chamber.clock() - started)
             tell(f"[{seconds // 60}:{seconds % 60:02}] {message}")
 
-        result = chamber.consult(options.question, read_context(options), report).summary()
+        result = chamber.consult(options.question, read_context(options), report,
+                                 ask_user=ask_on_terminal if somebody_is_there() else None).summary()
         command = [Path(sys.executable).name, "-m", "model_senate.cli", *(["--dry-run"] if options.dry_run else []),
                    *(["--db", options.db] if options.db else []),
                    *(["--constitution", options.constitution] if options.constitution else [])]

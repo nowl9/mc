@@ -66,6 +66,7 @@
 .ms .desk .bill h3 { font: 600 19px/1.3 var(--serif); }
 .ms .count { display: inline-grid; place-items: center; min-width: 26px; height: 26px; margin-left: 8px; padding: 0 8px; border-radius: 99px; background: var(--ink); color: var(--page); font-size: 14px; }
 .ms .clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.ms .first { margin-top: 14px; padding: 16px 18px; border-radius: 16px; background: var(--desk); } .ms .first input { flex: 1 1 240px; width: auto; background: var(--sheet); }
 .ms .now { flex: 1 1 240px; display: flex; gap: 10px; align-items: center; min-height: 2.9em; } .ms .now .clamp { -webkit-line-clamp: 2; } .ms #ms-clock { flex: none; }
 .ms .time { height: 6px; margin: 10px 0 4px; border-radius: 99px; background: color-mix(in srgb, currentColor 18%, transparent); overflow: hidden; }
 .ms .time i { display: block; height: 100%; border-radius: 99px; background: currentColor; }
@@ -175,6 +176,7 @@
     <details class="small"><summary>Add facts, code or documents</summary>
       <textarea id="ms-context" aria-label="Facts, code or documents" placeholder="The models see nothing but your question and this."></textarea></details>
     <div class="bar"><button class="main" id="ms-ask">Ask the senate</button><p class="small dim now"><span id="ms-now" role="status"></span> <span id="ms-clock"></span></p><button type="button" id="ms-stop" hidden>Stop</button></div>
+    <div id="ms-first"></div>
   </form>
 </div>
 
@@ -412,6 +414,7 @@ const render = () => {
     asked = null;
   }
   $('stop').hidden = !view.task;
+  draw($('first'), view.task && view.task.asks ? [{key: view.task.ticket, asks: view.task.asks, by: view.stage}] : [], first);
   $('now').classList.toggle('clamp', !!view.task);  // or a long message would push down what the reader is about to tap. The seat has it all
   $('now').textContent = view.task ? (view.in_session && view.session && view.session.now || view.stage)
     : open.length && view.question_signs ? 'Your next question makes the ruling on your desk final.'
@@ -425,6 +428,14 @@ const render = () => {
       () => read(each.key))));
   $('move').hidden = view.demo || !view.notebook;
   if (view.notebook) draw($('moving'), [{key: 'moving', notebook: view.notebook}], moving);
+};
+
+/* What the Speaker wants to know before the senate begins. This is within the form of the question, so Enter is told apart. */
+const first = ({key, asks, by}) => {
+  const reply = el('input', {placeholder: 'Your answer', 'aria-label': asks, onkeydown: event => { if (event.key === 'Enter') { event.preventDefault(); go(); } }});
+  const go = () => reply.value.trim() ? act('reply', key, reply.value) : reply.focus();
+  return el('div', {class: 'first', role: 'status'}, el('p', {class: 'small'}, by + ':'), el('h3', null, asks),
+    el('div', {class: 'bar', style: 'margin-top:10px'}, reply, button('Go on', go, {class: 'main'}), button('Go on without', () => act('reply', key))));
 };
 
 const link = (title, href, options) => el('a', {href, target: '_blank', rel: 'noopener noreferrer', ...options}, title);
@@ -461,7 +472,7 @@ const desk = open => {
   $('desk').hidden = !view.veto_hours;
   $('desk').classList.toggle('waiting', open.length > 0);
   $('count').hidden = !open.length; $('count').textContent = open.length;
-  if (!colab) document.title = (open.length ? `(${open.length}) ` : '') + 'Model Senate';
+  if (!colab) document.title = (view.task && view.task.asks ? 'A question for you - ' : open.length ? `(${open.length}) ` : '') + 'Model Senate';
   draw($('bills'), open.map(({bill_id, id, question, author, veto_until}) => ({key: bill_id, bill_id, id, question, demo: view.demo, by: `The answer of ${author.name}, ${author.lab}`, veto_until})), bill => {
     const [opener, form] = veto(bill, 'Veto');
     return el('div', {class: 'bill', 'data-until': bill.veto_until}, el('h3', {class: 'clamp', title: bill.question}, bill.question),
@@ -496,7 +507,8 @@ const page = ruling => {
   const asides = [
     ruling.decision && el('div', null, el('h3', null, 'How it was decided'), el('p', {class: 'small'}, ruling.decision),
       ruling.framed_by && el('details', {class: 'small', style: 'margin-top:8px'}, el('summary', null, 'The question as the senate got it'), el('p', {style: 'white-space:pre-wrap;margin-top:6px'}, lines(ruling.docket.question)),
-        el('p', {class: 'dim', style: 'margin-top:8px'}, `Worded by ${ruling.framed_by.leader} (${ruling.framed_by.model}).${ruling.docket.own_words ? ' The senators saw your own words, too, because a leader recused itself.' : ''} The answers were judged on:`), el('ul', {style: 'padding-left:1.2em'}, ruling.docket.criteria.map(each => el('li', null, each))))),
+        el('p', {class: 'dim', style: 'margin-top:8px'}, `Worded by ${ruling.framed_by.leader} (${ruling.framed_by.model}).${ruling.docket.own_words ? ' The senators saw your own words, too, because a leader recused itself.' : ''} The answers were judged on:`), el('ul', {style: 'padding-left:1.2em'}, ruling.docket.criteria.map(each => el('li', null, each))),
+        ruling.docket.reply && el('p', {style: 'margin-top:8px'}, `You were asked: ${ruling.docket.ask_first} Your answer: ${ruling.docket.reply}`))),
     votes.length > 1 && el('div', null, el('h3', null, 'The floor vote'), el('p', {class: 'small dim'}, 'A vote also counts for answers that the voter calls the same'),
       el('div', {class: 'votes'}, votes.map(seat => [el('span', null, (seat.won ? '★ ' : '') + seat.name), ' ', el('b', null, seat.votes),
         el('div', {class: 'track' + (seat.won ? ' won' : ''), title: `${seat.name}: ${count(seat.votes, 'vote', 'votes')}, ${count(seat.first_choices, 'first choice', 'first choices')}, ${count(seat.points, 'point', 'points')}`}, el('i', {style: `width:${100 * seat.votes / most}%`}))]))),

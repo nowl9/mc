@@ -206,6 +206,10 @@ class Duty:
     model: str  # the exact model that did it
 
 
+class QuestionFirst(SenateError):
+    """What the Speaker wants to know before the senate begins, where nobody can be asked in the middle of a call."""
+
+
 @dataclass(frozen=True)
 class Outcome:
     question: str
@@ -326,10 +330,12 @@ class Desk:
 
 
 class Session:
-    """``closed`` names the hosts that cannot be used in this session. ``today`` is the date where the asker is."""
+    """``closed`` names the hosts that cannot be used in this session. ``today`` is the date where the asker is, and
+    ``ask_user`` puts a question to them and returns the reply. It is empty if there is none."""
 
     def __init__(self, chamber: Chamber, roster: Roster, question: str, context: str, now: datetime, today: date,
-                 progress: Callable[[str], None], closed: Collection[str] = ()):
+                 progress: Callable[[str], None], closed: Collection[str] = (),
+                 ask_user: Callable[[str], str] | None = None):
         self.config = chamber.config
         self.chamber = chamber
         self.roster = roster
@@ -338,6 +344,7 @@ class Session:
         self.now = now
         self.today = today
         self._report = progress
+        self._ask_user = ask_user
         # Those who did not answer their latest call are asked last: the bench speaks for them if it can.
         self.silent = chamber.ledger.silent_models(now)
         self.about = about_refusals(question)  # whether a good answer can look like a recusal
@@ -597,6 +604,7 @@ class Session:
 
     def run(self) -> Outcome:
         docket, framed_by = self.frame()
+        docket = self.inquire(docket)
         self.docket, self.framed_by = docket, framed_by
         self.about |= about_refusals(docket.question)
         brief = prompts.docket(docket.question, docket.criteria, self.context, self.today,
@@ -667,6 +675,20 @@ class Session:
             return replace(framed, own_words=any(recusal.stage == "docket" for recusal in self.recusals)), duty
         self.warn("No leader could take the chair, so the senators get the question as it was asked.")
         return Docket(self.question, prompts.DEFAULT_CRITERIA), None
+
+    def inquire(self, docket: Docket) -> Docket:
+        """Ask the user for the fact that the Speaker misses. Nothing has been spent on the senators yet."""
+        if not docket.ask_first or not self.config.ask_first:
+            return replace(docket, ask_first="")
+        reply, who = "", LEADER_TITLES[self.speaker]
+        if self._ask_user:
+            self.progress(f"{who} has a question for you")
+            reply = clean(self._ask_user(docket.ask_first))
+        if reply:
+            self.context = "\n\n".join(filter(None, (self.context, prompts.asked_back(docket.ask_first, reply))))
+        else:
+            self.warn(f"{who} would have liked to know: {docket.ask_first} The senate went on without that.")
+        return replace(docket, reply=reply)
 
     def propose(self, brief: str) -> None:
         self.enter("bills")
@@ -909,9 +931,10 @@ class Chamber:
         return timedelta(hours=self.config.pocket_sign_hours)
 
     def consult(self, question: str, context: str = "", progress: Callable[[str], None] = lambda message: None, *,
-                today: date | None = None) -> Outcome:
+                today: date | None = None, ask_user: Callable[[str], str] | None = None) -> Outcome:
         """Put a question to the senate. ``progress`` hears what happens while it deliberates. ``today`` is the date
-        where the asker is, if that is not this machine. Up to the ruling, the user can stop it without a trace."""
+        where the asker is, if that is not this machine. ``ask_user`` puts a question of the Speaker to them, and
+        returns the reply, or "". Up to the ruling, the user can stop it without a trace."""
         question, context = clean(question), clean(context)
         if not question:
             raise SenateError("There is no question to put to the senate.")
@@ -938,7 +961,7 @@ class Chamber:
             roster = replace(self.whip.convene(now), warnings=scouted.warnings)
             ERRAND.get().check()  # that took a while, and the page can show the next session by now
         session = self.session = Session(self, roster, question, context, now, today or now.astimezone().date(),
-                                         progress, closed)
+                                         progress, closed, ask_user)
         for text in (*(f"{self.floor.hosts[name].title}'s senators are out for this session: {reason}"
                        for name, reason in closed.items()), *cautions):
             session.warn(text)
@@ -1039,6 +1062,8 @@ class Task:
         self.result: Any = None
         self.error = ""
         self.done = threading.Event()
+        self.asks = ""  # what the Speaker wants to know from the user
+        self._replies: queue.SimpleQueue[str] = queue.SimpleQueue()
         self._errand = Errand()
         threading.Thread(target=self._run, args=(work,), daemon=True).start()
 
@@ -1051,6 +1076,17 @@ class Task:
         call_off(self._errand)
         if self.stopped:
             self.done.set()
+            self.reply("")
+
+    def ask_user(self, question: str) -> str:
+        """Wait for the reply, however long it takes. Whoever has walked away would rather find this question than a
+        ruling on a guess, and nothing is spent meanwhile."""
+        self.asks = question
+        return self._replies.get()
+
+    def reply(self, text: str) -> None:
+        self.asks = ""
+        self._replies.put(text)
 
     def report(self, stage: str) -> None:
         self.stage = stage
@@ -1061,6 +1097,8 @@ class Task:
             self.result = work(self)
         except CalledOff:
             pass
+        except QuestionFirst as exc:
+            self.asks = str(exc)
         except SenateError as exc:
             self.error = str(exc)
         except Exception as exc:
@@ -1070,14 +1108,21 @@ class Task:
             self.done.set()
 
 
-class Sitting(Task):
-    """One session."""
+def put_first(question: str) -> str:
+    """For an app: it can only pass the question on to its user, and call again with the answer."""
+    raise QuestionFirst(question)
 
-    def __init__(self, senate: Callable[[], Chamber], question: str, context: str, today: date | None = None,
-                 about: Mapping[str, Any] | None = None):
-        self.asked = (question, context)
+
+class Sitting(Task):
+    """One session. If the user ``is_here``, it waits for the reply to the Speaker's question. An app gets that question
+    as the result, unless it has switched ``ask_first`` off."""
+
+    def __init__(self, senate: Callable[[], Chamber], question: str, context: str, ask_first: bool = True, *,
+                 is_here: bool = False, today: date | None = None, about: Mapping[str, Any] | None = None):
+        self.asked = (question, context, ask_first)
         self.delivered = False
-        super().__init__(lambda _: senate().consult(question, context, self.report, today=today),
+        ask_user = self.ask_user if is_here else put_first if ask_first else None
+        super().__init__(lambda _: senate().consult(question, context, self.report, today=today, ask_user=ask_user),
                          "The senate is convening", about)
 
     @property

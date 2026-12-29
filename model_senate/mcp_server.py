@@ -49,6 +49,12 @@ framework starts a server for every call, do not ask again before it keeps one c
 with --wait 900."""
 
 
+ASK_THE_USER = """\
+Nothing has been spent on the senators yet. Take the answer from your conversation, or ask the user. Then call \
+consult_senate again with the same question, and put this question and its answer into the context. If nobody knows \
+the answer, call it again with ask_first=false."""
+
+
 async def off_loop(work: Callable[[], T]) -> T:
     """Do blocking work in a thread. Since mcp 2.1 a client only sees the text of a ToolError."""
     try:
@@ -84,12 +90,15 @@ def build_server(senate: Callable[[], Chamber], wait_seconds: float = WAIT_SECON
             await anyio.sleep(0.05)
         outcome = await as_it_stands(sitting.outcome) if sitting.outcome else None
         sitting.delivered = True
+        if sitting.asks:
+            return {"status": "one question first", "question": question, "asks": sitting.asks,
+                    "next_step": ASK_THE_USER}
         if outcome is None:
             raise ToolError(sitting.error)
         return {"status": "decided", "question": question, **outcome.summary()}
 
     @server.tool()
-    async def consult_senate(question: str, ctx: Context, context: str = "") -> dict[str, Any]:
+    async def consult_senate(question: str, ctx: Context, context: str = "", ask_first: bool = True) -> dict[str, Any]:
         """Put a hard question to a senate of AI models from competing labs, and get one ruling with its dissent.
 
         Use it where a wrong answer is expensive: a design decision, a contested claim, the review of a plan or a
@@ -97,7 +106,10 @@ def build_server(senate: Callable[[], Chamber], wait_seconds: float = WAIT_SECON
 
         question: complete in itself, because the senators see nothing of this conversation. Ask neutrally.
         context: the facts, code or documents that they need. It reaches them as it is, so keep your own opinion out
-            of it, and secrets and personal data too: the hosts of free models may store it and train on it.
+            of it, and secrets and personal data too: the hosts of free models may store it and train on it. If you
+            see that the answer depends on something that only the user knows, ask them before you call.
+        ask_first: whether the senate may ask back for one such fact before it begins. Then the status is "one question
+            first", and ``next_step`` says what to do.
 
         If the status is "in session", the ruling is not ready yet: call senate_status to get it. The ruling carries a
         bill_id. It stands unless the human user vetoes it, so tell them the id along with the ruling. By default the
@@ -107,12 +119,12 @@ def build_server(senate: Callable[[], Chamber], wait_seconds: float = WAIT_SECON
         their safeguards. If most do, there is no ruling: do not ask again or reword the question to get around that.
         """
         nonlocal latest
-        asked = (question, context)
+        asked = (question, context, ask_first)
         async with one_at_a_time:
             # A client that gave up waiting often asks again, and the server does not always hear that it has gone. That
             # must not start, and pay for, the same session twice. Nor may an app go on asking until fewer models
             # recuse themselves.
-            if (latest is None or latest.asked != asked or latest.error or latest.delivered
+            if (latest is None or latest.asked != asked or latest.error or latest.outcome and latest.delivered
                     and not latest.outcome.declined and not (await as_it_stands(latest.outcome)).veto_until):
                 if latest is not None and not latest.done.is_set():
                     raise ToolError("The senate is in session on another question. Call senate_status, which waits for "

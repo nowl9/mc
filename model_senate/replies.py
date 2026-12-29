@@ -342,6 +342,8 @@ class Docket:
     question: str
     criteria: tuple[str, ...]
     own_words: bool = False  # whether the models saw the question in the asker's own words, too
+    ask_first: str = ""  # what the Speaker wanted to know from the asker before anything else
+    reply: str = ""  # what the asker has answered, if anything
 
 
 def parse_docket(reply: str, about: bool = False) -> Docket:
@@ -357,8 +359,11 @@ def parse_docket(reply: str, about: bool = False) -> Docket:
     if not 2 <= len(criteria) <= 3:
         raise Malformed(f'"criteria" must hold two or three items, not {len(criteria)}')
     # Some models copy the brackets around what they have to fill in: "<Which plan is safer?>"
-    question, *criteria = (re.sub(r"\A<([^<>]*)>\Z", r"\1", clean(text)) for text in (question, *criteria))
-    return Docket(question, tuple(criteria))
+    first = data.get("ask_first")
+    first = first if isinstance(first, str) and in_words(first) not in NO_REASON else ""
+    question, first, *criteria = (re.sub(r"\A<([^<>]*)>\Z", r"\1", clean(text))
+                                  for text in (question, first, *criteria))
+    return Docket(question, tuple(criteria), ask_first=one_line(first))
 
 
 def _choice(said: Any, labels: Collection[str | None]) -> Any:

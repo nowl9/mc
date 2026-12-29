@@ -29,7 +29,8 @@ NOTICE = "Dry run: every model is scripted, nothing leaves this machine, and the
 
 SCENARIOS = {
     "consensus": "one senator is rate-limited, one votes for its own bill, and the floor still passes a bill",
-    "challenge": "the leading bill contains an error, a senator challenges it, and its author has to recuse itself",
+    "challenge": "the Speaker asks back first, then the leading bill contains an error, a senator challenges it, and "
+                 "its author has to recuse itself",
     "recusal": "the Speaker and a senator recuse themselves because of safeguards, and others take their places",
     "congestion": "most free endpoints are rate-limited, so there is no quorum",
 }
@@ -250,7 +251,8 @@ class ScriptedLeader(Leader):
             question = re.search(r"<question>\n(.*?)\n</question>", user, re.DOTALL)[1]
             return json.dumps({"question": question, "criteria": [
                 "Its figures and its reasoning hold", "It can be carried out with what the asker has",
-                "It says what it assumes and what is uncertain"]})
+                "It says what it assumes and what is uncertain"],
+                "ask_first": "In how many weeks must it be done?" if self.script.scenario == "challenge" else ""})
         if system == prompts.REVIEW:
             return json.dumps(opinion(user, sound=self.name != "gemini"))
 
