@@ -3975,6 +3975,18 @@ def test_second_choices_do_not_pass_an_answer_in_a_small_senate(make, rules, dec
     assert outcome.decided_by == decided_by and max(outcome.tally.points.values()) == 12, "of 18"
 
 
+@pytest.mark.parametrize("seats, decided_by", [(6, "court"), (7, "floor")])
+def test_second_choices_count_from_seven_votes_on(make, seats, decided_by):
+    """Half of the others rank it first, and the rest second: two thirds of the points, but no majority."""
+    senate, others = make(seats=seats), FAMILIES[1:seats]
+    senate.votes = {"alpha": ["bravo"]} | {name: ["alpha" if 2 * place < seats - 2 else f"{others[place - 1]} alpha"]
+                                           for place, name in enumerate(others)}
+    outcome = senate.ask()
+    label = next(bill.label for bill in outcome.bills if family(bill.author) == "alpha")
+    assert outcome.tally.points[label] >= 0.6 * 3 * seats and outcome.tally.votes[label] < 0.6 * seats
+    assert outcome.decided_by == decided_by and family(outcome.author) == "alpha"
+
+
 @cases("votes, leading", {
     "one that won": (["bA", "cA", "aB"], "so the answer that won the vote stands"),
     "one that led": (["bA", "cA", "aB", "dC"], "so the answer that led the vote stands"),
