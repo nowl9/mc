@@ -3178,6 +3178,26 @@ def test_a_speaker_that_cannot_write_a_docket_loses_the_chair(make):
     assert "there is no valid JSON object in the reply" in senate.calls[1].user
 
 
+def test_every_model_is_told_the_date_where_the_asker_is(make):
+    """Without it, a model takes what is newer than its training for a mistake, and one challenge convenes the Court."""
+    senate = make(start=Q4 + 8 * HOUR)
+    senate.challenges["golf"] = "{alpha}: its total is wrong"
+    senate.ask(context="THE CONTEXT")
+    assert set(senate.asked(*STAGES)) == {*FAMILIES[:7], *LEADERS} and len(senate.calls) == 7 + 7 + 5 + 2
+    for call in senate.calls:
+        assert "Today is Friday, 25 December 2026. " in call.user, "it is the next day already where this machine is"
+        assert "do not call it wrong or invented because you do not know it" in call.user
+    senate.chamber.consult("Q", today=date(2027, 1, 3))
+    assert "Today is Sunday, 3 January 2027. " in senate.calls[-1].user, "in Colab, the asker is somewhere else"
+
+
+def test_a_model_gives_its_reasons_before_it_decides():
+    """In a JSON reply, a verdict that comes first is a guess, and the reasons defend it."""
+    assert [*read_json(prompts.VOTE, "1st_choice")] == [
+        "dissent_note", "challenge_reason", "constitutional_challenge", "1st_choice", "2nd_choice", "3rd_choice"]
+    assert [*read_json(prompts.REVIEW, "vote")] == ["opinion", "vote"]
+
+
 def test_the_forms_in_the_prompts_are_what_the_parsers_accept():
     assert set(read_json(prompts.VOTE, "1st_choice")) == set(BALLOT_KEYS)
     assert parse_ballot(prompts.VOTE, "voter", ["Bill_X", "Bill_Y"], None).ranking == ("Bill_X", "Bill_Y")
@@ -3342,7 +3362,7 @@ def test_no_text_can_fake_the_fences_around_it(make):
         for prompt in {call.user for call in senate.calls if call.stage in ("vote", "review", "write_up")}:
             key, = {key for _, key, _ in FENCED.findall(prompt)}
             keys.append(key)
-    assert len(set(keys)) == 2 * (7 + 1 + 1), "every prompt has a key of its own, so a reply can only quote an old one"
+    assert len(set(keys)) == 2 * (7 + 2 + 1), "every prompt has a key of its own, so a reply can only quote an old one"
     assert all(re.fullmatch("[0-9a-f]{8}", key) for key in keys)
 
 
@@ -3687,17 +3707,19 @@ def test_every_justice_reads_the_top_two_bills_and_every_challenge(make):
     senate = make(seed=2)
     senate.challenges = {"golf": "{alpha}: REASON ONE", "echo": "REASON TWO", "delta": "{charlie}: REASON THREE"}
     outcome = senate.ask()
-    files = [call.user for call in senate.calls if call.stage == "review"]
-    assert len(files) == 5 and len(set(files)) == 1
-    printed = [(name, body) for name, _, body in FENCED.findall(files[0])]
+    files = [[(name, body) for name, _, body in FENCED.findall(call.user)]
+             for call in senate.calls if call.stage == "review"]
     assert outcome.court.why == ("3 senators raised a constitutional challenge.",)
     label = {family(bill.author): bill.label for bill in outcome.bills}
-    assert label["bravo"] < label["alpha"], "the leading bill has the higher label"
-    assert [name for name, _ in printed[:2]] == [label["bravo"], label["alpha"]], "which does not tell that it led"
-    assert sorted(printed[2:]) == sorted([  # a challenge that names no bill is aimed at the leading one
-        (f"Challenge to {label['alpha']}", f"{label['alpha']}: REASON ONE"),
-        (f"Challenge to {label['alpha']}", f"{label['alpha']}: REASON TWO"),
-        (f"Challenge to {label['charlie']}, which is not under review", f"{label['charlie']}: REASON THREE")])
+    assert label["bravo"] < label["alpha"], "the leading bill has the higher label, and the order does not tell it"
+    one, other = [label["bravo"], label["alpha"]], [label["alpha"], label["bravo"]]
+    assert [[name for name, _ in printed[:2]] for printed in files] == [one, other, one, other, one], (
+        "what is read first has an advantage, so it does not always have to be the same one")
+    for printed in files:
+        assert sorted(printed[2:]) == sorted([  # a challenge that names no bill is aimed at the leading one
+            (f"Challenge to {label['alpha']}", f"{label['alpha']}: REASON ONE"),
+            (f"Challenge to {label['alpha']}", f"{label['alpha']}: REASON TWO"),
+            (f"Challenge to {label['charlie']}, which is not under review", f"{label['charlie']}: REASON THREE")])
 
 
 MERIT = {name: 14 - 2 * place for place, name in enumerate(FAMILIES[:7])}  # alpha 14 ... golf 2
@@ -6699,7 +6721,7 @@ def test_a_ruling_that_is_fetched_late_tells_whether_it_can_be_vetoed(
 def test_a_failure_that_nobody_fetched_is_forgotten(make, sittings):
     senate, gate = make(), threading.Semaphore(0)
 
-    def consult(*args):
+    def consult(*args, **options):
         gate.acquire(timeout=20)
         raise SenateError("no network")
 
@@ -6737,7 +6759,7 @@ def test_the_server_answers_other_calls_during_a_session(make):
 
 def test_a_crash_is_reported_without_its_details(make, caplog):
     senate = make()
-    usual, senate.chamber.consult = senate.chamber.consult, lambda *args: {}["a secret"]
+    usual, senate.chamber.consult = senate.chamber.consult, lambda *args, **options: {}["a secret"]
 
     async def session():
         async with connect(mcp_server.build_server(lambda: senate.chamber)) as client:
@@ -6837,7 +6859,7 @@ def test_a_client_hears_that_the_server_is_alive(tmp_path, heartbeat, told):
 import sys, time
 from model_senate import chamber, mcp_server
 mcp_server.HEARTBEAT_SECONDS = {heartbeat}
-def think(self, question, context, report):
+def think(self, question, context, report, **options):
     report("thinking")
     time.sleep(1)
     raise chamber.SenateError("enough")
@@ -8580,7 +8602,8 @@ def test_a_question_is_asked_once_and_leaves_the_field_with_its_ruling(make, bro
         await poll();
         out.typed = byId.question.value;
     """, before, during, during, shown.office.call("state"))
-    assert [call[2:] for call in out["sent"] if call[0] == "ask"] == [["WHY?", "FACTS"]]
+    asked, = [call[2:] for call in out["sent"] if call[0] == "ask"]
+    assert asked[:2] == ["WHY?", "FACTS"] and abs(date.fromisoformat(asked[2]) - date.today()) <= timedelta(days=1)
     assert out["during"][:3] == ["WHY?", True, "In session"] and out["during"][3].startswith("DocketAnswers")
     assert out["after"] == ["", "FACTS", True, False, "h2"], "the next question may need the facts, or not"
     assert out["typed"] == "THE NEXT ONE"

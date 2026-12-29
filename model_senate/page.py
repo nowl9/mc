@@ -20,7 +20,7 @@ import tempfile
 import threading
 import webbrowser
 from dataclasses import asdict
-from datetime import datetime
+from datetime import date, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Collection, Mapping, Sequence
@@ -317,7 +317,8 @@ class Office:
 
         self._work(self.LOOKING, refresh, reopen=True)
 
-    def ask(self, ticket: str, question: str, context: str = "") -> None:
+    def ask(self, ticket: str, question: str, context: str = "", today: str = "") -> None:
+        """``today`` is the date in the browser. In Colab, Python runs somewhere else."""
         with self._lock:
             if ticket == self._ticket:
                 return
@@ -331,7 +332,7 @@ class Office:
             if missing := chamber.floor.missing():
                 raise SenateError(missing)
             self._ticket, self._earlier, self.problem, self.message = ticket, chamber.session, "", ""
-            self.sitting = Sitting(lambda: chamber, question, context)
+            self.sitting = Sitting(lambda: chamber, question, context, date.fromisoformat(today) if today else None)
             threading.Thread(target=self._conclude, args=(self.sitting, chamber.ledger), daemon=True).start()
 
     def veto(self, bill_id: int, reason: str) -> None:

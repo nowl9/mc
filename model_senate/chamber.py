@@ -29,7 +29,7 @@ import threading
 import time
 from collections import Counter
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import partial
 from typing import Any, Callable, Collection, Iterator, Mapping, Protocol, Sequence, TypeVar
 
@@ -281,9 +281,9 @@ class Desk:
 
 
 class Session:
-    """``closed`` names the hosts that cannot be used in this session."""
+    """``closed`` names the hosts that cannot be used in this session. ``today`` is the date where the asker is."""
 
-    def __init__(self, chamber: Chamber, roster: Roster, question: str, context: str, now: datetime,
+    def __init__(self, chamber: Chamber, roster: Roster, question: str, context: str, now: datetime, today: date,
                  progress: Callable[[str], None], closed: Collection[str] = ()):
         self.config = chamber.config
         self.chamber = chamber
@@ -291,6 +291,7 @@ class Session:
         self.question = question
         self.context = context
         self.now = now
+        self.today = today
         self._report = progress
         # Those who did not answer their latest call are asked last: the bench speaks for them if it can.
         self.silent = chamber.ledger.silent_models(now)
@@ -552,7 +553,7 @@ class Session:
         docket, framed_by = self.frame()
         self.docket, self.framed_by = docket, framed_by
         self.about |= about_refusals(docket.question)
-        brief = prompts.docket(docket.question, docket.criteria, self.context,
+        brief = prompts.docket(docket.question, docket.criteria, self.context, self.today,
                                self.question if docket.own_words else "")
         self.propose(brief)
         # In the order of merit, which decides between bills that tie.
@@ -611,7 +612,7 @@ class Session:
 
     def frame(self) -> tuple[Docket, Duty | None]:
         docket = self.ask_speaker(self.config.speaker_for(Quarter.of(self.now)), "framing the docket", prompts.FRAME,
-                                  prompts.request(self.question, self.context),
+                                  prompts.request(self.question, self.context, self.today),
                                   partial(parse_docket, about=self.about or declines(self.question)))
         if docket:
             framed, duty = docket
@@ -732,9 +733,11 @@ class Session:
 
         briefs = [(ballot.challenged, anonymise(charge(ballot), self.roster.cards[ballot.senator], brief))
                   for ballot in challenges]
-        # Sorted by their random labels, so that the order does not tell which bill led.
-        file = prompts.case_file(brief, {label: public[label] for label in sorted(reviewed)}, briefs, " ".join(why),
-                                 self.key())
+        # Sorted by their random labels, so that the order does not tell which bill led. Models favour what they read
+        # first, so every second justice reads the two in the other order.
+        files = itertools.cycle([prompts.case_file(brief, {label: public[label] for label in labels}, briefs,
+                                                   " ".join(why), self.key())
+                                 for labels in (sorted(reviewed), sorted(reviewed, reverse=True))])
         next_in_line, lock = iter(fit), threading.Lock()
 
         def deliver(opinion: Opinion) -> Opinion:
@@ -750,6 +753,7 @@ class Session:
                     if seat is None:
                         return None
                     self.sitting += (seat.model_id,)
+                    file = next(files)
                 try:
                     opinion = self.insist(seat.model_id,
                                           partial(self.ask_senator, seat, prompts.REVIEW, json_reply=True), file,
@@ -767,6 +771,8 @@ class Session:
 
         def leader(name: str) -> Opinion | None:
             read = partial(parse_opinion, justice=LEADER_TITLES[name], reviewed=reviewed)
+            with lock:
+                file = next(files)
             answer = self.ask_leader(name, prompts.REVIEW, file, read, court=True)
             return deliver(replace(answer[0], model=answer[1])) if answer else None
 
@@ -854,9 +860,10 @@ class Chamber:
     def window(self) -> timedelta:
         return timedelta(hours=self.config.pocket_sign_hours)
 
-    def consult(self, question: str, context: str = "",
-                progress: Callable[[str], None] = lambda message: None) -> Outcome:
-        """Put a question to the senate. ``progress`` hears what happens while it deliberates."""
+    def consult(self, question: str, context: str = "", progress: Callable[[str], None] = lambda message: None, *,
+                today: date | None = None) -> Outcome:
+        """Put a question to the senate. ``progress`` hears what happens while it deliberates. ``today`` is the date
+        where the asker is, if that is not this machine."""
         question, context = clean(question), clean(context)
         if not question:
             raise SenateError("There is no question to put to the senate.")
@@ -880,7 +887,8 @@ class Chamber:
         if self.ledger.midterms_due(Quarter.of(now)) and not self.whip.absent():
             midterms, scouted = self.whip.hold_midterms(now, progress=progress)
             roster = replace(self.whip.convene(now), warnings=scouted.warnings)
-        session = self.session = Session(self, roster, question, context, now, progress, closed)
+        session = self.session = Session(self, roster, question, context, now, today or now.astimezone().date(),
+                                         progress, closed)
         for text in (*(f"{self.floor.hosts[name].title}'s senators are out for this session: {reason}"
                        for name, reason in closed.items()), *cautions):
             session.warn(text)
@@ -970,8 +978,9 @@ class Sitting:
     """One session in a daemon thread. The thread only sets attributes, so it does not matter whether anybody still
     listens, and the program can exit while a model is thinking."""
 
-    def __init__(self, senate: Callable[[], Chamber], question: str, context: str):
+    def __init__(self, senate: Callable[[], Chamber], question: str, context: str, today: date | None = None):
         self.asked = (question, context)
+        self.today = today
         self.stage = "The senate is convening"
         self.outcome: Outcome | None = None
         self.error = ""
@@ -984,7 +993,7 @@ class Sitting:
             self.stage = stage
 
         try:
-            self.outcome = senate().consult(*self.asked, report)
+            self.outcome = senate().consult(*self.asked, report, today=self.today)
         except SenateError as exc:
             self.error = str(exc)
         except Exception as exc:
