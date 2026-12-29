@@ -331,7 +331,10 @@ def alive(process: int) -> bool:
 
 def booted() -> float:
     """When this computer was started, in seconds since the epoch. The numbers of processes begin anew then."""
-    return time.time() - time.clock_gettime(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC))
+    try:
+        return time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)  # which goes on while the computer sleeps
+    except (AttributeError, OSError):  # a Mac has no such clock, and goes on counting with this one
+        return time.time() - time.monotonic()
 
 
 class Ledger:
@@ -397,8 +400,8 @@ class Ledger:
     @contextlib.contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
         with self._connection() as db:
-            db.execute("BEGIN IMMEDIATE")
-            try:
+            try:  # Ctrl-C can come during the first line, too, and then the transaction has begun
+                db.execute("BEGIN IMMEDIATE")
                 yield db
                 db.execute("COMMIT")
             except BaseException:
@@ -669,13 +672,7 @@ class Ledger:
     def in_session(self, question: str, now: datetime, context: str = "") -> Iterator[Callable[[], None]]:
         """Keep a note for as long as this process holds a session, or until somebody calls what this gives. A note
         without its process is all that is left of a session that was broken off. The next session takes it away."""
-        key = f"{SESSION_IN}{os.getpid()}"
-        with self._transaction() as db:
-            for note in self._session_notes():
-                if not self._goes_on(note):
-                    db.execute("DELETE FROM meta WHERE key = ?", (f"{SESSION_IN}{note['process']}",))
-            self._set_meta(db, key, json.dumps({"convened_at": stamp(now), "question": question, "context": context,
-                                                "booted": booted(), "mark": (mark := secrets.token_hex(8))}))
+        key, mark = f"{SESSION_IN}{os.getpid()}", secrets.token_hex(8)
 
         def forget() -> None:  # but not the note of the next one, which the user can have begun by now
             with contextlib.suppress(LedgerError), self._transaction() as db:
@@ -683,8 +680,14 @@ class Ledger:
                     db.execute("DELETE FROM meta WHERE key = ?", (key,))
 
         try:
+            with self._transaction() as db:
+                for note in self._session_notes():
+                    if not self._goes_on(note):
+                        db.execute("DELETE FROM meta WHERE key = ?", (f"{SESSION_IN}{note['process']}",))
+                self._set_meta(db, key, json.dumps({"convened_at": stamp(now), "question": question,
+                                                    "context": context, "booted": booted(), "mark": mark}))
             yield forget
-        finally:
+        finally:  # also if the user presses Ctrl-C while the note is written
             forget()
 
     def add_facts(self, context: str) -> None:

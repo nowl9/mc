@@ -258,12 +258,13 @@ def _untitled(refusal: str) -> str:
     return refusal[said.end("title"):] if said and said["title"] else refusal
 
 
-def about_refusals(question: str, context: str = "") -> bool:
+def about_refusals(question: str, context: str = "", text: bool = False) -> bool:
     """Whether a good answer to this question can look like a refusal, or like a recusal. It can also take one over from
-    the context: a message that somebody wants to have in better words, or the minutes of a meeting."""
-    return any(word in f"{question}\n{context}".lower() for word in ("recus", "rescu")) or bool(
-        NO.search(question) and WORDING.search(question) or QUOTED.search(question)) or any(
-        map(declines, re.split(r"\n|(?<=[.:!?]) ", context)))
+    the context: the minutes of a meeting or, if the question asks for a ``text``, a message that somebody wants to have
+    in better words. No other sentence there matters, and no rescue: long facts nearly always hold one."""
+    return "recus" in f"{question}\n{context}".lower() or "rescu" in question.lower() or bool(
+        SLIP.search(context) or NO.search(question) and WORDING.search(question) or QUOTED.search(question)) or (
+        text and any(map(declines, re.split(r"\n|(?<=[.:!?]) ", context))))
 
 
 def _unfilled(why: str) -> bool:
@@ -417,7 +418,7 @@ def parse_ballot(reply: str, senator: str, eligible: Sequence[str], own: str | N
     if CHOICES[0] not in data:
         raise Malformed(f"missing from the ballot: {CHOICES[0]}")
     # Whatever else is missing was left blank, unless something speaks of a challenge that is not declared.
-    declared = None if any("chall" in key and said for key, said in data.items()) else False
+    declared = None if any("chall" in key and not _unfilled(str(said)) for key, said in data.items()) else False
     data = {**dict.fromkeys(BALLOT_KEYS), "constitutional_challenge": declared, **data}
     answers, ranking = _answers(data.get("answers"), eligible, own), []
     for key in CHOICES:
@@ -469,14 +470,15 @@ class Opinion:
     model: str = ""  # the exact model that wrote it
 
 
-def parse_opinion(reply: str, justice: str, reviewed: Sequence[str]) -> Opinion:
+def parse_opinion(reply: str, justice: str, reviewed: Sequence[str], labels: Collection[str] = ()) -> Opinion:
+    """``labels`` are those of all the bills in the case file. A challenge can be aimed at one that is not reviewed."""
     data = read_json(reply, "vote")
     vote = _choice(data.get("vote"), reviewed)
     if vote not in reviewed:
         raise Malformed('"vote" must be one of the bills under review', f"Choose from {', '.join(sorted(reviewed))}")
     if not isinstance(data.get("opinion"), str) or not data["opinion"].strip() or RECUSED.match(data["opinion"]):
         raise Malformed('"opinion" must give your reasons')
-    return Opinion(justice, vote, relabel(clean(data["opinion"]), reviewed), justice)
+    return Opinion(justice, vote, relabel(clean(data["opinion"]), {*reviewed, *labels}), justice)
 
 
 def compared(text: str) -> tuple[bool | None, str]:
@@ -496,7 +498,8 @@ def headline(text: str) -> str:
     """The decision in one sentence, or "" if there is none. Then the question is the headline."""
     text = re.sub(r"^[ \t]*([-*_])(?:[ \t]*\1){2,}[ \t]*$", "", text, flags=re.MULTILINE)  # a line across the page
     said = one_line(re.sub(r"(?<!\w)\*\*|\*\*(?!\w)|\A\s*(?:[#>]+|[-*])\s+", "", text), HEADLINE + 1)
-    none = re.match(r"(?:none(?! (?:of|is|are|should|can)\b)|n a|not applicable)\b|$", in_words(said))
+    none = re.match(r"\W*(?:(?:none|n\Wa|not applicable)(?=\s*(?:[^\w\s]|$)| (?:recorded|needed|required|necessary|"
+                    r"applicable|because|since|as)\b)|$)", said, re.IGNORECASE)  # but "None meets the deadline." is one
     return "" if none or len(said) > HEADLINE or declines(said) else said
 
 

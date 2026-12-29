@@ -383,7 +383,7 @@ class Session:
         self._ask_user = ask_user
         # Those who did not answer their latest call are asked last: the bench speaks for them if it can.
         self.silent = chamber.ledger.silent_models(now)
-        self.about = about_refusals(question, context)  # whether a good answer can look like a recusal
+        self.about = about_refusals(question)  # whether a good answer can look like a recusal
         self.desks = [Desk(seat, seat, answered=seat.model_id not in self.silent) for seat in roster.active]
         self.bench = Bench(roster, self.silent)
         self.warnings = list(roster.warnings)
@@ -652,7 +652,7 @@ class Session:
         docket, framed_by = self.frame()
         docket = self.inquire(docket)
         self.docket, self.framed_by = docket, framed_by
-        self.about |= about_refusals(docket.question, self.context)
+        self.about |= about_refusals(docket.question, self.context, docket.text)
         brief = prompts.docket(docket.question, docket.criteria, self.context, self.today,
                                self.question if docket.own_words else "")
         with self.meanwhile(partial(self.ask_alone, brief)) as answered_alone:
@@ -945,7 +945,8 @@ class Session:
                 try:
                     opinion = self.insist(seat.model_id,
                                           partial(self.ask_senator, seat, prompts.REVIEW, json_reply=True), file,
-                                          partial(parse_opinion, justice=seat.model_id, reviewed=reviewed))
+                                          partial(parse_opinion, justice=seat.model_id, reviewed=reviewed,
+                                                  labels=contested))
                 except (ProviderError, Malformed) as exc:
                     if getattr(exc, "kind", "") == "recused":
                         self.recuse(seat.model_id, exc)
@@ -958,7 +959,7 @@ class Session:
                 return deliver(opinion)
 
         def leader(name: str) -> Opinion | None:
-            read = partial(parse_opinion, justice=LEADER_TITLES[name], reviewed=reviewed)
+            read = partial(parse_opinion, justice=LEADER_TITLES[name], reviewed=reviewed, labels=contested)
             with lock:
                 file = next(files)
             answer = self.ask_leader(name, prompts.REVIEW, file, read, court=True)
@@ -990,8 +991,8 @@ class Session:
         majority = [opinion.opinion for opinion in opinions if opinion.vote == enacted]
         minority = [opinion.opinion for opinion in opinions if opinion.vote != enacted]
         others = [ballot for ballot in ballots if ballot.barred != enacted]  # its author has only read the other bills
-        notes = [*(charge(ballot) for ballot in others if ballot.challenged),
-                 *(ballot.dissent_note for ballot in others if ballot.dissent_note)]
+        challenges = [charge(ballot) for ballot in others if ballot.challenged]
+        notes = [*challenges, *(ballot.dissent_note for ballot in others if ballot.dissent_note)]
         labels = {bill.label for bill in self.bills()}
         # What only names bills with another conclusion is no objection to the ruling, and the Speaker does not even see
         # those bills. But most who find an error in this conclusion name another bill that comes to it.
@@ -1009,7 +1010,8 @@ class Session:
             def words(match: re.Match) -> str:
                 if match[0] not in labels:  # it is the asker's own
                     return match[0]
-                said = "this answer" if match[0] == enacted else "another answer"
+                said = ("this answer" if match[0] == enacted else
+                        "an answer with the same conclusion" if match[0] in same else "another answer")
                 before = text[:match.start()].rstrip(" \t*_>-(\"'")
                 return said if before and before[-1] not in ".!?\n" else said.capitalize()
 
@@ -1041,6 +1043,10 @@ class Session:
             self.warn("No leader could write up the ruling, so this is the winning answer as it was filed.")
 
         corrections = "\n\n".join(["\n\n## From the justices who chose it", *map(plain, majority)]) if majority else ""
+        # The Speaker leaves out the errors of an equal answer that this one does not have. Here, nobody can tell, so
+        # only the challenges to such an answer count: the Court sat because of them.
+        notes = [text for text in notes if text in challenges or enacted in (
+            named := labels.intersection(LABEL.findall(text))) or not named]
         objections = "\n".join(f"- {plain(text)}" for text in (*minority, *notes))
         return ("", winner + corrections, objections or "None recorded."), None
 
@@ -1122,7 +1128,6 @@ class Chamber:
         with contextlib.suppress(LedgerError):
             if self.ledger.note(UNTOLD):
                 outcome = replace(outcome, midterms=self.ledger.last_midterms())
-                self.ledger.take_note(UNTOLD, "")
         details = {name: value for name, value in asdict(outcome).items()
                    if name in ("docket", "framed_by", "written_by", "senators", "quorum", "stand_ins", "tally", "court",
                                "decision", "gist", "recusals", "warnings")}
@@ -1140,6 +1145,9 @@ class Chamber:
         except LedgerError as exc:  # the ruling is worth more than its record
             session.warn(f"This ruling is not on record, so it cannot be vetoed: {exc}")
             return replace(outcome, warnings=tuple(dict.fromkeys(session.warnings)))
+        if outcome.midterms:  # not before that, because the program can still end
+            with contextlib.suppress(LedgerError):
+                self.ledger.take_note(UNTOLD, "")
         if bill_id is None:
             return outcome
         return replace(outcome, bill_id=bill_id, veto_until=enacted_at + self.window,
@@ -1177,11 +1185,12 @@ class Chamber:
         if not question:
             raise SenateError("There is no question yet.")
         session, now = self.ledger.session_of(bill_id), self.now()
+        day = today or now.astimezone().date()
         writer = (session["record"].get("written_by") or {}).get("leader")
         first = next((name for name in LEADERS if LEADER_TITLES[name] == writer),
                      self.config.speaker_for(Quarter.of(now)))
         answer, duty = self._ask_one(first, "answering your question", prompts.FOLLOW_UP, prompts.follow_up(
-            self._told(session), question, today or now.astimezone().date(), f"{self.rng.getrandbits(32):08x}"),
+            self._told(session, day), question, day, f"{self.rng.getrandbits(32):08x}"),
             progress, warn, {recusal["who"] for recusal in session["record"].get("recusals", ())})
         follow_up = FollowUp(stamp(now), question, duty.leader, duty.model, answer)
         ERRAND.get().settle()
@@ -1201,14 +1210,15 @@ class Chamber:
         label = next((label for label in tally.get("order", ()) if label not in same), None)
         return (bills[label]["author"], bills[label]["body"]) if label else None
 
-    def _told(self, session: Mapping[str, Any]) -> dict[str, str]:
+    def _told(self, session: Mapping[str, Any], today: date) -> dict[str, str]:
         """What a leader gets to read about a session. Only the answer that won is whole: a dozen of them would be too
         long for some leaders."""
         long, alone = self.config.max_bill_chars, self.ledger.alone(session["id"])
         if alone and alone["leader"] in {bill["author"] for bill in session["bills"]}:
             alone = None  # it was before the Court, so it is among the others
-        asked_on, names = datetime.fromisoformat(session["convened_at"]), {
-            bill["label"]: bill["author"] for bill in session["bills"]}
+        # The ledger keeps UTC, where it is tomorrow already on every evening in America
+        asked_on = min(datetime.fromisoformat(session["convened_at"]).astimezone().date(), today)
+        names = {bill["label"]: bill["author"] for bill in session["bills"]}
         return {f"Question of {asked_on.day} {asked_on:%B %Y}": session["question"],
                 "Context": shorten(session["context"], long),
                 "Result": session["ruling"], "Objections to it": session["dissent"],

@@ -291,6 +291,7 @@ def tell(message: str) -> None:
 
 
 TERMINAL = "/dev/tty"  # and not stdin, which can hold the facts
+LINE = 1_023 if sys.platform == "darwin" else 4_095  # the bytes that it takes of one line, whatever it shows
 
 
 def somebody_is_there(options: argparse.Namespace) -> bool:
@@ -310,7 +311,7 @@ def ask_on_terminal(question: str) -> str:
     there at once. None may stay behind, or the shell would run them as commands when the session is over. And what was
     typed before the question is no answer to it."""
     import termios  # Windows has none, and no terminal of this kind
-    with open(TERMINAL, errors="replace") as terminal:  # it cuts a line at 4,095 bytes, also within a letter
+    with open(TERMINAL, "rb", buffering=0) as terminal:  # or a paste could wait in the buffer, where nobody looks
         usual = termios.tcgetattr(terminal)
 
         def more() -> bool:
@@ -325,10 +326,16 @@ def ask_on_terminal(question: str) -> str:
 
         termios.tcflush(terminal, termios.TCIFLUSH)
         tell(f"\n{question}\nYour answer, or Enter to go on without:")
-        reply = terminal.readline()
-        while more() and (line := terminal.readline()):
-            reply += line
-    return reply
+        reply = b""
+        while part := os.read(terminal.fileno(), 65536):  # one line or, without the usual mode, all that is there
+            reply += part
+            if part[-1:] in b"\r\n" and not more():
+                break
+        if max(map(len, reply.splitlines()), default=0) >= LINE:
+            tell(f"Your terminal takes only {LINE:,} characters of a line, so the rest of one is missing. To give all "
+                 "of it, press Ctrl-C and ask again with --context-file. Or press Enter to go on like this:")
+            os.read(terminal.fileno(), 65536)
+    return reply.decode(errors="replace")  # the cut can be within a letter
 
 
 def execute(options: argparse.Namespace) -> tuple[dict[str, Any], str, int]:
@@ -418,7 +425,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     except KeyboardInterrupt:
         call_off(errand)  # the calls that wait for their turn are not made, and give it back to the next question
-        tell("interrupted")
+        tell("interrupted" if errand.called_off else "interrupted, but a ruling can be on record already: see status")
         with contextlib.suppress(KeyboardInterrupt):  # many press it twice
             time.sleep(0.5)
         return 130

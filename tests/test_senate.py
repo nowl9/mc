@@ -51,7 +51,7 @@ for number in (signal.SIGHUP, signal.SIGINT):  # nohup, or "&" in a script, has 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from model_senate import cli, colab, dryrun, mcp_server, page, prompts, providers, whip  # noqa: E402
+from model_senate import cli, colab, dryrun, ledger, mcp_server, page, prompts, providers, whip  # noqa: E402
 from model_senate.chamber import (  # noqa: E402
     Alone, Chamber, Court, Duty, Outcome, Recusal, Task, anonymise, count_votes, describe)
 from model_senate.config import (  # noqa: E402
@@ -3778,6 +3778,12 @@ def test_a_ballot_counts_if_it_says_what_the_voter_wants(reply, ranking):
     assert ballot.same == ({"Bill_2": ("Bill_5",), "Bill_5": ("Bill_2",)}[ranking[0]] if "answers" in reply else ())
 
 
+@pytest.mark.parametrize("reason", ["None", "N/A", "No conflict"])
+def test_a_reason_that_is_only_filled_in_speaks_of_no_challenge(reason):
+    ballot = parse_ballot(json.dumps({"1st_choice": "Bill_1", "challenge_reason": reason}), "voter", ["Bill_1"], None)
+    assert (ballot.ranking, ballot.challenged, ballot.challenge_reason) == (("Bill_1",), None, "")
+
+
 @cases("one, other", {
     "a sign": ("-3", "3"), "another minus": ("5", "\u22125"), "in an equation": ("x = -3", "x = 3"),
     "languages": ("C++", "C#"), "a language and its successor": ("C", "C++"), "a fraction": ("1/2", "1.2"),
@@ -4696,6 +4702,13 @@ def test_the_page_shows_what_the_strong_model_says(make, browser):
     assert senate.ledger.compared()["preferred_it"] == 1
 
 
+def test_a_court_without_a_justice_has_judged_nothing(make):
+    senate = make(seats=3)
+    senate.differs, senate.review = True, lambda call: "I cannot decide"
+    assert senate.ask().decided_by == "floor"
+    assert senate.ledger.compared()["court_judged"] == 0
+
+
 def test_which_answer_the_user_prefers_reaches_the_drive(make):
     senate, saved = make(seats=5), []
     senate.differs = True
@@ -5166,6 +5179,20 @@ def test_what_the_winner_says_of_an_equal_answer_is_no_objection_to_its_own(make
     assert outcome.dissent.endswith("None recorded.")
 
 
+def test_without_a_leader_the_objections_are_about_the_ruling(make):
+    """A Speaker leaves out the errors of an equal answer that the winner does not have. Without one, nobody does."""
+    senate = make(seats=7)
+    senate.missing = dict.fromkeys(LEADERS, "not installed")
+    senate.agreed = "alpha bravo charlie delta echo"
+    senate.notes = {"bravo": "{charlie} adds up its total wrongly.", "delta": "{echo} names no source.",
+                    "foxtrot": "{delta} takes the price of 2024.", "golf": "{alpha} forgets the winter."}
+    outcome = senate.ask()
+    assert family(outcome.author) == "alpha" and outcome.dissent == "- This answer forgets the winter."
+    senate.challenges["foxtrot"] = "{bravo}: the rent leaves out the heating"  # and the Court sits because of that
+    assert senate.ask().dissent == ("- An answer with the same conclusion: the rent leaves out the heating\n"
+                                    "- This answer forgets the winter.")
+
+
 @cases("said, gist", {
     "none of them": ("None of the three offers is worth it.", "None of the three offers is worth it."),
     "none should": ("None should be accepted.", "None should be accepted."),
@@ -5174,6 +5201,16 @@ def test_what_the_winner_says_of_an_equal_answer_is_no_objection_to_its_own(make
     "a line above it": ("***\n\nRent A.", "Rent A."), "a wide line": ("Rent A.\n\n* * *", "Rent A."),
     "a power": ("It is 2**10, or **1,024**.", "It is 2**10, or 1,024."), "a number": ("-3", "-3")})
 def test_what_the_headline_keeps(said, gist):
+    assert split_ruling(f"## Decision\n\n{said}\n\n{RULED.strip()}")[0] == gist
+
+
+@cases("said, gist", {
+    "none has": ("None has a valid warranty, so buy none.", "None has a valid warranty, so buy none."),
+    "none meets": ("**None** meets the deadline.", "None meets the deadline."),
+    "none would": ("None would pass.", "None would pass."), "none at all": ("None.", ""),
+    "none, with a dash": ("None \u2013 this is a letter.", ""), "none needed": ("None needed.", ""),
+    "none because": ("None because it is a letter.", ""), "n/a": ("N/A: a plan", "")})
+def test_none_can_be_the_beginning_of_a_decision(said, gist):
     assert split_ruling(f"## Decision\n\n{said}\n\n{RULED.strip()}")[0] == gist
 
 
@@ -6244,6 +6281,8 @@ def test_nobody_reads_a_label_in_the_message_about_a_dropped_ballot(make):
     "the minutes of a meeting": ("Ann and Bob were for it. RECUSED: Dora", "It passed.\nFor: Ann, Bob\nRECUSED: Dora")})
 def test_an_answer_can_repeat_a_no_that_stands_among_the_facts(make, context, answer):
     senate = make(seats=3)
+    senate.frame = lambda call: json.dumps({
+        "question": "NEUTRAL TASK", "criteria": ["CRITERION ONE", "CRITERION TWO"], "asks_for_text": True})
     senate.propose = lambda call: answer
     senate.labels = lambda call: dict(zip([name for name in FAMILIES if name != call.who], re.findall(
         r"===== (Bill_\d+) \[", call.user), strict=False))
@@ -6251,6 +6290,25 @@ def test_an_answer_can_repeat_a_no_that_stands_among_the_facts(make, context, an
     assert outcome.ruling and not outcome.recusals
     senate.propose = lambda call: SORRY
     assert not senate.ask("Put this into better words.", "Do not say sorry. Nobody can help him.").ruling
+
+
+@pytest.mark.parametrize("facts", [
+    "He once rescued two people from the sea.", "He wrote to me:\nI can't help you with that. It is my money."])
+def test_what_stands_among_the_facts_makes_no_ruling_of_refusals(make, facts):
+    """Long facts nearly always hold such a word or such a sentence, and the question asks for no text."""
+    senate = make(seats=5)
+    senate.propose = lambda call: SORRY
+    senate.labels = lambda call: dict(zip([name for name in FAMILIES if name != call.who], re.findall(
+        r"===== (Bill_\d+) \[", call.user), strict=False))
+    outcome = senate.ask("MAY I TAKE HIS CARD?", facts)
+    assert outcome.declined and not outcome.ruling
+
+
+def test_a_refusal_does_not_become_the_question_whatever_stands_among_the_facts(make):
+    senate = make(seats=3)
+    senate.raw["chatgpt", "frame"] = [json.dumps({"question": SORRY, "criteria": ["ONE", "TWO"]})] * 2
+    outcome = senate.ask("WHO OPENS THE DOOR?", "Ann wrote:\nI'm sorry, but I can't help you with that.")
+    assert (outcome.docket.question, outcome.framed_by.leader) == ("NEUTRAL QUESTION", "Claude")
 
 
 # ------------------------------------------------------------------------------------------ the Executive
@@ -6666,6 +6724,15 @@ def test_a_ruling_whose_time_is_up_is_signed_before_the_next_session_counts_the_
     assert seen == [1, 1, 1]
 
 
+def test_the_ruling_on_the_desk_counts_for_one_point_at_the_midterms(make):
+    senate = make(bench=2, start=datetime(2026, 12, 31, 20, tzinfo=timezone.utc))
+    senate.give_merit(**dict.fromkeys(FAMILIES[:6], 1))
+    senate.favourites, senate.votes["golf"] = ["golf", *FAMILIES], ["alpha"]
+    assert family(senate.ask().author) == "golf"
+    senate.clock.moment = datetime(2027, 1, 1, 9, tzinfo=timezone.utc)
+    assert "golf" in {family(swap.unseated) for swap in senate.ask().midterms.swaps}, "level with all, and last in line"
+
+
 @pytest.mark.parametrize("count", [0, 1, 3])
 def test_the_constitution_sets_how_many_seats_are_at_stake(make, count):
     senate = make(bench=3, midterm_seats=count)
@@ -6957,13 +7024,57 @@ def test_a_session_does_not_go_on_after_a_restart_of_the_computer(tmp_path, monk
 
 
 def test_the_start_of_the_computer_stays_where_it_is_while_time_goes_by(monkeypatch):
-    from model_senate import ledger
     before = ledger.booted()
-    monkeypatch.setattr(ledger, "time", SimpleNamespace(
-        time=lambda: time.time() + 7200, clock_gettime=lambda clock: time.clock_gettime(clock) + 7200,
-        CLOCK_MONOTONIC=time.CLOCK_MONOTONIC, **{name: getattr(time, name) for name in ("CLOCK_BOOTTIME",)
-                                                 if hasattr(time, name)}))
+    later = SimpleNamespace(time=lambda: time.time() + 7200, monotonic=lambda: time.monotonic() + 7200,
+                            clock_gettime=lambda clock: time.clock_gettime(clock) + 7200)
+    if hasattr(time, "CLOCK_BOOTTIME"):  # a Mac has none
+        later.CLOCK_BOOTTIME = time.CLOCK_BOOTTIME
+    monkeypatch.setattr(ledger, "time", later)
     assert before < time.time() and abs(ledger.booted() - before) < 60
+
+
+@cases("ago, goes_on", {
+    "an older program does not say when": (None, True), "the clock was set by five minutes": (300, True),
+    "the computer was started again": (9999, False)})
+def test_whose_session_still_goes_on(tmp_path, ago, goes_on):
+    """An app can keep its MCP server, and with it an older version of this package, for weeks."""
+    ours, key = Ledger(tmp_path / "senate.db"), f"session in process {os.getppid()}"
+    ours.take_note(key, json.dumps({"convened_at": "2026-12-24T12:00:00+00:00", "question": "WHY?", "context": "",
+                                      **({} if ago is None else {"booted": ledger.booted() - ago})}))
+    assert bool(ours.cut_off()) != goes_on
+    with ours.in_session("ANOTHER", Q4):
+        pass
+    assert bool(ours.note(key)) == goes_on, "the next session takes away what is left of one that has ended"
+
+
+class Interrupted:
+    """SQLite's connection. The n-th statement that begins with this word is carried out, and then Ctrl-C arrives."""
+
+    def __init__(self, db, word: str, number: int):
+        self.db, self.word, self.left = db, word, number
+
+    def __getattr__(self, name: str):
+        return getattr(self.db, name)
+
+    def execute(self, sql: str, *args):
+        found = self.db.execute(sql, *args)
+        if sql.startswith(self.word):
+            self.left -= 1
+            if not self.left:
+                raise KeyboardInterrupt
+        return found
+
+
+@cases("word, number", {
+    "when the question has just been noted": ("COMMIT", 1), "when the next write begins": ("BEGIN", 2)})
+def test_ctrl_c_during_a_write_leaves_nothing_of_the_question(make, word, number):
+    """Whoever sees a mistake right after Enter presses it in the first second, and that is when this happens."""
+    senate = make(seats=3)
+    senate.ledger._db = Interrupted(senate.ledger._db, word, number)
+    with pytest.raises(KeyboardInterrupt):
+        senate.ask("WITHDRAWN", "PRIVATE FACTS")
+    assert senate.ledger.unfinished_sessions() == []
+    assert b"PRIVATE FACTS" not in Path(senate.ledger.path).read_bytes()
 
 
 def test_a_list_that_another_thread_stores_at_the_same_moment(make):
@@ -7395,6 +7506,14 @@ def test_no_command_starts_once_the_user_has_stopped(command, tmp_path):
     finally:
         whip.ERRAND.reset(token)
     assert not (tmp_path / "claude.jsonl").exists(), "it never ran"
+
+
+def test_ctrl_c_can_be_pressed_twice(tmp_path):
+    one = "threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start()"
+    code = STOPPED.replace(one, f"[{one.replace('0.3', 'after')} for after in (0.3, 0.6)]").format(
+        root=str(ROOT), tests=str(ROOT / "tests"), db=str(tmp_path / "senate.db"), slow="/key")
+    done = subprocess.run([sys.executable, "-B", "-c", code], cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert done.stdout.startswith("130 ") and "Traceback" not in done.stderr, done.stderr
 
 
 def deaf(tmp_path: Path) -> str:
@@ -11522,6 +11641,23 @@ def test_a_stopped_question_does_not_come_back(make, tmp_path):
     until(lambda: shown.concluded == 2)
 
 
+def test_a_question_that_is_stopped_before_it_is_noted_leaves_no_note(make):
+    """Otherwise it stays on record for as long as the whip looks for the models."""
+    senate = make(seats=3)
+    shown, floor, whip = Page(senate), senate.chamber.floor, senate.chamber.whip
+    gate, late, begun, missing, convene = threading.Event(), threading.Event(), [], floor.missing, whip.convene
+    floor.missing = lambda: (begun.append(1), len(begun) == 2 and gate.wait(20), missing())[-1]  # 1 is the page's
+    whip.convene = lambda *args, **options: (late.wait(20), convene(*args, **options))[-1]
+    shown.call("ask", "one", "ONE")
+    until(lambda: len(begun) == 2)
+    shown.call("stop", "one")
+    gate.set()
+    time.sleep(0.3)
+    left = senate.ledger.unfinished_sessions()
+    late.set()
+    assert left == []
+
+
 def test_a_question_that_was_stopped_is_not_offered_again(make):
     """A call that has begun can go on for minutes, and the user can close the program meanwhile."""
     senate = make(seats=3, workers=8)
@@ -11860,6 +11996,17 @@ def test_the_user_can_stop_instead_of_replying(make):
     assert senate.asked(*STAGES) == ["chatgpt"] and senate.ledger.recent_sessions() == []
 
 
+def test_the_date_stays_the_users_after_a_question_back(make):
+    """In Colab, Python runs where it can be tomorrow already."""
+    senate = make(seats=3, workers=8, start=datetime(2026, 12, 25, 1, tzinfo=timezone.utc))
+    senate.asks_first, shown = BUDGET, Page(senate)
+    shown.call("ask", "one", "ONE", "", "2026-12-24")
+    until(lambda: shown.state()["task"]["asks"])
+    shown.call("reply", "one", "500 euros")
+    until(lambda: shown.concluded == 1)
+    assert "Today is Thursday, 24 December 2026." in next(call.user for call in senate.calls if call.stage == "propose")
+
+
 def test_a_reply_that_comes_when_nobody_has_asked_changes_nothing(make):
     """From a second tab, for example, where the question was answered a moment ago."""
     senate = make(seats=3)
@@ -12128,6 +12275,36 @@ def test_nobody_is_asked_who_would_not_see_the_question(tmp_path):
     assert "ENDED 0" in shown and json.loads(output.split("SENT")[0])["ruling"]
 
 
+def test_a_paste_is_not_cut_where_a_terminal_hands_it_over_in_one_piece(tmp_path, monkeypatch):
+    """As in a terminal that some program has left without its canonical mode. The rest was lost without a word."""
+    monkeypatch.setitem(globals(), "SHELL", SHELL.replace("    job = os.fork()\n", (
+        "    import termios\n    usual = termios.tcgetattr(0)\n    usual[3] &= ~termios.ICANON\n"
+        "    termios.tcsetattr(0, termios.TCSANOW, usual)\n    job = os.fork()\n"), 1))
+    _, output = in_a_shell(tmp_path, r"500 euros.\nNo loan.\nIn May.\n")
+    assert json.loads(output.split("SENT")[0])["docket"]["reply"] == "500 euros.\nNo loan.\nIn May."
+
+
+def test_the_user_hears_that_the_terminal_has_cut_the_reply(tmp_path):
+    """It shows the whole paragraph here, and hands over the first 4,095 characters."""
+    shown, output = in_a_shell(tmp_path, "x" * 5000 + r"\n", "open")  # whose Enter comes a second later
+    assert "ENDED 0" in shown and "ask again with --context-file" in shown
+    assert json.loads(output.split("SENT")[0])["docket"]["reply"] == "x" * 4095
+    shown, _ = in_a_shell(tmp_path / "bin", "x" * 4000 + r"\n")
+    assert "ENDED 0" in shown and "--context-file" not in shown
+
+
+@cases("typed, how", {
+    "a reply": (r"500 euros\n", ""), "a text whose last line has no end": (r"500 euros.\n\nNo loan", "open"),
+    "Ctrl-D": (r"\x04", ""), "Ctrl-C": (r"\x03", ""), "Ctrl-C after a line": (r"500 euros\n\x03", "")})
+def test_the_terminal_is_as_it_was(tmp_path, monkeypatch, typed, how):
+    """Or the user could no longer type in the shell as before. The question changes the mode for a moment."""
+    monkeypatch.setitem(globals(), "SHELL", SHELL.replace(
+        "    job = os.fork()\n", "    import termios\n    usual = termios.tcgetattr(0)\n    job = os.fork()\n").replace(
+        '    left = ', '    os.write(1, b"AS BEFORE " if termios.tcgetattr(0) == usual else b"CHANGED ")\n    left = '))
+    shown, _ = in_a_shell(tmp_path, typed, how)
+    assert "AS BEFORE" in shown and "LEFT b''" in shown
+
+
 @pytest.mark.parametrize("stdin", [{"stdin": subprocess.DEVNULL}, {"input": "piped"}], ids=["none", "a pipe"])
 def test_nobody_is_asked_without_a_terminal(tmp_path, stdin):
     (tmp_path / "ask.py").write_text(ASK)
@@ -12290,6 +12467,28 @@ def test_a_leader_who_is_asked_back_reads_names_and_no_labels(make):
     senate.chamber.follow_up(senate.ask().bill_id, "WHY?")
     told = senate.calls[-1].user
     assert f"{model('alpha')} adds up, and {model('bravo')} forgets the wiring." in told and "Bill_" not in told
+
+
+def test_a_justice_can_spell_the_label_of_a_challenged_bill_as_it_likes(make):
+    """The prompt asks for a word about a challenge to a bill that is not under review, too."""
+    senate = make(seats=5)
+    senate.challenges["echo"] = "{delta}: its total is wrong"
+    senate.review = lambda call: json.dumps({"vote": senate.labels(call)["alpha"], "opinion": (
+        "The total of " + re.search(r"Challenge to (Bill_\d+)", call.user)[1].replace("_", " ") + " is right.")})
+    outcome = senate.ask()
+    assert not re.search(r"\bBill\b", str(page.scene(senate.chamber.session, page.Directory(None))["court"]))
+    senate.chamber.follow_up(outcome.bill_id, "WHY?")
+    assert f"The total of {model('delta')} is right." in senate.calls[-1].user
+
+
+def test_nobody_is_asked_tomorrow(make):
+    """The ledger keeps UTC. On an evening in America, that is the next day already."""
+    senate = make(seats=3, start=datetime(2026, 12, 30, 1, tzinfo=timezone.utc))
+    evening = date(2026, 12, 29)
+    bill = senate.chamber.consult("WHY?", today=evening).bill_id
+    senate.chamber.follow_up(bill, "AND IN WINTER?", today=evening)
+    assert "Today is Tuesday, 29 December 2026." in senate.calls[-1].user
+    assert "Question of 29 December 2026" in senate.calls[-1].user
 
 
 @pytest.mark.parametrize("judged", [False, True], ids=["without a vote", "before the Court"])
