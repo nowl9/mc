@@ -3778,6 +3778,30 @@ def test_a_ballot_counts_if_it_says_what_the_voter_wants(reply, ranking):
     assert ballot.same == ({"Bill_2": ("Bill_5",), "Bill_5": ("Bill_2",)}[ranking[0]] if "answers" in reply else ())
 
 
+@cases("answers, choice, meant", {
+    "a word more": ({"Bill_2": "Bill 7", "Bill_4": "Bill 7"}, "Bill_7: rent", "Bill_2"),
+    "a word less": ({"Bill_2": "Rent Office B", "Bill_4": "Rent Office A"}, "Office A", "Bill_4"),
+    "two that fit": ({"Bill_2": "Rent Office B", "Bill_4": "Rent Office A"}, "Rent", None),
+    "the opposite": ({"Bill_2": "Not Office A", "Bill_4": "Office B"}, "Office A", None),
+    "the opposite, the other way round": ({"Bill_2": "Office A", "Bill_4": "Office B"}, "Don't rent Office A", None),
+    "its own answer, which is not on the paper": ({"Bill_2": "Office A", "Bill_4": "Office A"}, "Office B", None),
+    "a part of a word": ({"Bill_2": "Java", "Bill_4": "C"}, "C++", None),
+})
+def test_a_voter_can_name_the_answer_in_a_few_words_more_or_less(answers, choice, meant):
+    """The first two are real, by Qwen 2.5 and by Llama. Each of them lost its vote by it."""
+    reply = ballot_json(choice, answers=answers)
+    if meant:
+        assert parse_ballot(reply, "voter", ["Bill_2", "Bill_4"], "Bill_1").ranking == (meant,)
+        return
+    with pytest.raises(Malformed, match="is not on the ballot paper"):
+        parse_ballot(reply, "voter", ["Bill_2", "Bill_4"], "Bill_1")
+
+
+def test_a_choice_that_is_left_open_is_no_answer():
+    reply = ballot_json("Bill_2", answers={"Bill_2": "Buy", "Bill_4": "None of them"})
+    assert parse_ballot(reply, "voter", ["Bill_2", "Bill_4"], "Bill_1").ranking == ("Bill_2",)
+
+
 @pytest.mark.parametrize("reason", ["None", "N/A", "No conflict"])
 def test_a_reason_that_is_only_filled_in_speaks_of_no_challenge(reason):
     ballot = parse_ballot(json.dumps({"1st_choice": "Bill_1", "challenge_reason": reason}), "voter", ["Bill_1"], None)

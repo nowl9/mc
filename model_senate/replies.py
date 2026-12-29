@@ -80,12 +80,13 @@ def in_words(text: str) -> str:
 
 
 QUOTES = "\"'`*_\u2018\u2019\u201a\u201c\u201d\u201e\u00ab\u00bb"
+NEGATION = re.compile(r"\b(?:no|not|none|never|neither|nor|without|against|avoid)\b|n['\u2019]t\b")
 
 
 def as_answer(text: str) -> str:
     """An answer as it is compared with others. Only its case, and the marks around its words, do not count: "-3" is not
     "3", "C++" is not "C", and "4:25" is not "4.25"."""
-    words = (word.lstrip(QUOTES).rstrip(QUOTES + ".,;:!?\u2026") for word in text.lower().split())
+    words = (word.lstrip(QUOTES).rstrip(QUOTES + ".,;:!?\u2026") for word in text.lower().replace("_", " ").split())
     return " ".join(word for word in words if word)
 
 
@@ -413,6 +414,18 @@ def _answers(said: Any, eligible: Sequence[str], own: str | None) -> dict[str, s
     return {label: found[label] for label in eligible if label in found}
 
 
+def _meant(said: str, answers: Mapping[str, str]) -> str | None:
+    """The first bill on the paper whose answer the voter names in the place of a label: in the same words or, if only
+    one of the answers fits, in some words more or less. "Bill 7: rent" is "Bill 7", but "not office A" is not "A"."""
+    def fits(words: str) -> bool:
+        short, long = sorted((words, said), key=len)
+        return f" {short} " in f" {long} " and not NEGATION.search(long.replace(short, "", 1))
+
+    said = as_answer(said)
+    found = {said} & {*answers.values()} or {words for words in answers.values() if said and fits(words)}
+    return next(label for label, words in answers.items() if words in found) if len(found) == 1 else None
+
+
 def parse_ballot(reply: str, senator: str, eligible: Sequence[str], own: str | None) -> Ballot:
     """Read a ballot, and enforce the self-voting ban: only the labels in ``eligible`` can be ranked."""
     data = read_json(reply, CHOICES[0])
@@ -426,9 +439,8 @@ def parse_ballot(reply: str, senator: str, eligible: Sequence[str], own: str | N
     answers, ranking = _answers(data.get("answers"), eligible, own), []
     for key in CHOICES:
         choice = _choice(data[key], (*eligible, own))
-        if choice not in (*eligible, own):
-            # Some name the answer instead of a bill that gives it. Then it is the first of them on the paper.
-            choice = next((label for label, words in answers.items() if words == as_answer(str(choice))), choice)
+        if choice is not None and choice not in (*eligible, own):
+            choice = _meant(str(choice), answers) or choice
         if choice is None:
             continue
         if choice == own:
