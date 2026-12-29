@@ -11010,12 +11010,15 @@ def test_the_page_brings_back_the_question_of_a_session_that_was_cut_off(make, b
         out.told = notice().textContent;
         type(byId.question, 'SOMETHING ELSE'); type(byId.context, '');
         await click(named(notice(), 'button', 'Put it back into the box'));
+        out.first = [byId.question.value];
+        await click(named(notice(), 'button', 'Replace what you have typed?'));
         Object.assign(out, {box: [byId.question.value, byId.context.value], gone: !notice(), open: facts.open,
           focus: document.activeElement === byId.question, sent: sent.filter(([name]) => name === 'again')});
         await poll();
         out.stays = !notice();
     """, state)
     assert out["told"] == "The program ended before the senate had answered “WHY? AND HOW?”Put it back into the box"
+    assert out["first"][0] == "SOMETHING ELSE", "it asks before it takes away what the user has typed"
     assert out["box"] == ["THE OLD QUESTION", "THE OLD FACTS"] and out["sent"] == [["again", 0, True]]
     assert out["gone"] and out["focus"] and out["open"] and out["stays"]
     assert shown.call("ask", "a click", "WHY?")["cut_off"] == ""
@@ -13733,6 +13736,21 @@ def test_who_has_asked_for_notes_hears_that_they_are_there(make, browser):
     assert told.startswith(f"The notes are among your facts. {CARE}") and facts == done["view"]["notes"]["text"]
     told, facts = browser(steps, idle, during, done)["told"]
     assert told.startswith(CARE) and facts == "", "in a tab that was open and has not asked"
+
+
+def test_whoever_only_listens_hears_that_there_are_no_notes(make, browser):
+    """The reason stands beside the button, where a screen reader does not speak up by itself."""
+    senate = make(seats=3)
+    senate.down = dict.fromkeys(LEADERS, ProviderError("busy", "overloaded"))
+    shown = Page(senate)
+    idle = shown.office.call("state")
+    shown.call("look_up", "1000000000000-1", "HOW MUCH?")
+    until(lambda: shown.concluded == 1)
+    told = browser("""
+        Date.now = () => 1e12; Math.random = () => 1;
+        type(byId.question, 'HOW MUCH?'); await click(byId['look-up']); out.told = byId.now.textContent;
+    """, idle, shown.office.call("state"))["told"]
+    assert told.startswith(f"There are no notes. {CARE}")
 
 
 def test_what_the_speaker_wanted_to_know_is_no_link_either(make, browser):

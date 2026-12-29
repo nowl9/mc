@@ -109,7 +109,7 @@
 .ms .text ul, .ms .text ol, .ms .steps { padding-left: 1.35em; } .ms .text li + li, .ms .text li > * + *, .ms .steps li + li { margin-top: 6px; }
 .ms .wide { overflow-x: auto; }
 .ms table { border-collapse: collapse; font-size: 14px; line-height: 1.4; }
-.ms tr, .ms th, .ms td { background: none; color: inherit; }
+.ms table, .ms tr, .ms th, .ms td { background: none; color: inherit; }
 .ms th, .ms td { text-align: left; vertical-align: top; padding: 7px 18px 7px 0; border-bottom: 1px solid var(--line); overflow-wrap: normal; }
 .ms th { font-weight: 600; color: var(--dim); }
 
@@ -236,6 +236,7 @@ const careful = (title, warning, costs, work) => button(title, ({target, detail}
   target.dataset.sure = sure ? '' : 'yes'; target.textContent = sure ? title : warning;
   if (sure) work();
 });
+const typing = () => $('question').value.trim() || $('context').value.trim();
 
 /* The little Markdown that models use: headings, lists, tables, code, rules, bold and italics. */
 const lines = source => source.split('\n').flatMap((line, at) => at ? [el('br'), line] : line);
@@ -409,7 +410,7 @@ const lost = error => {
     : 'The program has stopped (' + error.message + '). Start it again with: python3 -m model_senate.page'}]);
 };
 const notices = items => draw($('notices'), items, item => el('div', {class: item.bad ? 'notice bad' : 'notice'}, linked(item.text),
-  item.key === 'cut off' && el('div', {class: 'bar', style: 'margin-top:8px'}, button('Put it back into the box', () => refill(0, true)))));
+  item.key === 'cut off' && el('div', {class: 'bar', style: 'margin-top:8px'}, careful('Put it back into the box', 'Replace what you have typed?', typing, () => refill(0, true)))));
 
 /* What changes with every second. */
 const tick = () => {
@@ -491,7 +492,7 @@ const lookup = () => {
     const place = [field.selectionStart, field.selectionEnd];
     if (notes.text) field.value = [typed(noted, notes.text), notes.text].filter(Boolean).join('\n\n');
     if (document.activeElement === field) field.setSelectionRange(...place);
-    field.closest('details').open = true; searched = ''; noted = notes.text || noted; ended = notes.text ? 'The notes are among your facts.' : '';
+    field.closest('details').open = true; searched = ''; noted = notes.text || noted; ended = notes.text ? 'The notes are among your facts.' : 'There are no notes.';
   }
   $('look-up').textContent = view.task && view.task.kind === 'look-up' ? 'Looking it up …' : notes ? 'Look it up again' : 'Look it up for me';
   $('look-up').hidden = !searcher; $('look-up').disabled = !!view.task;
@@ -574,8 +575,8 @@ const veto = ({bill_id, veto_until}, title) => field(bill_id, veto_until
   : {title: 'It turned out wrong', hint: 'What was wrong? This stays in your own record.', submit: 'Mark it as wrong', send: reason => act('veto', bill_id, reason, true)});
 const desk = open => {
   /* A card whose field is open stays when its ruling is signed meanwhile: the reason is as good for a recall. */
-  const here = [...$('bills').children].map(card => card.dataset.key), typing = ({bill_id}) => drafts[(view.demo ? 'demo ' : '') + bill_id] !== undefined;
-  const cards = [...open, ...view.rulings.filter(each => each.status === 'signed' && here.includes(String(each.bill_id)) && typing(each))];
+  const here = [...$('bills').children].map(card => card.dataset.key), vetoing = ({bill_id}) => drafts[(view.demo ? 'demo ' : '') + bill_id] !== undefined;
+  const cards = [...open, ...view.rulings.filter(each => each.status === 'signed' && here.includes(String(each.bill_id)) && vetoing(each))];
   $('desk').hidden = !view.veto_hours;
   $('desk').classList.toggle('waiting', open.length > 0);
   $('count').hidden = !open.length; $('count').textContent = open.length;
@@ -629,7 +630,7 @@ const exchanged = ({question, leader, model, answer, doing, failed}) => el('div'
   answer ? [el('p', {class: 'small dim by of-speaker'}, `${leader}’s own view (${model}). Nobody has voted on it.`), text(answer)]
     : el('p', {class: 'small dim'}, doing ? doing + ' …' : linked(failed)));
 /* The question and its facts go back into their fields, with the reason why the answer was rejected. */
-const again = id => careful('Ask again', 'Replace what you have typed above?', () => $('question').value.trim() || $('context').value.trim(),
+const again = id => careful('Ask again', 'Replace what you have typed above?', typing,
   () => { refill(id); show($('form'), 'start'); $('question').focus({preventScroll: true}); });
 
 /* The part of a text that can stand alone, and the rest. */
