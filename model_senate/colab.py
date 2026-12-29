@@ -166,13 +166,16 @@ def replaced(work: Path | str) -> bool:
     return kept.exists() and not (note.exists() and Path(work).exists() and note.read_text() == fingerprint(kept))
 
 
-def deliver(ledger: Ledger, name: str) -> str:
-    """Copy the ledger to the folder in Google Drive, where SQLite cannot work directly. Returns its fingerprint."""
+def deliver(ledger: Ledger, name: str, old: str = "") -> str:
+    """Copy the ledger to the folder in Google Drive, where SQLite cannot work directly. Returns its fingerprint. With
+    ``old``, the one that is there keeps that name, but not before the new one is complete."""
     copy = Path(f"{ledger.path}.copy")
     try:
         ledger.copy_to(copy)
         KEPT.mkdir(exist_ok=True)  # but not the folder above it: without that one, Drive is no longer connected
         shutil.copyfile(copy, KEPT / f"{name}.new")
+        if old:
+            os.replace(KEPT / name, KEPT / old)
         os.replace(KEPT / f"{name}.new", KEPT / name)
         return fingerprint(copy)
     finally:
@@ -180,7 +183,10 @@ def deliver(ledger: Ledger, name: str) -> str:
 
 
 def aside() -> str:
-    return f"senate-{datetime.now():%Y%m%d-%H%M%S}.db"
+    """A name in that folder that no file has yet."""
+    now = f"senate-{datetime.now():%Y%m%d-%H%M%S}"
+    return next(name for name in (f"{now}.db", *(f"{now}-{more}.db" for more in range(2, 1000)))
+                if not (KEPT / name).exists())
 
 
 def restore(work: Path) -> str:
@@ -217,9 +223,8 @@ def save(ledger: Ledger) -> None:
     name = ""
     with _door:
         try:
-            if replaced(ledger.path):
-                os.replace(KEPT / "senate.db", KEPT / (name := aside()))
-            note_of(ledger.path).write_text(deliver(ledger, "senate.db"))
+            name = aside() if replaced(ledger.path) else ""
+            note_of(ledger.path).write_text(deliver(ledger, "senate.db", name))
         except OSError as exc:
             raise SenateError(f"The ledger could not be copied to your Google Drive: {exc}. Tick "
                               "remember_in_google_drive above and run the cell again.") from exc

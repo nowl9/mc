@@ -63,6 +63,7 @@ class Errand:
         self._called_off = threading.Event()
         self._settled = False
         self._lock = threading.Lock()
+        self.forget: Callable[[], None] = lambda: None  # takes what is on record already away again
 
     @property
     def called_off(self) -> bool:
@@ -620,10 +621,11 @@ class Whip:
                 f"but {series(host.KEY for host in away)} cannot be used here. Others sit in for now, and the midterms "
                 "wait. To give up a host for good, take it out of the rule hosts.")
 
-    def hold_midterms(self, now: datetime, *, again: bool = False,
+    def hold_midterms(self, now: datetime, *, again: bool = False, signs: bool = False,
                       progress: Callable[[str], None] = lambda message: None) -> tuple[Midterms | None, Roster]:
         """Hold this quarter's midterms, for which the scout looks up the best models that can be had now. None if they
-        were already held and ``again`` is not set. The roster is the one before, with the scout's warnings."""
+        were already held and ``again`` is not set. The roster is the one before, with the scout's warnings. ``signs``
+        says that they come with a question whose ruling will sign what is on the desk, so that counts already."""
         if absent := self.absent():
             raise WhipError(absent)
         quarter = Quarter.of(now)
@@ -638,6 +640,9 @@ class Whip:
             if last and last.quarter != str(quarter):  # those who lost a seat then have sat out their term
                 seats = [replace(seat, status="bench") if seat.status == "unseated" else seat for seat in seats]
             newcomers = {seat.model_id for seat in seats} - have_sat if have_sat else ()
+            for bill in self.ledger.pending_bills() if signs else ():
+                score = scores.get(bill["author"], Score(bill["author"]))
+                scores = {**scores, bill["author"]: replace(score, score=score.score + 1)}
             seats, swaps = elect(seats, scores, self.config.midterm_seats, newcomers, standings)
             if self.config.midterm_successions:
                 seats, successions = succeed(seats, scores, standings)

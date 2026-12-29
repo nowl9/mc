@@ -73,6 +73,12 @@ def in_words(text: str) -> str:
     return " ".join(re.findall(r"\w+", text)).lower()
 
 
+def in_brief(text: str) -> str:
+    """The answer of a bill as the voter has put it, without what makes no other answer of it: Markdown, quotation
+    marks, and punctuation behind a word. A sign does: C++ is not C#, and -5 is not 5."""
+    return " ".join(re.sub(r"[*_`\"'\u2018-\u201f]|[.,;:!?]+(?=\s|\Z)", " ", text).lower().split())
+
+
 def relabel(text: str, labels: Collection[str | None]) -> str:
     """The text with these labels as they are printed, however it spells them. Any other number stays as it is, because
     it can belong to a bill of the asker's own."""
@@ -388,9 +394,10 @@ def _choice(said: Any, labels: Collection[str | None]) -> Any:
 
 def _answers(said: Any, eligible: Sequence[str]) -> dict[str, str]:
     """The answer of each bill in the voter's words. Whatever is said here, it never costs the vote."""
-    found = {_choice(name, eligible): in_words(text) for name, text in (said if isinstance(said, dict) else {}).items()
-             if isinstance(text, str)}
-    return {label: found[label] for label in eligible if found.get(label, "") not in ("", "none", "null", "n a")}
+    found = {_choice(name, eligible): in_brief(text) for name, text in (said if isinstance(said, dict) else {}).items()
+             if isinstance(text, str) and in_words(text) not in ("", "none", "null", "n a")
+             and not LABEL.fullmatch(relabel(text, eligible).strip())}  # some name another bill instead of an answer
+    return {label: found[label] for label in eligible if label in found}
 
 
 def parse_ballot(reply: str, senator: str, eligible: Sequence[str], own: str | None) -> Ballot:
@@ -402,8 +409,9 @@ def parse_ballot(reply: str, senator: str, eligible: Sequence[str], own: str | N
     answers, ranking = _answers(data.get("answers"), eligible), []
     for key in CHOICES:
         choice = _choice(data[key], (*eligible, own))
-        # Some name the answer instead of a bill that gives it. Then it is the first of them on the paper.
-        choice = next((label for label, words in answers.items() if words == in_words(str(choice))), choice)
+        if choice not in (*eligible, own):
+            # Some name the answer instead of a bill that gives it. Then it is the first of them on the paper.
+            choice = next((label for label, words in answers.items() if words == in_brief(str(choice))), choice)
         if choice is None:
             continue
         if choice == own:

@@ -2347,6 +2347,22 @@ def test_the_best_of_all_keys_found_the_senate(make):
     assert sorted(senate.seated()) == ["delta", "foxtrot"]
 
 
+@pytest.mark.parametrize("differs", [False, True], ids=["they agree", "the Court decides between the two"])
+def test_a_leader_before_the_court_is_no_model_of_openrouter(make, differs):
+    """Or OpenRouter's key would not be a new one, and its better models would wait for the midterms."""
+    senate = make(seats=1, max_seats=3)
+    names = ("bravo", "charlie", "delta")
+    senate.catalogue += [entry(f"{name}/{name}-120b", pricing=PAID) for name in names]
+    scouted(senate, arena=[title("alpha"), *NOBODIES, *map(title, names)])
+    serve(senate, "nvidia", *(twin(f"{name}/{name}-120b@nvidia") for name in names))
+    senate.router._key, senate.differs = "", differs
+    assert (senate.ask().court is not None) == differs
+    assert senate.chamber.whip.known_hosts() == {"nvidia"}
+    senate.router._key = KEY
+    senate.chamber.roster()
+    assert "alpha" in senate.seated()
+
+
 def test_a_new_host_whose_list_cannot_be_read_joins_later(make):
     senate = make(seats=1, bench=1)
     senate.catalogue.append(entry("charlie/charlie-120b", pricing=PAID))
@@ -3703,6 +3719,34 @@ def test_which_bills_a_voter_calls_the_same_answer(said, same):
     assert ballot == Ballot("voter", ("Bill_1",), barred="Bill_2", same=same)
 
 
+SWAPPED = {"Bill_1": "Bill_3", "Bill_2": "null", "Bill_3": "Bill_1", "Bill_4": "null"}
+
+
+@cases("said, votes, ranking", {
+    "two labels swapped": (SWAPPED, ("Bill_3", "Bill_1", "null"), ("Bill_3", "Bill_1")),
+    "one label everywhere": (dict.fromkeys([*SWAPPED], "Bill_4"), ("Bill_4",), ("Bill_4",)),
+})
+def test_a_label_among_the_answers_does_not_move_the_vote(said, votes, ranking):
+    """Both are ballots of Qwen 2.5 3B, word for word."""
+    ballot = parse_ballot(ballot_json(*votes, answers=said), "voter", [*SWAPPED], "Bill_5")
+    assert (ballot.ranking, ballot.same) == (ranking, ())
+
+
+def test_a_label_among_the_answers_does_not_hide_a_vote_for_oneself():
+    with pytest.raises(Malformed, match="1st_choice is the voter's own bill"):
+        parse_ballot(ballot_json("Bill_4", answers={"Bill_1": "Bill_4"}), "voter", ["Bill_1", "Bill_2"], "Bill_4")
+
+
+@cases("one, other", {
+    "languages": ("C++", "C#"), "a language and its successor": ("C", "C++"), "a gain and a loss": ("5%", "-5%"),
+    "another minus": ("5", "\u22125"), "more and less": ("> 3 years", "< 3 years"), "grades": ("A+", "A-"),
+})
+def test_a_sign_makes_another_answer(one, other):
+    said = {"Bill_1": one, "Bill_2": other, "Bill_3": f"**{one.lower()}**."}
+    ballot = parse_ballot(ballot_json("Bill_1", answers=said), "voter", ["Bill_1", "Bill_2", "Bill_3"], None)
+    assert ballot.same == ("Bill_3",)
+
+
 def test_a_ballot_need_not_say_anything_about_equal_answers():
     assert parse_ballot(ballot_json("Bill_1"), "voter", ["Bill_1", "Bill_3"], None).same == ()
 
@@ -3807,6 +3851,36 @@ def test_answers_with_the_same_conclusion_count_together(votes, winner):
     assert tally(*votes, points_from=99).winner == winner
 
 
+def test_one_misread_ballot_does_not_turn_the_vote(make):
+    senate = make(seats=5)
+    senate.votes = {"alpha": ["bravo"], "bravo": ["alpha"], "charlie": ["alpha"], "delta": ["bravo"]}
+    usual = senate.vote
+
+    def vote(call):
+        if call.who != "echo":
+            return usual(call)
+        one, two = senate.labels(call)["alpha"], senate.labels(call)["bravo"]
+        return ballot_json(two, one, answers={one: two, two: one})
+
+    senate.vote = vote
+    outcome = senate.ask()
+    assert (family(outcome.author), outcome.decided_by) == ("bravo", "floor"), "three of five have put it first"
+    senate.chamber.veto(outcome.bill_id, "no")
+    assert senate.merit()["echo"] == -2
+
+
+def test_three_languages_are_not_one_answer(make):
+    senate = make()
+    says = dict(zip(FAMILIES, ("C++", "C++", "C++", "C#", "C#", "C", "C"), strict=False))
+    camps = {"alpha": "bravo", "bravo": "alpha", "charlie": "alpha", "delta": "echo", "echo": "delta",
+             "foxtrot": "golf", "golf": "foxtrot"}
+    senate.vote = lambda call: ballot_json(senate.labels(call)[camps[call.who]], answers={
+        label: says[name] for name, label in senate.labels(call).items() if name != call.who})
+    outcome = senate.ask("C, C++ or C#?")
+    assert outcome.decided_by == "court" and max(outcome.tally.votes.values()) == 2, "three camps of three, two and two"
+    assert "All 7 answers came to this conclusion" not in outcome.decision
+
+
 def test_no_ballot_counts_for_its_authors_own_bill_through_another_one():
     result = tally("aB=C", "bA=C", "cA=B", "dA=BC", "eD", points_from=99)
     assert result.votes == {"A": 3, "B": 3, "C": 3, "D": 1, "E": 0, "F": 0, "G": 0}
@@ -3857,7 +3931,28 @@ def test_second_choices_do_not_pass_an_answer_in_a_small_senate(make, rules, dec
     assert outcome.decided_by == decided_by and max(outcome.tally.points.values()) == 12, "of 18"
 
 
+@cases("votes, leading", {
+    "one that led": (["bA", "cA", "aB"], "so the answer that led the vote stands"),
+    "each has one vote": (["bAC", "cBA", "aCB"], (
+        "so of the answers that led the vote, the one whose author has the most merit stands")),
+    "nobody voted": ([], "so the answer whose author has the most merit stands"),
+})
+def test_only_an_answer_that_led_the_vote_is_said_to_have_led_it(votes, leading):
+    counted = tally(*votes, labels="ABC", points_from=7)
+    split = Court(("WHY",), counted.order[:2], (), tuple(Opinion(who, who, "") for who in counted.order[:2]))
+    for court, decided_by in ((split, "court"), (replace(split, opinions=()), "plurality")):
+        assert leading in describe(decided_by, counted.order[0], counted, court, 3)
+
+
 FIVE = ["bA", "cA", "dA", "eA", "fA", "gB", "aB"]
+
+
+def test_a_winner_with_fewer_votes_than_another_answer_is_explained():
+    counted = tally("bA=C", "cB", "dA=BC", "eB=AC", "fA=BC", "gA=BC", "aC=B", points_from=7)
+    assert counted.winner == "A" and counted.votes["A"] < max(counted.votes.values())
+    assert describe("floor", "A", counted, None, 7).endswith(
+        " Of those with enough votes, this one has the most first choices.")
+    assert "first choices" not in describe("floor", "A", tally(*FIVE, points_from=7), None, 7)
 
 
 @cases("votes, opinions, told", {
@@ -4451,20 +4546,19 @@ def test_a_speaker_that_forgets_the_comparison_costs_nothing(make):
 
 
 @cases("numbers, told", {
-    "too few": ((4, 3, 0, 0, 0), ""),
-    "all the same": ((5, 5, 0, 0, 0), (
+    "too few": ((4, 3, 0, 0, 0, 0), ""),
+    "all the same": ((5, 5, 0, 0, 0, 0), (
         "One strong model, asked alone, came to the same conclusion as the senate in 5 of 5 questions. That is still "
         "too little to judge by.")),
-    "nobody has judged": ((20, 14, 2, 0, 0), (
+    "nobody has judged": ((20, 14, 5, 2, 0, 0), (
         "One strong model, asked alone, came to the same conclusion as the senate in 14 of 20 questions. Where they "
-        "differed, the Supreme Court chose its answer twice.")),
-    "somebody has": ((40, 30, 0, 3, 1), (
-        "One strong model, asked alone, came to the same conclusion as the senate in 30 of 40 questions. Where they "
-        "differed, the Supreme Court never chose its answer. You found the senate's answer better 3 times, and the "
-        "single one once.")),
+        "differed, the Supreme Court had to choose between the two 5 times, and chose the single answer twice.")),
+    "somebody has": ((40, 30, 0, 0, 3, 1), (
+        "One strong model, asked alone, came to the same conclusion as the senate in 30 of 40 questions. You found the "
+        "senate's answer better 3 times, and the single one once.")),
 })
 def test_the_comparison_in_words(numbers, told):
-    names = ("questions", "same", "court_chose_it", "preferred_the_senate", "preferred_it")
+    names = ("questions", "same", "court_judged", "court_chose_it", "preferred_the_senate", "preferred_it")
     assert cli.compared_text(dict(zip(names, numbers, strict=True))) == told
 
 
@@ -4575,10 +4669,74 @@ def test_the_single_answer_without_a_ruling(make, browser, shown_alone):
     assert ("WHAT CLAUDE SAYS, ASKED ALONE" in printed) == shown_alone
 
 
+def test_the_court_has_not_refused_what_it_has_never_seen(make):
+    senate = make()
+    senate.differs = True
+    senate.challenges["golf"] = "{alpha}: its total is wrong"  # so it sits for that, and does not get to see it
+    for number in range(5):
+        senate.ask(f"QUESTION {number}")
+    numbers = senate.ledger.compared()
+    assert (numbers["questions"], numbers["same"], numbers["court_judged"], numbers["court_chose_it"]) == (5, 0, 0, 0)
+    assert "Supreme Court" not in cli.compared_text(numbers)
+    senate.challenges.clear()
+    senate.ask()
+    assert "the Supreme Court had to choose between the two once, and never chose the single answer." in (
+        cli.compared_text(senate.ledger.compared()))
+
+
+@cases("senates, its, told", {
+    "both": (2, 1, "You found the senate's answer better twice, and the single one once."),
+    "only the senate's": (3, 0, "You found the senate's answer better 3 times, and never the other one."),
+    "only the single one": (0, 1, "You found the single model's answer better once, and never the other one."),
+})
+def test_what_the_user_has_preferred_in_words(senates, its, told):
+    assert told in cli.compared_text({"questions": 20, "same": 9, "court_judged": 4, "court_chose_it": 1,
+                                      "preferred_the_senate": senates, "preferred_it": its})
+
+
+@pytest.mark.parametrize("speaker", [True, False], ids=["written up", "as it was filed"])
+def test_nobody_objects_to_an_answer_that_nobody_has_read(make, speaker):
+    senate = make()
+    senate.differs, senate.opinions = True, dict.fromkeys(("bravo", "charlie", "delta", "gemini"), "alone")
+    senate.notes["echo"] = "The strongest answers forget that the lease ends in May."
+    if not speaker:
+        usual = senate.write_up
+        senate.write_up = lambda call: usual(call) if "stop there" in call.system else "no ruling"
+    outcome = senate.ask()
+    assert outcome.author == "Claude" and "lease" not in outcome.dissent
+    assert not any("lease" in call.user for call in senate.calls[-1:] if call.stage == "write_up")
+
+
+@cases("alone, differs, leaders, senators", {
+    "without the single answer": (False, False, 2, 12), "with the same conclusion": (True, False, 3, 12),
+    "with another one": (True, True, 5, 15)})
+def test_how_many_calls_a_question_takes(make, alone, differs, leaders, senators):
+    senate = make(seats=6, answer_alone=alone)
+    senate.differs = differs
+    senate.ask()
+    asked = [call.who in LEADERS for call in senate.calls]
+    assert (asked.count(True), asked.count(False)) == (leaders, senators)
+    told = " ".join((ROOT / "model_senate/README.md").read_text("utf-8").split())
+    assert "is one more call to a leader for each question" in told
+    assert "up to two more calls to leaders, and three more requests to senators" in told
+
+
+def test_the_readme_says_when_the_single_answer_leads_to_a_bill(make, anthropic_sdk):
+    """Without a login, Claude answers through its key as a justice, and the Court only sits because of that answer."""
+    senate = make(seats=6)
+    senate.differs = True
+    senate.chamber.leaders["claude"] = Claude(CONFIG, "key")
+    anthropic_sdk.reply = lambda request: senate.reply("claude", request["system"], request["messages"][0]["content"])
+    senate.ask()
+    assert [request["model"] for request in anthropic_sdk.requests] == ["claude-opus-5-6"]
+    told = " ".join((ROOT / "model_senate/README.md").read_text("utf-8").split())
+    assert "if Claude only has an `ANTHROPIC_API_KEY`, its part in them is billed" in told
+
+
 def test_the_record_of_the_senate_against_one_strong_model(make):
     senate = make(seats=3)
     assert senate.ledger.compared() == {
-        "questions": 0, "same": 0, "court_chose_it": 0, "preferred_the_senate": 0, "preferred_it": 0}
+        "questions": 0, "same": 0, "court_judged": 0, "court_chose_it": 0, "preferred_the_senate": 0, "preferred_it": 0}
     senate.ask()
     senate.differs = True
     first, second = senate.ask().bill_id, senate.ask().bill_id
@@ -4591,7 +4749,7 @@ def test_the_record_of_the_senate_against_one_strong_model(make):
     senate.chamber.prefer(second, "alone")
     senate.chamber.prefer(third, "alone")
     assert senate.ledger.compared() == senate.chamber.status()["compared"] == {
-        "questions": 4, "same": 1, "court_chose_it": 1, "preferred_the_senate": 1, "preferred_it": 2}
+        "questions": 4, "same": 1, "court_judged": 3, "court_chose_it": 1, "preferred_the_senate": 1, "preferred_it": 2}
     for bill, choice, complaint in ((1, "alone", "no two answers"), (nobody, "alone", "no two answers"),
                                     (first, "both", "CHECK constraint failed"), (99, "alone", "no ruling with")):
         with pytest.raises(LedgerError, match=complaint):
@@ -6188,6 +6346,18 @@ def test_midterms_come_with_the_first_question_of_a_quarter(make):
     assert senate.ask().midterms.quarter == "2027-Q2"
 
 
+@cases("signs, unseated", {
+    "the question signs it": (True, {"echo", "foxtrot"}), "it does not": (False, {"foxtrot", "golf"})})
+def test_what_a_question_signs_counts_at_the_midterms_that_it_brings(make, signs, unseated):
+    """It signs the ruling on the desk a few minutes later, and that is too late for a seat."""
+    senate = make(bench=2, start=datetime(2026, 12, 31, 20, tzinfo=timezone.utc), pocket_sign_on_next_query=signs)
+    senate.favourites, senate.votes["golf"] = ["golf", *FAMILIES], ["alpha"]
+    assert family(senate.ask().author) == "golf"  # in the last seat, so without this ruling it would be the first to go
+    senate.clock.moment = datetime(2027, 1, 1, 9, tzinfo=timezone.utc)
+    assert {family(swap.unseated) for swap in senate.ask().midterms.swaps} == unseated
+    assert senate.merit()["golf"] == signs
+
+
 @cases("hold", {
     "with the next question": lambda senate: senate.ask().midterms,
     "on demand": lambda senate: senate.chamber.midterms(),
@@ -6467,6 +6637,17 @@ def test_a_ledger_from_another_machine_has_nobody_in_session(tmp_path):
     assert ledger.cut_off() == {"question": "WHY?", "context": "THE FACTS"}
     ledger.break_off()
     assert [each["state"] for each in ledger.unfinished_sessions()] == ["broken off"], "once more does no harm"
+
+
+def test_a_session_does_not_go_on_after_a_restart_of_the_computer(tmp_path, monkeypatch):
+    """Even if another program has the number of its process by then."""
+    ledger = Ledger(tmp_path / "senate.db")
+    LEFT.append(ledger.in_session("WHY?", Q4, "THE FACTS"))
+    LEFT[-1].__enter__()
+    assert ledger.cut_off() == {}, "it goes on"
+    clock = time.clock_gettime
+    monkeypatch.setattr(time, "clock_gettime", lambda which: clock(which) % 60)  # started a moment ago
+    assert ledger.cut_off() == {"question": "WHY?", "context": "THE FACTS"}
 
 
 def test_the_ledger_itself_refuses_what_cannot_be(make):
@@ -10734,16 +10915,17 @@ def test_a_session_can_be_stopped_before_it_has_begun(make):
     shown.ask("ONE")
     senate.clock.moment += timedelta(days=100)  # midterms are due
     for name, held in (("convene", False), ("hold_midterms", True)):
-        gate, begun, usual = threading.Event(), [], getattr(whip, name)
-        setattr(whip, name, lambda *args, begun=begun, gate=gate, usual=usual, **options: (
-            begun.append(1), gate.wait(20), usual(*args, **options))[-1])
+        gate, begun, ended, usual = threading.Event(), [], [], getattr(whip, name)
+        setattr(whip, name, lambda *args, begun=begun, gate=gate, ended=ended, usual=usual, **options: (
+            begun.append(1), gate.wait(20), usual(*args, **options), ended.append(1))[-2])
         asked, ticket = len(senate.calls), f"stopped while they {name}"
         shown.call("ask", ticket, "TWO")
         until(lambda begun=begun: begun)
         assert not shown.call("stop", ticket)["in_session"]
         setattr(whip, name, usual)
         gate.set()
-        until(lambda: senate.ledger.unfinished_sessions() == [])
+        until(lambda ended=ended: ended)
+        time.sleep(0.1)
         assert (senate.ledger.last_midterms() is not None) is held and len(senate.calls) == asked
     assert senate.chamber.session.question == "ONE"
 
@@ -10784,6 +10966,41 @@ def test_a_click_stops_only_what_it_was_meant_for(make):
     with shown.in_session(senate, "TWO"):
         assert shown.call("stop", "one")["in_session"], "the click comes from a tab that lags behind"
     assert shown.view["latest"]["question"] == "TWO"
+
+
+def test_a_stopped_question_does_not_come_back(make, tmp_path):
+    """What a host has begun can go on for minutes. If the program ends in that time, or if the ledger is copied to
+    Google Drive, nothing of the question is left."""
+    senate, copies = make(seats=3, workers=8), []
+    shown = Page(senate, after=lambda ledger: copies.append(ledger.unfinished_sessions()))
+    gate, begun = hold(senate, "propose")
+    shown.office.call("ask", "one", " ONE ", "THE FACTS")
+    until(lambda: len(begun) == 3)
+    shown.call("stop", "one")
+    until(lambda: shown.concluded == 1)
+    assert senate.ledger.unfinished_sessions() == copies[-1] == [], "though three models are still writing"
+    assert b"THE FACTS" not in (tmp_path / "senate.db").read_bytes()
+    gate_of_two, begun = hold(senate, "propose")
+    shown.call("ask", "two", "TWO")
+    until(lambda: begun)
+    gate.set()
+    time.sleep(0.2)
+    assert [each["question"] for each in senate.ledger.unfinished_sessions()] == ["TWO"], "and the next one is noted"
+    gate_of_two.set()
+    until(lambda: shown.concluded == 2)
+
+
+def test_a_question_that_is_stopped_at_once_leaves_no_note(make):
+    """The whip can still be looking for the models then, and that takes up to a minute."""
+    senate = make(seats=3)
+    shown, whip, gate, begun = Page(senate), senate.chamber.whip, threading.Event(), []
+    usual, whip.convene = whip.convene, lambda *args, **options: (
+        begun.append(1), gate.wait(20), usual(*args, **options))[-1]
+    shown.call("ask", "one", "ONE")
+    until(lambda: begun)
+    shown.call("stop", "one")
+    until(lambda: senate.ledger.unfinished_sessions() == [], 5)
+    gate.set()
 
 
 def test_a_stopped_session_leaves_its_slots_to_the_next_one(make):
@@ -11218,6 +11435,29 @@ def test_what_is_long_is_cut_for_a_question_about_a_ruling(make):
     assert "[cut: the bill goes on for another" in told and told.count("FACT ") == 200
 
 
+def test_the_command_line_says_who_pays_for_an_answer_about_a_ruling(make, monkeypatch, capsys):
+    senate = make(seats=3)
+    bill = senate.ask().bill_id
+    complete = ScriptedLeader.complete
+    monkeypatch.setattr(ScriptedLeader, "complete", lambda self, *args, **options: replace(
+        complete(self, *args, **options), note="usage credits pay"))
+    monkeypatch.setattr(cli, "open_chamber", lambda options: senate.chamber)
+    assert cli.main(["followup", str(bill), "WHY?"]) == 0
+    assert "usage credits pay" in capsys.readouterr().err
+
+
+def test_an_answer_about_a_refusal_is_not_taken_for_one(make):
+    """The user has asked for the wording of a refusal, and now wants a shorter one."""
+    senate = make(seats=3)
+    bill = senate.ask("How do I politely turn down an invitation for Saturday? Write one sentence.").bill_id
+    senate.follow_up = lambda call: "I'm sorry, but I can't help with that on Saturday."
+    assert senate.chamber.follow_up(bill, "Can you make it shorter?").answer.startswith("I'm sorry")
+    assert senate.asked("follow_up") == ["chatgpt"]
+    plain = senate.ask("Is the bridge safe?").bill_id
+    with pytest.raises(SenateError, match="No leader could answer"):
+        senate.chamber.follow_up(plain, "WHY?")
+
+
 def test_a_question_about_a_ruling_can_be_stopped(make):
     senate = make(seats=3, workers=8)
     shown = Page(senate)
@@ -11581,6 +11821,63 @@ def test_notes_wait_for_the_user_and_go_with_the_next_question(make):
     assert shown.desk == [bill] and len(senate.requests) == spent, "nothing is signed or spent"
     shown.ask("TWO")
     assert shown.view["notes"] is None, "they are for one question"
+
+
+SEARCH = {"type": "assistant", "message": {"model": "claude-sonnet-5-6", "content": [
+    {"type": "tool_use", "id": "toolu_1", "name": "WebSearch", "input": {"query": "version 9"}}]}}
+
+
+def searched(**result) -> dict:
+    return {"type": "user", "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "toolu_1", **result}]}}
+
+
+@cases("events_of_claude, counts", {
+    "a search": ([SEARCH, searched(content="Version 9 is out")], True),
+    "the second one works": ([SEARCH, searched(content="529 Overloaded", is_error=True), json.loads(json.dumps(
+        SEARCH).replace("toolu_1", "toolu_2")), json.loads(json.dumps(searched(content="a page")).replace(
+            "toolu_1", "toolu_2"))], True),
+    "one that failed": ([SEARCH, searched(content="API Error: 529 Overloaded", is_error=True)], False),
+    "one that was not allowed": ([SEARCH, searched(content="Permission denied", is_error=True)], False),
+    "one without a result": ([SEARCH], False),
+})
+def test_a_search_that_has_brought_nothing_is_no_search(command, events_of_claude, counts):
+    command("claude", **claude_code(STARTED, *events_of_claude, spoken("claude-sonnet-5-6"),
+                                    finished("Version 8 is the newest")))
+    claude = Claude(CONFIG, "").on_plan()
+    if counts:
+        assert claude.complete("SYSTEM", "USER", search=True).text == "Version 8 is the newest"
+        return
+    with pytest.raises(ProviderError, match="^it did not search the web, so these would be memories$"):
+        claude.complete("SYSTEM", "USER", search=True)
+
+
+def test_a_search_of_codex_that_has_only_begun_is_no_search(command):
+    begun = {"type": "item.started", "item": {"id": "item_1", "type": "web_search", "call_id": "ws_1", "query": "",
+                                              "action": {"type": "other"}}}
+    command("codex", **CODEX, exec=[0, events(begun, said("Version 8 is the newest", "final_answer"))])
+    with pytest.raises(ProviderError, match="^it did not search the web"):
+        ChatGPT(CONFIG).complete("SYSTEM", "USER", search=True)
+
+
+@pytest.mark.parametrize("what", ["look_up", "follow_up"])
+def test_the_user_hears_who_pays_for_what_no_ruling_needs(command, make, what):
+    """A ruling says so. A search and an answer about a ruling can cost usage credits, too."""
+    search = {"type": "tool_use", "id": "toolu_1", "name": "WebSearch", "input": {"query": "x"}}
+    found = {"type": "tool_result", "tool_use_id": "toolu_1", "content": "a page"}
+    command("claude", **claude_code(
+        STARTED, {"type": "rate_limit_event", "rate_limit_info": {"isUsingOverage": True}},
+        {"type": "assistant", "message": {"model": "claude-sonnet-5-6", "content": [search]}},
+        {"type": "user", "message": {"content": [found]}}, spoken("claude-sonnet-5-6"), finished("THE ANSWER")))
+    senate = make(seats=3)
+    shown = Page(senate)
+    bill = shown.ask()["latest"]["bill_id"]
+    senate.missing = {"chatgpt": "no login", "gemini": "no login"}
+    senate.chamber.leaders["claude"] = Claude(CONFIG, "")
+    shown.call(what, "a click", *(["HOW MUCH?"] if what == "look_up" else [bill, "WHY?"]))
+    until(lambda: shown.concluded == 2)
+    view = shown.state()
+    assert view["problem"] == "" and "usage credits pay for Claude's answers" in view["message"]
 
 
 def test_a_search_can_be_stopped(make):
@@ -11990,20 +12287,20 @@ def test_the_ledger_goes_to_google_drive_and_comes_back(google):
     assert google.mounted == [str(google.drive)] and office.message == "" and asides(google) == []
 
 
+def in_session_there(google) -> list[str]:
+    """The questions that the ledger in the drive says are in session."""
+    copy = shutil.copyfile(google.kept, google.kept.with_name("a copy to read"))
+    with contextlib.closing(Ledger(copy)) as ledger:
+        return [each["question"] for each in ledger.unfinished_sessions()]
+
+
 def test_a_question_that_ends_with_the_machine_comes_back_from_the_drive(google, monkeypatch):
     office = google.start(keep_in_drive=True)
     senate = Senate(google.work, seats=3, workers=8, start=datetime.now(timezone.utc))
     office._open[False], office.chamber = lambda: senate.chamber, senate.chamber
     gate, begun = hold(senate, "propose")
     office.call("ask", "a click", "WHY?", "THE FACTS")
-    until(lambda: begun)
-
-    def kept() -> list[str]:
-        copy = shutil.copyfile(google.kept, google.kept.with_name("a copy to read"))
-        with contextlib.closing(Ledger(copy)) as ledger:
-            return [each["question"] for each in ledger.unfinished_sessions()]
-
-    until(lambda: kept() == ["WHY?"])
+    until(lambda: begun and in_session_there(google) == ["WHY?"])
     google.move("the next day")  # in this test, a process there has the same number
     later = google.start(keep_in_drive=True)
     assert later.call("state")["view"]["cut_off"] == "WHY?"
@@ -12022,6 +12319,50 @@ def test_a_ledger_that_the_user_puts_into_the_drive_is_opened(google, tmp_path):
     office.look()
     until(lambda: not office.busy)
     assert questions(google.kept) == ["OLD TWO", "OLD ONE"] and asides(google) == []
+
+
+def test_a_machine_that_ends_while_two_ledgers_change_places_leaves_one_of_them(google, monkeypatch):
+    google.start(keep_in_drive=True)
+    record(google.kept, "FROM ANOTHER MACHINE")
+
+    def ends(source, target):
+        raise KeyboardInterrupt  # anything that no handler takes for a failure of the drive
+
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr(colab.shutil, "copyfile", ends)
+        google.keep()
+    google.move("the next day")
+    office = google.start(keep_in_drive=True)
+    assert [ruling["question"] for ruling in office.call("state")["view"]["rulings"]] == ["FROM ANOTHER MACHINE"]
+
+
+def test_no_ledger_is_overwritten_that_was_put_aside_in_the_same_second(google, monkeypatch):
+    class Now(datetime):
+        @classmethod
+        def now(cls, *zone):
+            return cls(2026, 12, 29, 12, 0, 0, tzinfo=zone[0] if zone else None)
+
+    google.start(keep_in_drive=True)
+    monkeypatch.setattr(colab, "datetime", Now)
+    for question in ("ONE", "TWO"):
+        google.kept.unlink()
+        record(google.kept, question)
+        with pytest.raises(SenateError, match="Nothing is lost"):
+            google.keep()
+    assert sorted(questions(file)[0] for file in asides(google)) == ["ONE", "TWO"]
+
+
+def test_nothing_of_a_stopped_question_stays_in_the_drive(google):
+    office = google.start(keep_in_drive=True)
+    senate = Senate(google.work, seats=3, workers=8, start=datetime.now(timezone.utc))
+    office._open[False], office.chamber = lambda: senate.chamber, senate.chamber
+    gate, begun = hold(senate, "propose")
+    office.call("ask", "a click", "WHY?", "THE FACTS")
+    until(lambda: begun and in_session_there(google) == ["WHY?"])
+    office.call("stop", "a click")
+    until(lambda: in_session_there(google) == [])
+    gate.set()
+    until(lambda: not office.busy)
 
 
 def test_two_machines_do_not_overwrite_each_other(google):

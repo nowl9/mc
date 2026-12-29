@@ -140,11 +140,16 @@ def compared_text(numbers: Mapping[str, int], least: int = 5) -> str:
         return ""
     told = [f"One strong model, asked alone, came to the same conclusion as the senate in {same} of {many} questions."]
     if many > same:
-        chosen, senates, its = (numbers[name] for name in ("court_chose_it", "preferred_the_senate", "preferred_it"))
-        told.append("Where they differed, the Supreme Court " + (
-            f"chose its answer {times(chosen)}." if chosen else "never chose its answer."))
-        if senates + its:
+        judged, chosen, senates, its = (numbers[name] for name in (
+            "court_judged", "court_chose_it", "preferred_the_senate", "preferred_it"))
+        if judged:  # it does not see the single answer when it sits for another reason
+            told.append(f"Where they differed, the Supreme Court had to choose between the two {times(judged)}, and "
+                        + (f"chose the single answer {times(chosen)}." if chosen else "never chose the single answer."))
+        if senates and its:
             told.append(f"You found the senate's answer better {times(senates)}, and the single one {times(its)}.")
+        elif senates + its:
+            told.append(f"You found the {'senate' if senates else 'single model'}'s answer better "
+                        f"{times(senates + its)}, and never the other one.")
     return " ".join(told + ["That is still too little to judge by."] * (many < 20))
 
 
@@ -311,7 +316,8 @@ def execute(options: argparse.Namespace) -> tuple[dict[str, Any], str, int]:
         result = asdict(chamber.veto(options.bill_id, options.reason, late=options.command == "recall"))
         return result, veto_text(result), 0
     if options.command == "followup":
-        result = asdict(chamber.follow_up(options.bill_id, options.question, lambda message: tell(f"{message} ...")))
+        result = asdict(chamber.follow_up(options.bill_id, options.question, lambda message: tell(f"{message} ..."),
+                                          warn=tell))
         return result, (f"{result['answer']}\n\nThis is {result['leader']}'s own view ({result['model']}). Nobody has "
                         "voted on it."), 0
     if options.command == "status":

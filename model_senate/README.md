@@ -201,13 +201,14 @@ one connection open (in LangChain, with `async with client.session("senate") as 
 3. **Roll call.** The bills lose their authors' names and get random labels. Each senator puts the answer of every bill
    into a few words, ranks its best three, and may challenge a bill that contains a specific error. Nobody can vote for
    their own bill: such a ballot goes back once and is then dropped.
-4. **Decision.** Each senator has one vote. It counts for its first choice, and for every other bill whose answer it has
-   put into the same words, if most of the others did so, too. So good answers do not take votes from each other. Of
-   letters, plans and code, no two are the same, and every vote counts for one bill only. A bill passes with 60% of the
-   votes, if at least 60% of the seats took part and nobody raised a challenge. From seven votes on, a bill also passes
-   if it alone leads with 60% of the ranked-choice points. Otherwise the Supreme Court chooses between the bill with the
-   most votes and the next one that comes to another conclusion: the three senators with the most merit, and the leaders
-   who are not Speaker. A senator whose own bill is before the Court is recused, and the next in merit sits instead.
+4. **Decision.** Each senator has one vote. It counts for its first choice, and for every other bill whose answer it
+   has put into the same words, if most of those who vote for one of the two did so. So good answers do not take votes
+   from each other. Of letters, plans and code, no two are the same, and every vote counts for one bill only. A bill
+   passes with 60% of the votes, if at least 60% of the seats took part and nobody raised a challenge. If several have
+   that many, the one that most senators ranked first wins. From seven votes on, a bill also passes if it alone leads
+   with 60% of the ranked-choice points. Otherwise the Supreme Court chooses between the bill with the most votes and
+   the next one that comes to another conclusion: the three senators with the most merit, and the leaders who are not
+   Speaker. A senator whose own bill is before the Court is recused, and the next in merit sits instead.
 5. **Comparison.** The Speaker compares the bill that has passed with what the leader said who was asked alone. If that
    is another choice, number or verdict, the Supreme Court decides between the two. It is not told where the other
    answer comes from, and its author does not sit. So a ruling can be a leader's answer, but only if the Court chooses
@@ -217,9 +218,11 @@ one connection open (in LangChain, with `async with client.session("senate") as 
 
 **Is the senate worth it?** Where the two answers differ, the page asks which one you find better. From the fifth
 question on, it tells above your past rulings how often one strong model alone came to the same conclusion, how often
-the Court chose its answer, and how often you did. The single answer is one more call to a leader for each question. It
-comes from your plan, never from a key that is billed, and `"answer_alone": false` switches it off. Without a second
-leader there is none, and neither is there for a letter, a plan or code.
+the Court chose its answer, and how often you did. The single answer is one more call to a leader for each question, and
+comes from your plan, never from a key that is billed. If it says something else, the Court and a second write-up take
+up to two more calls to leaders, and three more requests to senators. Those belong to the ruling: if Claude only has an
+`ANTHROPIC_API_KEY`, its part in them is billed. `"answer_alone": false` switches all of this off. Without a second
+leader there is no single answer, and neither is there for a letter, a plan or code.
 
 **Stop**, or Ctrl-C on the command line, ends a session at any moment before its ruling is on record. No further call is
 made, and nothing is recorded or signed. What a host has begun cannot be taken back. If the program itself ends in the
@@ -257,7 +260,8 @@ can have it looked up for them: open **Add facts, or have them looked up** and p
 Claude searches the web with your question and writes down what it finds, with the date and the address of every fact.
 You check the notes, change them if necessary, and only then does the senate get them, like everything else that you
 write there. Pages can be wrong, or try to mislead a model, and every senator will rely on what the notes say. A search
-takes a few minutes and comes from your plan, never from a key that is billed. Gemini cannot do it here.
+takes a few minutes and comes from your plan, never from a key that is billed. If usage credits pay for it because the
+plan's limit is reached, Claude tells, and the page says so. Gemini cannot do it here.
 
 **You can ask back about a ruling.** One leader answers from the record, in its own name: the one who wrote the ruling
 up, or the next. That is no vote. It changes nothing about the ruling, and signs nothing. A key that is billed is never

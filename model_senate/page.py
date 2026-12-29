@@ -381,7 +381,7 @@ class Office:
         def work(task: Task) -> None:
             found = {"text": "", "failed": ""}
             try:
-                found["text"] = chamber.look_up(str(question), str(context), task.report, today=day)
+                found["text"] = chamber.look_up(str(question), str(context), task.report, today=day, warn=task.warn)
             except SenateError as exc:
                 found["failed"] = str(exc)
             self.notes = {"ticket": ticket, **found}
@@ -398,8 +398,8 @@ class Office:
                 chamber = self._chamber()
                 day = date.fromisoformat(today) if today else None
                 about = self._about(ticket, "follow-up", chamber, int(bill_id))
-                self._begin(Task(lambda task: chamber.follow_up(int(bill_id), str(question), task.report, today=day),
-                                 "Reading the record", about), chamber)
+                self._begin(Task(lambda task: chamber.follow_up(int(bill_id), str(question), task.report, today=day,
+                                                                warn=task.warn), "Reading the record", about), chamber)
 
     def prefer(self, bill_id: int, preferred: str) -> None:
         """Whether the user finds the senate's answer better or that of the leader who was asked alone."""
@@ -604,8 +604,12 @@ class Office:
         if isinstance(task, Sitting) and not task.done.wait(1):
             self._attempt(lambda: self._save(ledger))
         task.done.wait()
+        if task.stopped:
+            self._attempt(task.forget)
         if task.error:
             self.problem = task.error
+        if task.warning:
+            self.message = task.warning
         self._attempt(lambda: self._save(ledger))
         if not isinstance(task, Sitting):  # the senate stands as before
             return

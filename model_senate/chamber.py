@@ -319,10 +319,14 @@ def describe(decided_by: str, enacted: str | None, tally: Tally, court: Court | 
         won = "" if votes >= tally.needed else (f". With the second and third choices, it has {tally.points[enacted]} "
                                                 f"of {BORDA[0] * tally.ballots} points, more than any other")
         missing = f" {silent} senator{'s' if silent > 1 else ''} did not vote." if silent > 0 else ""
-        return f"{who} other senators voted for this {what}{won}, and nobody challenged it.{missing}{together}"
+        most = "" if not tally.needed <= votes < max(tally.votes.values()) else (
+            " Of those with enough votes, this one has the most first choices.")
+        return f"{who} other senators voted for this {what}{won}, and nobody challenged it.{missing}{together}{most}"
     why = series(court.why)
-    leading = "the only answer" if many == 1 else "the answer that led the vote" if tally.ballots else \
-        "the answer whose author has the most merit"
+    first, *others = [(tally.votes[label], tally.points[label]) for label in tally.order]
+    leading = "the only answer" if many == 1 else "the answer that led the vote" if first not in others else \
+        "the answer whose author has the most merit" if not tally.ballots else \
+        "of the answers that led the vote, the one whose author has the most merit"
     if decided_by == "plurality":
         return (f"No justice could sit, so {leading} stands, unreviewed. The Court had to decide because {why}."
                 f"{together}")
@@ -1001,8 +1005,9 @@ class Session:
         majority = [opinion.opinion for opinion in opinions if opinion.vote == enacted]
         minority = [opinion.opinion for opinion in opinions if opinion.vote != enacted]
         notes = [charge(ballot) for ballot in ballots if ballot.challenged]
-        # The author of the winning bill had only the others in front of it.
-        notes += [ballot.dissent_note for ballot in ballots if ballot.dissent_note and ballot.barred != enacted]
+        # The author of the winning bill had only the others in front of it. A leader's answer was on nobody's paper.
+        notes += [ballot.dissent_note for ballot in ballots
+                  if ballot.dissent_note and ballot.barred != enacted and enacted in self.tally.votes]
         labels = {bill.label for bill in self.bills()}
         # What only names bills that lost is no objection to the ruling, and the Speaker does not even see those bills.
         notes = [text for text in notes if not (named := labels.intersection(LABEL.findall(text))) or enacted in named]
@@ -1086,7 +1091,9 @@ class Chamber:
         if missing:
             raise SenateError(missing)
         now = self.now()
-        with self.ledger.in_session(question, now, context):  # from the start, so that nothing is lost with the program
+        errand = ERRAND.get()
+        with self.ledger.in_session(question, now, context) as errand.forget:  # from the start, so that nothing is lost
+            errand.check()  # with the program
             return self._sit(question, context, now, progress, today, ask_user)
 
     def _sit(self, question: str, context: str, now: datetime, progress: Callable[[str], None], today: date | None,
@@ -1106,7 +1113,8 @@ class Chamber:
         self.ledger.pocket_sign(now, self.window)
         midterms = None
         if self.ledger.midterms_due(Quarter.of(now)) and not self.whip.absent():
-            midterms, scouted = self.whip.hold_midterms(now, progress=progress)
+            midterms, scouted = self.whip.hold_midterms(now, signs=self.config.pocket_sign_on_next_query,
+                                                        progress=progress)
             roster = replace(self.whip.convene(now), warnings=scouted.warnings)
             ERRAND.get().check()  # that took a while, and the page can show the next session by now
         session = self.session = Session(self, roster, question, context, now, today or now.astimezone().date(),
@@ -1160,7 +1168,7 @@ class Chamber:
         self.ledger.prefer(self.ledger.session_of(bill_id)["id"], preferred)
 
     def follow_up(self, bill_id: int, question: str, progress: Callable[[str], None] = lambda message: None, *,
-                  today: date | None = None) -> FollowUp:
+                  today: date | None = None, warn: Callable[[str], None] = lambda message: None) -> FollowUp:
         """One leader answers a question about a ruling from the record: the one who wrote it up, or else this quarter's
         Speaker, or the next. It is that leader's own view. Nothing is voted on, signed, changed or billed by it, and
         nobody is asked who has recused itself from the matter."""
@@ -1173,7 +1181,8 @@ class Chamber:
                      self.config.speaker_for(Quarter.of(now)))
         answer, duty = self._ask_one(first, "answering your question", prompts.FOLLOW_UP, prompts.follow_up(
             self._told(session), question, today or now.astimezone().date(), f"{self.rng.getrandbits(32):08x}"),
-            progress, {recusal["who"] for recusal in session["record"].get("recusals", ())})
+            progress, warn, {recusal["who"] for recusal in session["record"].get("recusals", ())},
+            about=about_refusals(f"{session['question']}\n{question}") or declines(session["ruling"]))
         follow_up = FollowUp(stamp(now), question, duty.leader, duty.model, answer)
         ERRAND.get().settle()
         self.ledger.add_follow_up(session["id"], follow_up)
@@ -1218,7 +1227,7 @@ class Chamber:
         return next((title for title, plan in plans if plan and plan.SEARCHES and readiness[title] == "ready"), "")
 
     def look_up(self, question: str, context: str = "", progress: Callable[[str], None] = lambda message: None, *,
-                today: date | None = None) -> str:
+                today: date | None = None, warn: Callable[[str], None] = lambda message: None) -> str:
         """Notes from the web about this question, by this quarter's Speaker or the next leader who can search on its
         plan. They are for the user, who checks them before any model gets them."""
         question, now = clean(question), self.now()
@@ -1226,14 +1235,16 @@ class Chamber:
             raise SenateError("There is no question yet.")
         day = today or now.astimezone().date()
         notes, duty = self._ask_one(self.config.speaker_for(Quarter.of(now)), "searching the web", prompts.LOOK_UP,
-                                    prompts.look_up(question, clean(context), day), progress, (), search=True)
+                                    prompts.look_up(question, clean(context), day), progress, warn, (), search=True)
         ERRAND.get().settle()
         return f"Looked up by {duty.leader} on {day.day} {day:%B %Y}:\n{notes}"
 
     def _ask_one(self, first: str, duty: str, system: str, user: str, progress: Callable[[str], None],
-                 recused: Collection[str], *, search: bool = False) -> tuple[str, Duty]:
+                 warn: Callable[[str], None], recused: Collection[str], *, search: bool = False,
+                 about: bool = False) -> tuple[str, Duty]:
         """The answer of the first leader who gives one on its plan, beginning with this one. With ``search``, only of
-        those who can search the web."""
+        those who can search the web. ``warn`` hears what the user should know about it, such as that usage credits pay.
+        ``about`` says that a good answer can look like a recusal."""
         place, reasons = LEADERS.index(first), []
         for name in (*LEADERS[place:], *LEADERS[:place]):
             leader, title = self.leaders[name].on_plan(), LEADER_TITLES[name]
@@ -1247,7 +1258,9 @@ class Chamber:
             progress(f"{title} is {duty}")
             try:
                 reply = leader.complete(system, user, search=True) if search else leader.complete(system, user)
-                return heed(clean(reply.text), free=True), Duty(title, reply.model)
+                if reply.note:
+                    warn(reply.note)
+                return heed(clean(reply.text), free=True, about=about), Duty(title, reply.model)
             except ProviderError as exc:
                 reasons.append(f"{title}: {exc}")
         raise SenateError(f"No leader could {'search the web' if search else 'answer'}. {'. '.join(reasons)}")
@@ -1309,6 +1322,7 @@ class Task:
     def __init__(self, work: Callable[[Task], Any], stage: str, about: Mapping[str, Any] | None = None):
         self.about = about or {}
         self.stage = stage  # what is happening now
+        self.warning = ""  # what the user should know about the result
         self.result: Any = None
         self.error = ""
         self.done = threading.Event()
@@ -1328,6 +1342,10 @@ class Task:
             self.done.set()
             self.reply("")
 
+    def forget(self) -> None:
+        """After Stop. The thread can still wait for a host, for minutes, but nothing stays on record until then."""
+        self._errand.forget()
+
     def ask_user(self, question: str) -> str:
         """Wait for the reply, however long it takes. Whoever has walked away would rather find this question than a
         ruling on a guess, and nothing is spent meanwhile."""
@@ -1340,6 +1358,9 @@ class Task:
 
     def report(self, stage: str) -> None:
         self.stage = stage
+
+    def warn(self, text: str) -> None:
+        self.warning = text
 
     def _run(self, work: Callable[[Task], Any]) -> None:
         ERRAND.set(self._errand)

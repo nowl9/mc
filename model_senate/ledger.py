@@ -18,6 +18,7 @@ import json
 import os
 import sqlite3
 import threading
+import time
 from collections import Counter
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -327,6 +328,11 @@ def alive(process: int) -> bool:
     return True
 
 
+def booted() -> float:
+    """When this computer was started, in seconds since the epoch. The numbers of processes begin anew then."""
+    return time.time() - time.clock_gettime(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC))
+
+
 class Ledger:
     """One connection, one lock. Every write is a single ``BEGIN IMMEDIATE`` transaction, so a CLI call and several
     MCP servers can share the file."""
@@ -348,6 +354,7 @@ class Ledger:
         self._db.row_factory = sqlite3.Row
         try:
             self._rows("PRAGMA foreign_keys = ON")
+            self._rows("PRAGMA secure_delete = ON")  # or a question that was stopped could still be read in the file
             self._prepare("dry-run" if dry_run else "live")
         except LedgerError:
             self._db.close()
@@ -652,25 +659,36 @@ class Ledger:
                 if row["convened_at"] >= since.get(senator, "")}
 
     def have_answered(self) -> set[str]:
-        """The models that have filed a bill or voted in any session."""
-        return {row[0] for row in self._rows("SELECT author FROM bills UNION SELECT senator FROM ballots")}
+        """The models that have filed a bill or voted in any session. A leader whose answer was before the Court is none
+        of them, and belongs to no host."""
+        return {row[0] for row in self._rows("SELECT author FROM bills WHERE author LIKE '%/%' "
+                                             "UNION SELECT senator FROM ballots")}
 
     @contextlib.contextmanager
-    def in_session(self, question: str, now: datetime, context: str = "") -> Iterator[None]:
-        """Keep a note for as long as this process holds a session. A note without its process is all that is left of a
-        session that was broken off. The next session takes it away."""
+    def in_session(self, question: str, now: datetime, context: str = "") -> Iterator[Callable[[], None]]:
+        """Keep a note for as long as this process holds a session, or until somebody calls what this gives. A note
+        without its process is all that is left of a session that was broken off. The next session takes it away."""
         key = f"{SESSION_IN}{os.getpid()}"
         with self._transaction() as db:
             for note in self._session_notes():
-                if not alive(note["process"]):
+                if not self._goes_on(note):
                     db.execute("DELETE FROM meta WHERE key = ?", (f"{SESSION_IN}{note['process']}",))
             self._set_meta(db, key, note := json.dumps({"convened_at": stamp(now), "question": question,
-                                                        "context": context}))
-        try:
-            yield
-        finally:  # the user can have stopped this one, and then the note can be the next one's by now
+                                                        "context": context, "booted": booted()}))
+
+        def forget() -> None:  # but not the note of the next one, which the user can have begun by now
             with contextlib.suppress(LedgerError), self._transaction() as db:
                 db.execute("DELETE FROM meta WHERE key = ? AND value = ?", (key, note))
+
+        try:
+            yield forget
+        finally:
+            forget()
+
+    @staticmethod
+    def _goes_on(note: Mapping[str, Any]) -> bool:
+        """After a restart of the computer, another program can have the number. The clock may have been set a bit."""
+        return alive(note["process"]) and abs(note.get("booted", now := booted()) - now) < 600
 
     def _session_notes(self) -> list[dict[str, Any]]:
         return [{"process": int(row["key"].removeprefix(SESSION_IN)), **json.loads(row["value"])}
@@ -679,11 +697,11 @@ class Ledger:
     def unfinished_sessions(self) -> list[dict[str, Any]]:
         """The sessions that have no ruling yet, and those that will never have one."""
         return [{"convened_at": note["convened_at"], "question": note["question"],
-                 "state": "in session" if alive(note["process"]) else "broken off"} for note in self._session_notes()]
+                 "state": "in session" if self._goes_on(note) else "broken off"} for note in self._session_notes()]
 
     def cut_off(self) -> dict[str, str]:
         """The question and the context of the latest session that was broken off, or nothing."""
-        lost = [note for note in self._session_notes() if not alive(note["process"])]
+        lost = [note for note in self._session_notes() if not self._goes_on(note)]
         return {"question": lost[-1]["question"], "context": lost[-1].get("context", "")} if lost else {}
 
     def break_off(self) -> None:
@@ -753,9 +771,12 @@ class Ledger:
 
     def compared(self) -> dict[str, int]:
         """How the senate stands against one strong model that was asked alone: in how many questions somebody has
-        compared the two, in how many both came to the same conclusion, and where they did not, how often the Court has
-        chosen the single answer, and which one the user has found better."""
+        compared the two, in how many both came to the same conclusion, and where they did not, how often the Court had
+        to choose between the two, how often it chose the single answer, and which one the user has found better."""
         row, = self._rows("SELECT count(agrees) AS questions, count(*) FILTER (WHERE agrees) AS same, "
+                          "count(*) FILTER (WHERE EXISTS (SELECT 1 FROM bills JOIN sessions "
+                          "ON sessions.id = bills.session_id WHERE bills.session_id = answers_alone.session_id "
+                          "AND author = leader AND decided_by = 'court')) AS court_judged, "
                           "count(*) FILTER (WHERE EXISTS (SELECT 1 FROM bills WHERE bills.session_id = "
                           "answers_alone.session_id AND author = leader AND status <> 'defeated')) AS court_chose_it, "
                           "count(*) FILTER (WHERE preferred = 'senate') AS preferred_the_senate, "

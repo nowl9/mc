@@ -692,7 +692,7 @@ class ChatGPT(Leader):
                     *(["--model", model] if model else []), *self._switches(),
                     *(part for setting in settings for part in ("-c", setting)), "-"]
             code, output, errors = run(argv, seconds=self._seconds, stdin=prompt, cwd=room, extra=self.LOG)
-        answer, failure, other = self._read(output)
+        answer, failure, other, searched = self._read(output)
         if 'error_kind="content_filter"' in errors:
             raise flagged("content_filter")
         if other:
@@ -702,7 +702,7 @@ class ChatGPT(Leader):
             raise failed(one_line(failure or errors.strip().rpartition("\n")[2] or f"exit code {code}"))
         if not answer.strip():
             raise ProviderError("unusable", "the reply was empty")
-        if search and not re.search(r'"type":\s*"web_search"', output):
+        if search and not searched:
             raise ProviderError("unusable", UNSEARCHED)
         return answer.strip()
 
@@ -726,10 +726,10 @@ class ChatGPT(Leader):
         return [f'cli_auth_credentials_store="{store}"'] if store in ("keyring", "auto") else []
 
     @classmethod
-    def _read(cls, output: str) -> tuple[str, str, str]:
-        """From Codex's event stream: the answer, the last error, and the model that OpenAI has put in the place of the
-        one that was asked."""
-        finals, newest, failure, other = [], "", "", ""
+    def _read(cls, output: str) -> tuple[str, str, str, bool]:
+        """From Codex's event stream: the answer, the last error, the model that OpenAI has put in the place of the one
+        that was asked, and whether a search has come to its end. Codex does not say if it has failed."""
+        finals, newest, failure, other, searched = [], "", "", "", False
         for line in output.split("\n"):
             try:
                 event = json.loads(line)
@@ -742,6 +742,8 @@ class ChatGPT(Leader):
                 newest = item.get("text") or ""
                 if item.get("phase") == "final_answer":  # some models send the answer in parts
                     finals.append(newest)
+            elif event.get("type") == "item.completed" and item.get("type") == "web_search":
+                searched |= (item.get("action") or {}).get("type") != "other"
             elif item.get("type") == "error":
                 found = cls.REROUTED.search(str(item.get("message")))
                 other = found[1] if found else other
@@ -749,7 +751,7 @@ class ChatGPT(Leader):
                 failure = str((event.get("error") or event).get("message") or failure)
                 if "content_filter" in failure:  # what comes next is a harmless substitute
                     raise flagged("content_filter")
-        return "\n\n".join(finals) or newest, failure, other
+        return "\n\n".join(finals) or newest, failure, other, searched
 
 
 # -------------------------------------------------------------------- Gemini
@@ -968,12 +970,26 @@ class ClaudeCode(Leader):
             raise ProviderError("account", told) if known else failed(told)
         if not author or not text:
             raise ProviderError("unusable", "the reply was empty")
-        if search and not re.search(r'"name":\s*"WebSearch"', output):
+        if search and not self._found(output):
             raise ProviderError("unusable", UNSEARCHED)
         notes = [f"Claude answers with {author} and not with {model}."] if model not in author else []
         if limits.get("isUsingOverage"):
             notes.append("The limit of your Claude plan is reached, so usage credits pay for Claude's answers.")
         return Reply(text, author, " ".join(notes))
+
+    @staticmethod
+    def _found(output: str) -> bool:
+        """Whether a search has brought something. One that was denied or has failed leaves its call there, too, with an
+        error in the place of the result."""
+        asked, answered = set(), set()
+        for line in output.split("\n"):
+            with contextlib.suppress(AttributeError, KeyError, TypeError, ValueError):  # it is no message with parts
+                for part in json.loads(line)["message"]["content"]:
+                    if part["type"] == "tool_use" and part["name"] == "WebSearch":
+                        asked.add(part["id"])
+                    elif part["type"] == "tool_result" and not part.get("is_error"):
+                        answered.add(part["tool_use_id"])
+        return bool(asked & answered)
 
     @staticmethod
     def _read(output: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str, dict[str, Any]]:
