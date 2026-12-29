@@ -415,7 +415,7 @@ def parse_ballot(reply: str, senator: str, eligible: Sequence[str], own: str | N
         if choice is None:
             continue
         if choice == own:
-            raise Malformed(f"{key} is the voter's own bill, and no senator may vote for its own bill",
+            raise Malformed(f"{key} is the voter's own answer, and no senator may vote for its own",
                             f"Your own bill is {own}")
         if choice not in eligible:
             wanted = one_line(choice if isinstance(choice, str) else json.dumps(choice), 60)

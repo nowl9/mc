@@ -258,8 +258,10 @@ class ScriptedLeader(Leader):
 
     def complete(self, system: str, user: str, *, court: bool = False, search: bool = False) -> Reply:
         if search:
-            return Reply("- A rough version of a plan takes a week on average (December 2026), https://example.org/plans"
-                         "\n- Fixed prices have risen by 4% in a year (November 2026), https://example.com/prices",
+            return Reply("- [scripted] A rough version of a plan takes a week on average (December 2026), "
+                         "https://example.org/plans\n"
+                         "- [scripted] Fixed prices have risen by 4% in a year (November 2026), "
+                         "https://example.com/prices",
                          self.model())
         if system == prompts.FOLLOW_UP:  # by now, the scenario is the next session's
             return Reply("[scripted] It won because its first step can be undone within a day. If yours cannot, the "

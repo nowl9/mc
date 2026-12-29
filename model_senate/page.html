@@ -23,6 +23,7 @@
 .ms *, .ms *::before, .ms *::after { box-sizing: border-box; min-width: 0; scrollbar-color: var(--dim) transparent; }
 .ms h1, .ms h2, .ms h3, .ms h4, .ms p, .ms ol, .ms ul { margin: 0; }
 .ms h1, .ms h2, .ms h3, .ms h4 { color: inherit; font-family: inherit; }  /* Colab has colours of its own for them, which a light notebook makes dark */
+.ms h2, .ms h3, .ms h4, .ms p, .ms li, .ms td, .ms th, .ms textarea, .ms input { unicode-bidi: plaintext; }  /* each in the direction of its own language */
 .ms h1 { font: 600 32px/1.1 var(--serif); }
 .ms h2 { font-size: 19px; line-height: 1.3; font-weight: 650; }
 .ms h3 { font-size: 16px; line-height: 1.4; font-weight: 650; }
@@ -108,6 +109,7 @@
 .ms .text ul, .ms .text ol, .ms .steps { padding-left: 1.35em; } .ms .text li + li, .ms .text li > * + *, .ms .steps li + li { margin-top: 6px; }
 .ms .wide { overflow-x: auto; }
 .ms table { border-collapse: collapse; font-size: 14px; line-height: 1.4; }
+.ms tr, .ms th, .ms td { background: none; color: inherit; }
 .ms th, .ms td { text-align: left; vertical-align: top; padding: 7px 18px 7px 0; border-bottom: 1px solid var(--line); overflow-wrap: normal; }
 .ms th { font-weight: 600; color: var(--dim); }
 
@@ -344,6 +346,7 @@ const call = async (...args) => {
 let view = null, version = '', seconds = 0, now = 0, heard = 0, timer = 0, failures = 0, calls = 0, answered = 0;
 let settingUp = null, chosen = '', reading;  // the reader's choices. reading: undefined is the latest ruling, null is none
 let asked = null;  // the question that waits for a ruling
+let shown = null;  // the ruling that is being read, also when newer ones have pushed it off the list
 let wondering = null;  // the ruling about which this tab has asked something, and how many answers it had then
 let ended = '', restored = '';  // what to say after Stop, and the question of a session that was cut off, once it is back in the box
 let searched = '', noted = '';  // the look-up that this tab has begun, until its notes are among the facts, and the notes that are there
@@ -355,7 +358,12 @@ const take = reply => {
     const place = node => node === document.body ? {} : node.getBoundingClientRect(), active = document.activeElement;
     const at = [active, $('person')].find(node => place(node).height && place(node).bottom > 0 && place(node).top < innerHeight), before = at && place(at).top;
     const opened = !view;
-    view = reply.view; render(); tick();
+    if (view && view.demo && !reply.view.demo) { $('context').value = typed(noted); noted = ''; }  // what the demo has looked up is made up
+    const did = view && view.task;
+    view = reply.view;
+    if (view.task && !(did && did.ticket === view.task.ticket)) ended = '';
+    if (did && !view.task && !ended) ended = did.kind === 'session' ? view.latest && view.latest.ruling ? 'The senate has ruled.' : 'There is no ruling.' : did.kind === 'look-up' && view.notes && view.notes.text ? 'The notes are among your facts.' : '';
+    render(); tick();
     if (opened) refill();
     const same = at === active && !active.isConnected ? document.activeElement : at;  // a card that is drawn again hands the focus on
     const moved = same && place(same).height ? place(same).top - before : 0;
@@ -370,14 +378,14 @@ const talk = async (...args) => {  // an answer that has been overtaken by a lat
 const poll = async () => {
   clearTimeout(timer);
   let late = false;
-  const slow = setTimeout(() => { $('when').textContent = 'Waiting for Python. Is another cell still running?'; late = true; }, 4000);
+  const slow = setTimeout(() => { $('when').textContent = 'Waiting for Python.' + (colab ? ' Is another cell still running?' : ''); late = true; }, 4000);
   try { await talk('state', version); }
   catch (error) { console.error(error); if (++failures > 4) lost(error); }
   finally { clearTimeout(slow); if (late) version = ''; }  // so that the next answer brings the whole view, and this text goes away
   timer = setTimeout(poll, !view || view.task || view.busy ? 900 : 4000);
 };
 const act = async (...args) => {
-  const print = JSON.stringify(args);
+  const print = JSON.stringify(args.filter(each => !/^\d{13}-/.test(each)));  // each half of a double click has a ticket of its own
   if (underway.has(print)) return;  // the second half of a double click
   underway.add(print);
   try { await talk(...args); } catch (error) { console.error(error); lost(error); } finally { underway.delete(print); }
@@ -387,6 +395,7 @@ const lost = error => {
   version = '';  // so that the next answer brings the whole view, and this message goes away
   notices([{key: 'lost', bad: true, text: colab
     ? 'The connection to Python is lost (' + error.message + '). Run the cell again.'
+    : error.message === 'HTTP 403' ? 'The program was started again, so this page no longer belongs to it. Open the address that it has printed.'
     : 'The program has stopped (' + error.message + '). Start it again with: python3 -m model_senate.page'}]);
 };
 const notices = items => draw($('notices'), items, item => el('div', {class: item.bad ? 'notice bad' : 'notice'}, linked(item.text),
@@ -407,7 +416,7 @@ const tick = () => {
 setInterval(tick, 1000);
 
 /* Colab's frame grows a moment after what is in it, and cannot scroll to what is not there yet. */
-const show = (node, block) => { for (const delay of colab ? [0, 500] : [0]) setTimeout(() => node.scrollIntoView({block, behavior: 'smooth'}), delay); };
+const show = (node, block) => { for (const delay of colab ? [0, 500] : [0]) setTimeout(() => node.scrollIntoView({block, behavior: window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth'}), delay); };
 
 /* ---- drawing */
 /* The Speaker of this quarter or, if that leader is not set up, the next one, who takes over. */
@@ -443,13 +452,13 @@ const render = () => {
   if (asked && !view.in_session && view.latest && view.latest.ruling && view.latest.question === asked) {
     if ($('question').value === asked) $('question').value = '';
     if ($('context').value) $('context').closest('details').open = true;  // the next question may need the facts as well. If not, the reader sees them
-    asked = null; ended = '';
+    asked = null;
   }
   lookup();
   draw($('first'), view.task && view.task.asks ? [{key: view.task.ticket, asks: view.task.asks, by: view.stage}] : [], first);
   $('now').classList.toggle('clamp', !!view.task);  // or a long message would push down what the reader is about to tap. The seat has it all
   $('now').textContent = view.task ? view.task.asks ? 'The senate waits for you. No free request has been used yet.' : view.in_session && view.session && view.session.now || view.stage
-    : ended || 'Leave out secrets and personal data. The hosts of free models may keep what you write and train on it.';
+    : [ended, 'Leave out secrets and personal data. The hosts of free models may keep what you write and train on it.'].filter(Boolean).join(' ');
   reader();
   chamber();
   elections();
@@ -489,7 +498,7 @@ const sources = ({by, text, failed}) => {
 /* What the Speaker wants to know before the senate begins. This is within the form of the question, so Enter is told apart. */
 const first = ({key, asks, by}) => {
   const reply = el('textarea', {rows: 1, placeholder: 'Your answer. Every model gets it.', 'aria-label': asks,  // it can be a whole contract
-    onkeydown: event => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); go(); } }});
+    onkeydown: event => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); go(); } }});
   const go = () => {
     if (!reply.value.trim()) { reply.focus(); return; }
     $('context').value = [$('context').value.trim(), asks + ' ' + reply.value.trim()].filter(Boolean).join('\n\n');  // or Stop would lose it
@@ -549,15 +558,18 @@ const veto = ({bill_id, veto_until}, title) => field(bill_id, veto_until
   ? {title, hint: 'Why? This stays in your own record.', submit: 'Veto this ruling', send: reason => act('veto', bill_id, reason, false)}
   : {title: 'It turned out wrong', hint: 'What was wrong? This stays in your own record.', submit: 'Mark it as wrong', send: reason => act('veto', bill_id, reason, true)});
 const desk = open => {
+  /* A card with a half-typed reason stays when its ruling is signed meanwhile: the reason is as good for a recall. */
+  const here = [...$('bills').children].map(card => card.dataset.key), half = ({bill_id}) => drafts[(view.demo ? 'demo ' : '') + bill_id];
+  const cards = [...open, ...view.rulings.filter(each => each.status === 'signed' && here.includes(String(each.bill_id)) && half(each))];
   $('desk').hidden = !view.veto_hours;
   $('desk').classList.toggle('waiting', open.length > 0);
   $('count').hidden = !open.length; $('count').textContent = open.length;
   if (!colab) document.title = (view.task && view.task.asks ? 'A question for you - ' : open.length ? `(${open.length}) ` : '') + 'Model Senate';
-  draw($('bills'), open.map(({bill_id, id, question, gist, author, veto_until}) => ({key: bill_id, bill_id, id, question, gist, demo: view.demo, by: `The answer of ${author.name}, ${author.lab}`, veto_until})), bill => {
+  draw($('bills'), cards.map(({bill_id, id, question, gist, author, veto_until}) => ({key: bill_id, bill_id, id, question, gist, demo: view.demo, by: `The answer of ${author.name}, ${author.lab}`, veto_until})), bill => {
     const [opener, form] = veto(bill, 'Veto');
-    return el('div', {class: 'bill', 'data-until': bill.veto_until}, bill.gist && el('p', {class: 'small clamp', title: bill.question}, bill.question),
+    return el('div', {class: 'bill', 'data-until': bill.veto_until || null}, bill.gist && el('p', {class: 'small clamp', title: bill.question}, bill.question),
       el('h3', bill.gist ? null : {class: 'clamp', title: bill.question}, bill.gist || bill.question), !bill.gist && el('p', {class: 'small'}, bill.by),
-      el('div', {class: 'time'}, el('i')), el('p', {class: 'small left'}),
+      bill.veto_until ? [el('div', {class: 'time'}, el('i')), el('p', {class: 'small left'})] : el('p', {class: 'small'}, 'Signed in the meantime. You can still mark it as wrong.'),
       el('div', {class: 'bar veto'}, button('Read', () => read(bill.id)), opener), form);
   });
   $('desk-text').textContent = open.length ? `Without a veto ${open.length === 1 ? 'it is' : 'they are'} signed when the time is up${view.question_signs ? ', or with the ruling on your next question' : ''}.`
@@ -573,8 +585,8 @@ const read = id => {
 const reader = () => {
   const kept = view.latest && view.rulings.find(each => each.bill_id && each.bill_id === view.latest.bill_id);
   const latest = view.latest && {status: view.latest.ruling ? 'unrecorded' : null, ...view.latest, ...kept};  // the ledger also knows what has happened since
-  const ruling = reading === undefined ? latest : reading === null ? null : latest && kept && kept.id === reading ? latest : view.rulings.find(each => each.id === reading);
-  $('reader').hidden = !ruling;
+  const ruling = reading === undefined ? latest : reading === null ? null : latest && kept && kept.id === reading ? latest : view.rulings.find(each => each.id === reading) || (shown && shown.id === reading ? shown : undefined);
+  $('reader').hidden = !ruling; shown = ruling;
   if (!ruling) { draw($('reader'), [], page); return; }
   const {follow_ups: said = [], ...rest} = ruling, {bill_id} = ruling, mine = (view.demo ? 'demo ' : '') + 'about ' + bill_id;
   const waits = !!view.task && !!bill_id && view.task.bill_id === bill_id, ours = wondering && wondering.mine === mine;
@@ -638,10 +650,10 @@ const page = ruling => {
     el('div', {class: 'glance'},
       ruling.veto_reason && el('p', null, el('b', null, status === 'recalled' ? 'It turned out wrong: ' : 'You vetoed it: '), ruling.veto_reason),
       rejected && el('div', {class: 'bar'}, again(bill_id)),
-      rejected && other && el('details', {class: 'void'}, el('summary', null, `Read the next best answer, by ${other.name}`), el('div', {class: 'box', style: 'margin-top:10px'}, text(other.answer))),
+      rejected && other && (differs ? single(ruling) : el('details', {class: 'void'}, el('summary', null, `Read the next best answer, by ${other.name}`), el('div', {class: 'box', style: 'margin-top:10px'}, text(other.answer)))),
       sure && el('p', {class: 'by ' + (DECIDED[ruling.decided_by] || '')}, sure.split(NUMBER).map((part, at) => at % 2 ? el('b', null, part) : part), more && el('span', {class: 'dim'}, ' ' + more), none && gist && el('span', {class: 'dim'}, ' No objection is on record.')),
       differs && ruling.ours && el('p', null, el('b', null, `${alone.leader}, asked alone, says something else`), alone.difference ? ': ' + alone.difference.replace(/[.]?$/, '.') : '.'),
-      differs && single(ruling),
+      differs && !(rejected && other) && single(ruling),
       strongest && el('p', null, el('b', null, 'Strongest objection: '), inline(strongest.replace(ITEM, '')))),
     el('div', {class: 'columns'},
       el('div', null, ruling.ruling ? text(ruling.ruling) : el('p', null, 'The senate gave no ruling.'),
@@ -711,7 +723,7 @@ const chamber = () => {
     : el('li', {class: name === 'ruling' && end && !end.ruling ? '' : stage === 'done' || place < here ? 'past' : place === here ? 'here' : ''}, name === 'ruling' && end
       ? el('a', {href: '#ms-reader', onclick: event => { event.preventDefault(); read(undefined); }}, end.ruling ? 'Read the ruling' : 'Why no ruling') : title)).filter(Boolean));
   $('court-text').textContent = sits ? `Sits because ${sits.why}. It chooses between ${sits.reviewed.join(' and ')}.` + (sits.recused.length ? ` Recused as authors: ${sits.recused.join(', ')}.` : '')
-    : over ? senators.some(seat => seat.won) ? 'Not needed this time. One answer won the vote, and nobody challenged it.' : 'There was nothing to decide.'
+    : over ? senators.some(seat => seat.won) ? `Not needed ${stage === 'done' ? 'this time' : 'so far'}. One answer won the vote, and nobody challenged it.` : 'There was nothing to decide.'
     : !rules.supermajority ? ''  // they cannot be read, and a message says so
     : `Convenes if no answer wins ${Math.round(100 * rules.supermajority)}% of the vote, ${next ? '' : 'or '}if a senator finds an error in one${next ? `, or if ${next.name}, asked alone, disagrees with the winner` : ''}. The ${rules.merit_justices === 1 ? 'senator' : word(rules.merit_justices) + ' senators'} with the most merit then ${able.length ? 'join' : 'decide'}${rules.merit_justices === 1 ? 's' : ''}${able.length ? ' ' + able.join(' and ') : ''}.`;
   person();
@@ -797,6 +809,7 @@ $('form').addEventListener('submit', event => {
   reading = undefined; chosen = ''; ended = ''; searched = '';
   act('ask', ticket(), $('question').value, $('context').value, today());
 });
+$('ask').addEventListener('click', event => { if (event.detail > 1) event.preventDefault(); });  // the second half of a double click on Stop, which was here before
 $('question').addEventListener('keydown', event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) $('form').requestSubmit(); });
 $('demo').addEventListener('click', () => { settingUp = null; reading = undefined; chosen = ''; act('demo', !view.demo); });
 $('setup-button').addEventListener('click', () => { settingUp = $('setup').hidden; render(); });
@@ -804,14 +817,18 @@ $('look').addEventListener('click', () => act('look'));
 $('older').addEventListener('click', () => act('older'));
 $('look-up').addEventListener('click', () => {
   if (!$('question').value.trim()) { $('question').focus(); return; }
+  $('look-up').disabled = true; version = '';  // as with the question above
   searched = ticket(); ended = '';
   act('look_up', searched, $('question').value, typed(noted), today());
 });
 $('stop').addEventListener('click', ({detail}) => {
   if (detail > 1 || !view.task) return;  // the second half of a double click on the button that was here before
-  ended = view.in_session ? 'Stopped. There is no ruling, and your question is still here.' : 'Stopped.';
+  ended = !view.in_session ? 'Stopped.' : 'Stopped. There is no ruling' + (asked && $('question').value === asked ? ', and your question is still here.' : '.');
+  if (view.task.kind === 'follow-up') wondering = null;  // or the next problem would be shown as its answer
   act('stop', view.task.ticket);
 });
+/* A key that is held down clicks again and again. That is no second click. */
+document.getElementById('ms').addEventListener('keydown', event => { if (event.repeat && event.key === 'Enter' && event.target.closest('button, summary, input')) event.preventDefault(); });
 /* What is copied leaves the colours of this page behind, or it would be a dark patch in a mail. Code, items of a list and cells of a table take along
    what is around them. A single item or cell does not, or a word out of it would arrive as a list. */
 document.getElementById('ms').addEventListener('copy', event => {

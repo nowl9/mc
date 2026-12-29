@@ -273,6 +273,8 @@ class Office:
         self.task: Task | None = None  # the latest thing that the user has asked for and can stop
         self.notes: dict[str, str] | None = None  # what was looked up for the next question, and for which click
         self.cut_off = ""  # the question of a session that has ended with its program
+        # The question and the facts that were sent last, for a tab that is loaded again, and the session they are for
+        self._box: tuple[str, str, Sitting | None] = "", "", None
         self._past = PAST_RULINGS  # how many of them the page lists
         self._earlier: Session | None = None  # the chamber's session before the latest question
         self._overtaken: Session | None = None  # the one after which midterms were held
@@ -345,6 +347,7 @@ class Office:
             self.sitting = Sitting(lambda: chamber, question, context, is_here=True,
                                    today=date.fromisoformat(today) if today else None,
                                    about=self._about(ticket, "session", chamber))
+            self._box = question, context, self.sitting
             self._begin(self.sitting, chamber)
 
     def stop(self, ticket: str) -> None:
@@ -358,6 +361,9 @@ class Office:
         """To what the Speaker wants to know. An empty reply says: go on without."""
         task = self.task
         if task and task.about["ticket"] == ticket and task.asks:
+            question, context, sitting = self._box
+            if text:
+                self._box = question, "\n\n".join(filter(None, (context, f"{task.asks} {text}"))), sitting
             task.reply(str(text))
 
     def again(self, bill_id: int = 0, cut_off: bool = False) -> dict[str, Any]:
@@ -371,10 +377,9 @@ class Office:
             answer = old["record"].get("gist") or one_line(old["ruling"], 300)
             return {"question": old["question"], "context": prompts.rejected(
                 old["context"], answer, old["veto_reason"]) if old["veto_reason"] else old["context"]}
-        sitting = self.sitting
-        waits = sitting and not (sitting.outcome and sitting.outcome.ruling)
-        question, context, *_ = sitting.asked if waits else ("", "")
-        return {"question": question, "context": context}
+        question, context, sitting = self._box
+        ruled = sitting and sitting.outcome and sitting.outcome.ruling
+        return {"question": "" if ruled else question, "context": "" if ruled else context}
 
     def look_up(self, ticket: str, question: str, context: str = "", today: str = "") -> None:
         """A leader searches the web for the facts that this question needs. The page puts the notes among the facts."""
@@ -389,6 +394,7 @@ class Office:
         with self._lock:
             if self._free(ticket):
                 chamber, day, self.notes = self._chamber(), date.fromisoformat(today) if today else None, None
+                self._box = str(question), str(context), None
                 self._begin(Task(work, "Searching the web", self._about(ticket, "look-up", chamber)), chamber)
 
     def follow_up(self, ticket: str, bill_id: int, question: str, today: str = "") -> None:
@@ -439,7 +445,7 @@ class Office:
         with self._lock:
             self._free()
             self.is_demo, self.sitting, self._stale = bool(on), None, True  # or a question could reach the other one
-            self.notes = None
+            self.notes, self._box = None, ("", "", None)
         self._work(self.LOOKING, lambda: None, reopen=True)
 
     def use_key(self, name: str, value: str) -> None:
@@ -536,7 +542,8 @@ class Office:
     def _session(self, chamber: Chamber | None) -> Session | None:
         """The session on the page. None as long as the latest question has none yet, and none that was stopped, or some
         senators would seem to be writing for ever."""
-        session = chamber.session if chamber and self.sitting and not self.sitting.stopped else None
+        done = self.sitting is None or self.sitting.stopped or self.sitting.error  # and then nobody writes any more
+        session = chamber.session if chamber and not done else None
         return None if session is self._earlier else session
 
     def _work(self, doing: str, work: Callable[[], None], *, reopen: bool = False, clicked: bool = True) -> None:
@@ -607,7 +614,7 @@ class Office:
         if task.stopped:
             self._attempt(task.forget)
         if task.error:
-            self.problem = task.error
+            self.problem = task.error.replace("The server's log says more.", self.setup.LOG)
         if task.warning:
             self.message = task.warning
         self._attempt(lambda: self._save(ledger))

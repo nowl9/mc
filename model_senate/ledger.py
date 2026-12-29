@@ -836,8 +836,8 @@ class Ledger:
                 raise LedgerError(f"bill {bill_id} was defeated on the floor, so there is nothing to veto")
             signed = bill["status"] == "signed"
             if bill["status"] != "pending" and not (signed and late):
-                raise LedgerError(f"bill {bill_id} was already {bill['status']} at "
-                                  f"{bill['vetoed_at'] or bill['closed_at']}"
+                when = datetime.fromisoformat(bill["vetoed_at"] or bill["closed_at"])
+                raise LedgerError(f"this ruling was already {bill['status']} on {when:%Y-%m-%d at %H:%M} UTC"
                                   + (". If it has turned out wrong, you can still recall it" if signed else ""))
             before = self.scores()
             db.execute("UPDATE bills SET status = 'vetoed', closed_at = ? WHERE id = ?",

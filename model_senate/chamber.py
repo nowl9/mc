@@ -54,6 +54,8 @@ BORDA = (3, 2, 1)
 WITHHELD = "[name withheld]"
 ASIDE = 2  # how many models may recuse themselves from one seat in a round, before it stays empty
 UNUSUAL = 501  # the first label if the asker or an answer speaks of bills, because few of them have such a number
+# What nobody sees in a text field, or what turns the text around it. The user could not check such notes
+UNSEEN = re.compile("[\u00ad\u200b\u2028-\u202e\u2060-\u2069\ufeff\U000e0000-\U000e007f]")
 STRIKES = 3  # how many models of one host may fail in a row because of the host, before it lends no more stand-ins
 
 log = logging.getLogger("model_senate")
@@ -761,7 +763,7 @@ class Session:
         return None
 
     def frame(self) -> tuple[Docket, Duty | None]:
-        docket = self.ask_speaker(self.config.speaker_for(Quarter.of(self.now)), "framing the docket", prompts.FRAME,
+        docket = self.ask_speaker(self.config.speaker_for(Quarter.of(self.now)), "wording the question", prompts.FRAME,
                                   prompts.request(self.question, self.context),
                                   partial(parse_docket, about=self.about or declines(self.question)))
         if docket:
@@ -784,7 +786,8 @@ class Session:
             with contextlib.suppress(LedgerError):
                 self.chamber.ledger.add_facts(self.context)
         else:
-            self.warn(f"{who} would have liked to know: {docket.ask_first} The senate went on without that.")
+            self.warn(f"{who} would have liked to know: \u201c{docket.ask_first}\u201d "
+                      "The senate went on without that.")
         return replace(docket, reply=reply)
 
     def ask_alone(self, brief: str) -> Alone | None:
@@ -1250,7 +1253,7 @@ class Chamber:
         notes, duty = self._ask_one(self.config.speaker_for(Quarter.of(now)), "searching the web", prompts.LOOK_UP,
                                     prompts.look_up(question, clean(context), day), progress, warn, (), search=True)
         ERRAND.get().settle()
-        return f"Looked up by {duty.leader} on {day.day} {day:%B %Y}:\n{notes}"
+        return f"Looked up by {duty.leader} on {day.day} {day:%B %Y}:\n{UNSEEN.sub('', notes)}"
 
     def _ask_one(self, first: str, duty: str, system: str, user: str, progress: Callable[[str], None],
                  warn: Callable[[str], None], recused: Collection[str], *, search: bool = False,
