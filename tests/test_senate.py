@@ -53,7 +53,7 @@ sys.path.insert(0, str(ROOT))
 
 from model_senate import cli, colab, dryrun, mcp_server, page, prompts, providers, whip  # noqa: E402
 from model_senate.chamber import (  # noqa: E402
-    Alone, Chamber, Court, Duty, Outcome, Recusal, anonymise, count_votes, describe)
+    Alone, Chamber, Court, Duty, Outcome, Recusal, Task, anonymise, count_votes, describe)
 from model_senate.config import (  # noqa: E402
     LEADER_TITLES, LEADERS, ConfigError, ConstitutionConfig, Quarter, SenateError, from_dict, load_constitution,
     resolve_db_path)
@@ -69,6 +69,7 @@ from model_senate.whip import Bench, ModelCard, Pacer, Roster, Whip, WhipError, 
 
 KEY = "sk-or-secret"
 NODE = shutil.which("node")
+NEW_YEAR = datetime(2027, 1, 1, 0, 30, tzinfo=timezone.utc)
 Q4 = datetime(2026, 12, 24, 12, tzinfo=timezone.utc)  # ChatGPT is the Speaker
 HOUR = timedelta(hours=1)
 FAMILIES = "alpha bravo charlie delta echo foxtrot golf hotel india juliet".split()
@@ -4291,7 +4292,8 @@ def test_a_strong_model_answers_alone_and_nobody_hears_of_it(make):
     assert outcome.decision.endswith("Claude, asked alone, came to the same conclusion.")
     assert len(outcome.bills) == 7 and "Claude" in {each.justice for each in outcome.court.opinions}
     assert outcome.summary()["asked_alone"] == {
-        "leader": "Claude", "model": "claude-court", "answer": answer, "agrees": True, "difference": ""}
+        "leader": "Claude", "model": "claude-court", "answer": answer, "agrees": True, "difference": "",
+        "judged": False}
 
 
 @cases("missing, asked, comparer", {
@@ -4429,6 +4431,22 @@ def test_a_session_that_ends_takes_the_leader_along_who_still_answers(make, tmp_
     chatgpt._turn.release()
     assert len(senate.ledger.recent_sessions()) == why.startswith("most")
     assert not any("exit code" in text for _, text in senate.chamber.session.log), "it has not failed"
+
+
+def test_the_single_answer_is_not_billed_when_the_plan_gives_none(make):
+    """Where a ruling needs Claude, its key steps in for a login that fails. This is nothing that a ruling needs."""
+    senate, claude, billed = make(seats=3), Claude(CONFIG, "sk-ant-key"), []
+    login, key = claude._routes
+
+    def used_up(*args, **options):
+        raise ProviderError("account", "the limit of the plan is reached")
+
+    login.missing = key.missing = lambda: ""
+    login.complete, key.complete = used_up, lambda *args, **options: billed.append(args) or Reply("BILLED", "claude")
+    senate.chamber.leaders["claude"] = claude
+    outcome = senate.ask()
+    assert billed == [] and outcome.alone.leader == "Gemini"
+    assert "Claude was to answer alone, too, but gave no answer: the limit of the plan is reached" in outcome.warnings
 
 
 # ------------------------------------------------------------------------------------------ the Court between the two
@@ -4577,12 +4595,39 @@ def test_the_page_shows_what_the_strong_model_says(make, browser):
         await click(named(fold(), 'button', 'Claude’s answer'));
         out.after = pressed(); out.sent = sent.find(([name]) => name === 'prefer');
     """, before, after)
-    text = ("Claude, asked alone, says something else: THAT.Read Claude’s answer, and say which one is betterPlan Z. "
-            "The answer that claude gave alone.Which one do you find better?The rulingClaude’s answerThis only counts")
+    text = ("Claude, asked alone, says something else: THAT.Read Claude’s answer, and say which one is betterOne "
+            "model’s own view (claude-court). The Supreme Court preferred the senate’s.Plan Z. The answer that claude "
+            "gave alone.Which one do you find better?The rulingClaude’s answerThis only counts")
     assert text in out["head"] and "kept the senate's answer by 4 to 0" in out["head"]
     assert (out["before"], out["after"]) == (["false", "false"], ["false", "true"]), "the ledger knows it by now"
     assert out["sent"] == ["prefer", bill, "alone"]
     assert senate.ledger.compared()["preferred_it"] == 1
+
+
+@pytest.mark.parametrize("chosen", ["the senate", "Claude"])
+def test_a_leader_whose_answer_was_before_the_court_is_still_there(make, browser, chosen):
+    """Whoever wants to know what it has said, and which model it was, clicks on its seat or reads it in the ruling."""
+    senate = make(seats=5)
+    senate.differs = True
+    senate.opinions = dict.fromkeys(("bravo", "charlie", "delta", "gemini"), "alone") if chosen == "Claude" else {}
+    shown = Page(senate)
+    shown.ask()
+    out = browser("""
+        const claude = byId.justices.children.find(each => each.textContent.includes('Anthropic'));
+        await click(claude);
+        Object.assign(out, {seat: claude.textContent, person: byId.person.textContent,
+                            ruling: byId.reader.textContent});
+    """, shown.office.call("state"))
+    assert out["seat"].endswith("answered alone") and "Plan Z. The answer that claude gave alone." in out["person"]
+    assert "claude-court" in out["person"] and "claude-court" in out["ruling"], "every ruling names the exact models"
+
+
+def test_the_vote_is_not_a_list_of_noughts(make, browser):
+    senate = make(seats=5)
+    shown = Page(senate)
+    shown.ask()
+    out = browser("out.t = byId.reader.querySelector('.votes').parentNode.textContent;", shown.office.call("state"))
+    assert out["t"] == "The vote\u2605 Alpha 120B 4Bravo 120B 1Nobody voted for the other three."
 
 
 def test_the_page_shows_what_the_senate_had_chosen(make, browser):
@@ -4594,7 +4639,7 @@ def test_the_page_shows_what_the_senate_had_chosen(make, browser):
     assert "chose Claude's answer over the senate's by 4 to 0" in text and "says something else" not in text
     assert ("Read what the senate had chosen, and say which one is betterPlan A. Signed: alpha/alpha-120b:free, known "
             "as Alpha 120B.Which one do you find better?The senate’s answerThe ruling") in text
-    assert "By Claude from Anthropic, written up by ChatGPT" in text
+    assert "By Claude from Anthropic (claude-court), written up by ChatGPT" in text
 
 
 def test_the_page_shows_who_answers_alone(make, browser):
@@ -4616,7 +4661,8 @@ def test_the_page_shows_who_answers_alone(make, browser):
     assert out["during"][0].endswith("is answering alone") and "working" in out["during"][1]
     assert out["after"].endswith("answered alone") and "join Claude and Gemini" in out["court"], "it can judge, too"
     assert "It answered alone, without a vote.What it answered alonePlan Z." in out["person"]
-    assert "What Claude answered aloneOne model’s own view. Nobody has voted on it.Plan Z." in out["ruling"]
+    assert ("What Claude answered aloneOne model’s own view (claude-court). Nobody has voted on it.Plan Z."
+            in out["ruling"])
 
 
 def test_the_comparison_stands_above_the_past_rulings(make, browser):
@@ -4718,7 +4764,7 @@ def test_how_many_calls_a_question_takes(make, alone, differs, leaders, senators
     assert (asked.count(True), asked.count(False)) == (leaders, senators)
     told = " ".join((ROOT / "model_senate/README.md").read_text("utf-8").split())
     assert "is one more call to a leader for each question" in told
-    assert "up to two more calls to leaders, and three more requests to senators" in told
+    assert "up to two more calls to leaders and three more requests to senators come on top" in told
 
 
 def test_the_readme_says_when_the_single_answer_leads_to_a_bill(make, anthropic_sdk):
@@ -6615,6 +6661,16 @@ def test_a_session_that_is_cut_off_leaves_its_question_and_its_facts(make):
     assert senate.ledger.cut_off() == {} and senate.ledger.unfinished_sessions() == []
 
 
+def test_of_two_lost_questions_the_latest_comes_back(make, monkeypatch):
+    """The computer can go down while the page and an app both hold a session."""
+    senate = make(seats=2)
+    with monkeypatch.context() as there:
+        there.setattr("model_senate.ledger.alive", lambda process: True)  # or TWO would clear ONE away
+        cut_off(senate.ledger, "ONE")
+        cut_off(senate.ledger, "TWO", "THE FACTS", Q4 + HOUR / 60)
+    assert senate.ledger.cut_off() == {"question": "TWO", "context": "THE FACTS"}
+
+
 def test_a_question_is_on_record_from_the_start(make, monkeypatch):
     """A look at the model lists can take a minute, in which the program can end, too."""
     senate = make(seats=3)
@@ -7302,6 +7358,15 @@ def test_a_surprise_in_a_leaders_command_is_a_provider_error(command, monkeypatc
             leader.complete("", "")
 
 
+def test_nobody_needs_node_js_to_set_up_a_leader():
+    """The makers' own installers need nothing but a shell. "npm: command not found" is where a beginner gives up."""
+    told = [ChatGPT(CONFIG).missing(), ClaudeCode(CONFIG).missing()]
+    readme = (ROOT / "model_senate/README.md").read_text("utf-8").replace("\\|", "|")
+    for text, command in zip(told, ("https://chatgpt.com/codex/install.sh | sh", "https://claude.ai/install.sh | bash"),
+                             strict=True):
+        assert f"Get it with: curl -fsSL {command}" in text and f"`curl -fsSL {command}`" in readme
+
+
 def test_gemini_falls_back_to_colab(monkeypatch):
     with pytest.raises(ProviderError, match="cannot start agy"):
         Gemini(CONFIG).complete("SYSTEM", "USER")
@@ -7544,7 +7609,7 @@ def test_only_a_claude_plan_counts_as_a_login(command, monkeypatch, tmp_path, st
 
 
 def test_claude_is_found_where_its_installer_puts_it(command, tmp_path):
-    assert "npm install -g @anthropic-ai/claude-code" in ClaudeCode(CONFIG).missing()
+    assert "curl -fsSL https://claude.ai/install.sh | bash" in ClaudeCode(CONFIG).missing()
     command("claude", **claude_code())
     (tmp_path / ".local/bin").mkdir(parents=True)
     for name in ("claude", "claude.py"):
@@ -8011,6 +8076,79 @@ mcp_server.main(sys.argv[1:])
         assert standing["unfinished_sessions"] == [] and "note" not in standing
 
 
+def test_the_reason_of_a_veto_stays_in_the_users_own_record(make):
+    """The field for it says so. It only leaves with "Ask again", which puts it where the user can delete it."""
+    senate = make(seats=3)
+    bill = senate.ask().bill_id
+    senate.chamber.veto(bill, "MY WIFE IS ILL")
+    senate.chamber.follow_up(bill, "IS THERE ANOTHER WAY?")
+    assert senate.calls[-1].stage == "follow_up" and "ILL" not in senate.calls[-1].user
+
+    async def session():
+        async with connect(mcp_server.build_server(lambda: senate.chamber)) as client:
+            assert "ILL" not in json.dumps(await use(client, "senate_status")), "nor does the provider of an app get it"
+
+    anyio.run(session)
+
+
+def test_an_app_hears_of_the_midterms_after_a_question_back(make):
+    senate = make(seats=5, bench=2)
+    senate.ask()
+    senate.clock.moment, senate.asks_first = NEW_YEAR, BUDGET
+
+    async def session():
+        async with connect(mcp_server.build_server(lambda: senate.chamber)) as client:
+            assert (await use(client, "consult_senate", question="Q"))["status"] == "one question first"
+            told = await use(client, "consult_senate", question="Q", context=f"{BUDGET} 500 euros", ask_first=False)
+            assert len(told["midterms"]["swaps"]) == 2
+
+    anyio.run(session)
+
+
+def test_an_app_asks_its_user_once():
+    """The Speaker frames the docket anew in every call, and could find something else to ask each time."""
+    said = " ".join(mcp_server.ASK_THE_USER.split())
+    assert "with the same question and ask_first=false, and put this question and its answer into the context" in said
+
+
+def test_an_app_is_told_what_the_ruling_opens_with_and_what_nobody_has_voted_on(make):
+    async def session():
+        async with connect(mcp_server.build_server(lambda: make().chamber)) as client:
+            tool = next(tool for tool in (await client.list_tools()).tools if tool.name == "consult_senate")
+            assert all(f"``{name}``" in tool.description for name in ("gist", "decision", "asked_alone"))
+
+    anyio.run(session)
+
+
+def test_a_veto_in_an_app_leaves_the_user_with_an_answer(make):
+    senate = make(seats=3)
+    bills = [senate.ask().bill_id]
+    senate.agreed = "alpha bravo charlie"
+    bills.append(senate.ask().bill_id)
+
+    async def session():
+        async with connect(mcp_server.build_server(lambda: senate.chamber)) as client:
+            other, nobody = [(await use(client, "veto_bill", bill_id=bill, reason="no", turned_out_wrong=True))[
+                "next_best"] for bill in bills]
+            assert other["author"] == model("bravo") and other["answer"].startswith("Plan B.") and nobody is None
+
+    anyio.run(session)
+
+
+def test_an_app_can_recall_a_signed_ruling(make):
+    senate = make(seats=3)
+    bill = senate.ask().bill_id
+    senate.ask()  # whose ruling signs the first one
+
+    async def session():
+        async with connect(mcp_server.build_server(lambda: senate.chamber)) as client:
+            assert "you can still recall it" in await use(client, "veto_bill", bill_id=bill, reason="It broke")
+            told = await use(client, "veto_bill", bill_id=bill, reason="It broke", turned_out_wrong=True)
+            assert told["recalled"] and senate.merit()["alpha"] < 0
+
+    anyio.run(session)
+
+
 def test_a_call_returns_before_the_strictest_client_gives_up(tmp_path):
     usage = subprocess.run([sys.executable, "-m", "model_senate.mcp_server", "--help"], cwd=ROOT, capture_output=True,
                            text=True, timeout=60).stdout
@@ -8351,7 +8489,7 @@ Bench
   tencent/hy4-flash
 
 Bills that you can still veto
-  2  alpha/alpha-120b:free  until 2026-12-25 12:00 UTC or the next question  Should we rebuild the bridge now or repair it for ten years?
+  2  alpha/alpha-120b:free  until 2026-12-25 12:00 UTC or the ruling on the next question  Should we rebuild the bridge now or repair it for ten years?
 
 Latest sessions
   2026-12-24 12:00 UTC  floor  bill 2, pending  Should we rebuild the bridge now or repair it for ten years?
@@ -8377,7 +8515,7 @@ From the model lists of 2026-12-24 12:00 UTC
 
 
 @cases("rules, until", {
-    "by default": ({}, "until 2026-12-25 12:00 UTC or the next question"),
+    "by default": ({}, "until 2026-12-25 12:00 UTC or the ruling on the next question"),
     "a question signs nothing": ({"pocket_sign_on_next_query": False}, "until 2026-12-25 12:00 UTC"),
 })
 def test_the_status_tells_how_long_a_bill_can_be_vetoed(make, rules, until):
@@ -8671,7 +8809,50 @@ def test_a_live_question_without_keys_is_a_clear_error(capsys, tmp_path):
     assert code == 1 and errors.startswith("error: OPENROUTER_API_KEY is not set")
     assert (tmp_path / ".local/share/model_senate/senate.db").exists()
     code, output, _ = run_cli(capsys, "status")
-    assert code == 0 and "npm install -g @openai/codex" in output and "ANTHROPIC_API_KEY is not set" in output
+    assert code == 0 and "https://chatgpt.com/codex/install.sh | sh" in output
+    assert "ANTHROPIC_API_KEY is not set" in output
+
+
+@pytest.mark.parametrize("command", ["veto", "recall"])
+def test_a_veto_on_the_command_line_leaves_the_user_with_an_answer(town, command):
+    senate, read = town
+    bill = senate.ask().bill_id
+    assert f"THE NEXT BEST ANSWER, BY {model('bravo')}\n\nPlan B." in read(command, str(bill), "TOO DEAR")
+
+
+@pytest.mark.parametrize("judged", [True, False], ids=["the Court sat for it", "it sat for something else"])
+def test_nobody_is_told_that_nobody_has_voted_where_the_court_has(make, browser, judged):
+    senate = make(seats=5)
+    senate.differs = True
+    if not judged:
+        senate.challenges["echo"] = "{alpha}: its total is wrong"
+    shown = Page(senate)
+    shown.ask()
+    read = cli.ask_text(shown.office.sitting.outcome.summary(), ["x"])
+    seen = browser("out.t = byId.reader.textContent;", shown.office.call("state"))["t"]
+    assert ("The Supreme Court preferred the senate's." in read) == judged == ("preferred the senate’s." in seen)
+    assert ("Nobody has voted on it." in read) != judged and ("Nobody has voted on it." in seen) != judged
+
+
+def test_the_command_line_names_the_model_of_a_leader_whose_answer_has_won(make):
+    senate = make(seats=5)
+    senate.differs, senate.opinions = True, dict.fromkeys(("bravo", "charlie", "delta", "gemini"), "alone")
+    assert ", by Claude (claude-court). It is signed on" in cli.ask_text(senate.ask().summary(), ["x"])
+
+
+def test_the_command_line_opens_with_the_decision_and_how_sure_the_senate_is(capsys, tmp_path):
+    code, output, _ = run_cli(capsys, "--dry-run", "--db", str(tmp_path / "d.db"), "ask", "Q?")
+    assert code == 0 and output.startswith(
+        "IN SHORT\n\nTake the smallest step that can be undone, measure it for a month, and decide about the rest with "
+        "the numbers.\n\nAll 6 other senators voted for this conclusion, and nobody challenged it.")
+
+
+def test_the_documents_name_every_scenario():
+    readme = (ROOT / "model_senate/README.md").read_text("utf-8")
+    listed = re.search(r"`--scenario` shows (.*?):\n", readme, re.DOTALL)[1]
+    assert re.findall(r"`(\w+)`", listed) == [*dryrun.SCENARIOS]
+    shown_in_turn = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five"}[len(dryrun.SCENARIOS) - 1]
+    assert f"on the page the first {shown_in_turn} in turn" in " ".join(cli.build_parser().format_help().split())
 
 
 def test_the_command_line_starts_as_documented():
@@ -9771,7 +9952,7 @@ def test_a_question_is_asked_once_and_leaves_the_field_with_its_ruling(make, bro
     """, before, during, during, shown.office.call("state"))
     asked, = [call[2:] for call in out["sent"] if call[0] == "ask"]
     assert asked[:2] == ["WHY?", "FACTS"] and abs(date.fromisoformat(asked[2]) - date.today()) <= timedelta(days=1)
-    assert out["during"][:3] == ["WHY?", True, True] and out["during"][3].startswith("DocketAnswers")
+    assert out["during"][:3] == ["WHY?", True, True] and out["during"][3].startswith("QuestionAnswers")
     assert out["after"] == ["", "FACTS", True, False, "h2"], "the next question may need the facts, or not"
     assert out["typed"] == "THE NEXT ONE"
 
@@ -10151,13 +10332,13 @@ def test_a_speaker_that_has_recused_itself_stays_beside_the_court(make, browser)
 
 @cases("seats, script, way", {
     "most recuse themselves from the answers": (3, "alpha propose, bravo propose", (
-        "past Docket, past Answers,  Why no ruling")),
+        "past Question, past Answers,  Why no ruling")),
     "most recuse themselves from the vote": (3, "alpha vote, bravo vote", (
-        "past Docket, past Answers, past Vote,  Why no ruling")),
-    "only one answers": (2, "alpha propose", "past Docket, past Answers, past Supreme Court, past Read the ruling"),
+        "past Question, past Answers, past Vote,  Why no ruling")),
+    "only one answers": (2, "alpha propose", "past Question, past Answers, past Supreme Court, past Read the ruling"),
     "every ballot is dropped": (2, "", (
-        "past Docket, past Answers, past Vote, past Supreme Court, past Read the ruling")),
-    "nothing special": (3, "", "past Docket, past Answers, past Vote, past Read the ruling"),
+        "past Question, past Answers, past Vote, past Supreme Court, past Read the ruling")),
+    "nothing special": (3, "", "past Question, past Answers, past Vote, past Read the ruling"),
 })
 def test_the_way_shows_only_what_has_taken_place(make, browser, seats, script, way):
     senate = make(seats=seats)
@@ -11003,6 +11184,22 @@ def test_a_question_that_is_stopped_at_once_leaves_no_note(make):
     gate.set()
 
 
+def test_the_midterms_of_a_question_that_was_stopped_are_told_with_the_next_ruling(make):
+    senate = make(seats=5, bench=2, workers=8)
+    shown = Page(senate)
+    shown.ask("IN THE OLD QUARTER")
+    senate.clock.moment = NEW_YEAR
+    gate, begun = hold(senate, "frame")
+    shown.call("ask", "one", "STOPPED")
+    until(lambda: begun)
+    shown.call("stop", "one")
+    gate.set()
+    until(lambda: shown.concluded == 2)
+    assert "foxtrot" in senate.seated(), "they were held, whatever became of the question"
+    assert "takes the seat of" in shown.ask("ASKED TO THE END")["latest"]["midterms"]
+    assert shown.ask("ANOTHER")["latest"]["midterms"] == "", "once is enough"
+
+
 def test_a_stopped_session_leaves_its_slots_to_the_next_one(make):
     """Otherwise, the next question would wait for as long as the stopped one had planned to take."""
     senate = make(seats=5, workers=8)
@@ -11215,6 +11412,52 @@ def test_the_page_puts_the_question_to_the_reader(make, browser):
     assert out["card"] == f"ChatGPT has a question for you:{BUDGET}Go onGo on without" and not out["stop"]
     assert out["title"].startswith("A question for you") and out["typed"] == "500"
     assert (out["sent"], out["after"], out["told"]) == ([["reply", "one", "500"]], 0, True)
+
+
+def test_what_the_user_has_answered_is_still_there_after_a_stop(make, browser):
+    """It can be a whole contract."""
+    senate = make(seats=3)
+    shown = Page(senate)
+    before = shown.office.call("state")
+    senate.asks_first = BUDGET
+    shown.call("ask", "one", "ONE")
+    until(lambda: shown.state()["task"]["asks"])
+    asks = shown.office.call("state")
+    shown.call("stop", "one")
+    until(lambda: shown.concluded == 1)
+    out = browser("""
+        type(byId.question, 'ONE'); type(byId.context, 'FACTS'); await submit(byId.form);
+        type(byId.first.find(each => each.tag === 'textarea')[0], 'A WHOLE CONTRACT');
+        await click(named(byId.first, 'button', 'Go on'));
+        await click(byId.stop); await poll();
+        out.box = [byId.question.value, byId.context.value];
+    """, before, asks, asks, asks, shown.office.call("state"))
+    assert out["box"] == ["ONE", f"FACTS\n\n{BUDGET} A WHOLE CONTRACT"]
+
+
+def test_what_the_user_has_answered_comes_back_after_a_crash(make):
+    senate = make(seats=3, workers=8)
+    senate.asks_first, shown = BUDGET, Page(senate)
+    gate, begun = hold(senate, "propose")
+    shown.call("ask", "one", "ONE", "FACTS")
+    until(lambda: shown.state()["task"]["asks"])
+    shown.call("reply", "one", "A WHOLE CONTRACT")
+    until(lambda: begun)
+    note, = senate.ledger._session_notes()
+    assert note["context"] == f"FACTS\n\nThe sender was asked: {BUDGET}\nThe sender answered: A WHOLE CONTRACT"
+    gate.set()
+    until(lambda: shown.concluded == 1)
+    assert senate.ledger.unfinished_sessions() == []
+
+
+def test_the_question_back_has_no_time_limit():
+    """Whoever has walked away would rather find the question than a ruling on a guess."""
+    def wait(*limit, **options):
+        assert not limit and not options
+        return "500 euros"
+
+    task = SimpleNamespace(asks="", _replies=SimpleNamespace(get=wait))
+    assert Task.ask_user(task, BUDGET) == "500 euros" and task.asks == BUDGET
 
 
 def test_an_app_gets_the_question_and_calls_again(make):
@@ -11433,6 +11676,15 @@ def test_what_is_long_is_cut_for_a_question_about_a_ruling(make):
     told = senate.calls[-1].user
     assert 180 * 2 < told.count("word ") < 180 * 2 + 50 * 2, "the ruling and the answer that won are whole"
     assert "[cut: the bill goes on for another" in told and told.count("FACT ") == 200
+
+
+def test_after_a_veto_the_other_answer_of_the_leader_comes_first(make):
+    """The Court has kept the senate's answer. For a user who rejects it, the one it was weighed against is next."""
+    senate = make(seats=5)
+    senate.differs = True
+    bill = senate.ask().bill_id
+    senate.chamber.veto(bill, "no")
+    assert senate.chamber.next_best(bill) == ("Claude", "Plan Z. The answer that claude gave alone.")
 
 
 def test_the_command_line_says_who_pays_for_an_answer_about_a_ruling(make, monkeypatch, capsys):
@@ -11928,8 +12180,8 @@ def test_notes_come_among_the_facts_once(make, browser):
     """, idle, done)
     notes = done["view"]["notes"]["text"]
     assert out["offer"] == ["Add facts, or have them looked up", "Look it up for me", (
-        "ChatGPT searches the web with your question and writes what it finds into this field. You check it before you "
-        "ask.")]
+        "ChatGPT searches the web for your question and gets the facts that you have written here, too. What it finds "
+        "comes into this field, and you check it before you ask.")]
     assert out["focus"] == [True, False], "without a question there is nothing to look up"
     assert out["others"] == "MINE"
     assert out["facts"] == [f"MINE\n\n{notes}", True, "Look it up again"]

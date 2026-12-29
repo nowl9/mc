@@ -35,9 +35,11 @@ take its rulings and merit points along. If you have changed the rules, your `co
 
 ## Open it on your own computer
 
-It needs Python 3.12 or newer on Linux, macOS or WSL. `python3 --version` tells which one you have. A Mac's own is
-older, so get one from <https://www.python.org/downloads/>, and finish its installer with a double click on
-`Install Certificates.command`. Without that, no host can be reached.
+It needs Git and Python 3.12 or newer on Linux, macOS or WSL. On Windows without WSL, use Google Colab. If a Mac wants
+to install its developer tools for `git`, let it, and then repeat the command. On Ubuntu, `sudo apt install git` brings
+Git, and from 24.04 on, its Python is new enough. `python3 --version` tells which one you have. A Mac's own is older, so
+get one from <https://www.python.org/downloads/>, and finish its installer with a double click on `Install
+Certificates.command`. Without that, no host can be reached.
 
 ```bash
 git clone https://github.com/nowl9/mc && cd mc
@@ -77,12 +79,13 @@ You can enter a key on the page, which then uses it until the program ends. To h
 `export OPENROUTER_API_KEY=...` to `~/.bashrc` (on a Mac, `~/.zshrc`) and open a new terminal.
 
 The leaders use your own plans. They are optional: if one is not set up, the next one takes the Speaker's chair, and the
-Supreme Court sits without it.
+Supreme Court sits without it. Without any leader, the ruling is the winning answer as it was written: nobody asks you
+back, puts the decision into one sentence, answers alone for comparison, looks something up or answers your questions.
 
 | Leader | Speaker in | What it needs | What it costs |
 | --- | --- | --- | --- |
-| ChatGPT | Q4 and Q1 | [Node.js](https://nodejs.org), `npm install -g @openai/codex`, then `codex login` with your ChatGPT account | Your plan's quota, then any credits already on your account |
-| Claude | Q2 | `npm install -g @anthropic-ai/claude-code`, then `claude auth login` with your Claude account. Or `ANTHROPIC_API_KEY` | Your plan's quota, then usage credits if you have switched them on. The key is billed |
+| ChatGPT | Q4 and Q1 | `curl -fsSL https://chatgpt.com/codex/install.sh \| sh`, then, in a new terminal, `codex login` with your ChatGPT account | Your plan's quota, then any credits already on your account |
+| Claude | Q2 | `curl -fsSL https://claude.ai/install.sh \| bash`, then, in a new terminal, `claude auth login` with your Claude account. Or `ANTHROPIC_API_KEY` | Your plan's quota, then usage credits if you have switched them on. The key is billed |
 | Gemini | Q3 | The [Antigravity CLI](https://antigravity.google/docs/cli/install), then `agy login` with your Google account. Nothing in Colab | Your plan's quota |
 
 The page and `python3 -m model_senate.cli status` show what is ready.
@@ -121,8 +124,9 @@ python3 -m model_senate.cli midterms
 ```
 
 Instead of the first key, or next to it, you can set `NVIDIA_API_KEY` and `AI_GATEWAY_API_KEY`. `recall` takes back a
-ruling that was signed already. `status` shows merit, open bills, the latest sessions and what is ready, `roster` who is
-seated, who is on the bench and who may not sit. `midterms` replaces the two senators with the least merit now.
+ruling that was signed already, and `status --past 50` finds its number. `status` shows merit, open bills, the latest
+sessions and what is ready, `roster` who is seated, who is on the bench and who may not sit. `midterms` replaces the two
+senators with the least merit now.
 
 `--json` prints any result as JSON. A session takes a few minutes, because calls to OpenRouter start 3.5 seconds apart.
 With `--dry-run` before the command, every model is scripted, and `--scenario` shows a `consensus`, a `challenge`, a
@@ -196,38 +200,42 @@ one connection open (in LangChain, with `async with client.session("senate") as 
    an answer: no free request is used before that. An app gets that question as the result, and calls again with the
    answer. The rule `ask_first` switches it off.
 2. **Blind proposals.** Every senator answers on its own. An answer is a bill. The page shows them when all are in.
-   Meanwhile, one leader answers alone as well: the next one after the Speaker. The senators never hear of it, and it
-   has no vote.
+   Meanwhile, one leader answers alone as well: the next one after the Speaker. The senators never hear of its answer,
+   and nobody votes on it.
 3. **Roll call.** The bills lose their authors' names and get random labels. Each senator puts the answer of every bill
    into a few words, ranks its best three, and may challenge a bill that contains a specific error. Nobody can vote for
    their own bill: such a ballot goes back once and is then dropped.
-4. **Decision.** Each senator has one vote. It counts for its first choice, and for every other bill whose answer it
-   has put into the same words, if most of those who vote for one of the two did so. So good answers do not take votes
-   from each other. Of letters, plans and code, no two are the same, and every vote counts for one bill only. A bill
-   passes with 60% of the votes, if at least 60% of the seats took part and nobody raised a challenge. If several have
-   that many, the one that most senators ranked first wins. From seven votes on, a bill also passes if it alone leads
-   with 60% of the ranked-choice points. Otherwise the Supreme Court chooses between the bill with the most votes and
-   the next one that comes to another conclusion: the three senators with the most merit, and the leaders who are not
-   Speaker. A senator whose own bill is before the Court is recused, and the next in merit sits instead.
-5. **Comparison.** The Speaker compares the bill that has passed with what the leader said who was asked alone. If that
-   is another choice, number or verdict, the Supreme Court decides between the two. It is not told where the other
-   answer comes from, and its author does not sit. So a ruling can be a leader's answer, but only if the Court chooses
-   it, and nobody gains or loses merit for that.
+4. **Decision.** Each senator has one vote. It counts for its first choice, and for every other bill whose answer it has
+   put into the same words, if most of those who vote for one of the two did so. So good answers do not take votes from
+   each other. Of letters, plans and code, no two are the same, and every vote counts for one bill only. A bill passes
+   with 60% of the votes, if at least 60% of the seats took part and nobody raised a challenge. If several have that
+   many, the one that most senators ranked first wins. From seven votes on, a bill also passes if it alone leads with
+   60% of the points that a bill can have: 3 for each first choice, 2 for a second and 1 for a third. Otherwise the
+   Supreme Court chooses between the bill with the most votes and the next one that comes to another conclusion: the
+   three senators with the most merit, and the leaders who are not Speaker. A senator whose own bill is before the Court
+   is recused, and the next in merit sits instead.
+5. **Comparison.** The Speaker compares the winner with what the leader said who was asked alone. If that is another
+   choice, number or verdict, the Supreme Court decides between the two, unless it has sat already for another reason:
+   then the ruling stands, and you are told what the leader says. The Court does not hear where the other answer comes
+   from, and its author does not sit. So a ruling can be a leader's answer, but only if the Court chooses it, and nobody
+   gains or loses merit for that.
 6. **Ruling.** The Speaker puts the decision into one sentence, unless it is a letter, a plan or code, and writes up the
    majority ruling and the minority dissent, which begins with the strongest objection.
 
 **Is the senate worth it?** Where the two answers differ, the page asks which one you find better. From the fifth
-question on, it tells above your past rulings how often one strong model alone came to the same conclusion, how often
+comparison on, it tells above your past rulings how often one strong model alone came to the same conclusion, how often
 the Court chose its answer, and how often you did. The single answer is one more call to a leader for each question, and
-comes from your plan, never from a key that is billed. If it says something else, the Court and a second write-up take
-up to two more calls to leaders, and three more requests to senators. Those belong to the ruling: if Claude only has an
-`ANTHROPIC_API_KEY`, its part in them is billed. `"answer_alone": false` switches all of this off. Without a second
-leader there is no single answer, and neither is there for a letter, a plan or code.
+comes from your plan, never from a key that is billed. If the Court has to sit because of it, up to two more calls to
+leaders and three more requests to senators come on top. Those belong to the ruling: if Claude only has an
+`ANTHROPIC_API_KEY`, its part in them is billed. `"answer_alone": false` switches all of this off. There is no single
+answer for a letter, a plan or code, and none without a second leader, for which the small Gemini that comes with Colab
+does not count.
 
 **Stop**, or Ctrl-C on the command line, ends a session at any moment before its ruling is on record. No further call is
-made, and nothing is recorded or signed. What a host has begun cannot be taken back. If the program itself ends in the
-middle of a session, or Colab does while your Drive is connected, the page offers to put the question and its facts back
-into the box.
+made, there is no ruling, nothing is signed, and the question is forgotten. Only the midterms stay, if it was the first
+question of a quarter, and the next ruling tells of them. What a host has begun cannot be taken back. If the program
+itself ends in the middle of a session, or Colab does while your Drive is connected, the page offers to put the question
+and its facts back into the box.
 
 If a senator does not answer, a model from the bench stands in for it during that session, provided that its family
 holds no other seat. Otherwise the senator is asked once more. The bench also speaks for a senator that has been silent
@@ -369,16 +377,19 @@ up to the same limit of $5.
   store them and train on them, to the leader who answers alone, and in a Supreme Court case to the third one as well.
   If a leader recuses itself from the framing, your own words go with them. What you answer to a question of the Speaker
   goes to all of them, and so does the reason of a veto, but only if you ask again with it. What you ask about a ruling
-  goes to one leader, with the record of the session. **Look it up for me** hands your question and facts to one leader,
-  who sends what it searches for to OpenAI's or Anthropic's web search. Leave out secrets and personal data. On Vercel,
-  the senate uses providers that promise not to train on prompts, if a model has any.
+  goes to one leader, or to the next if that one fails, with the record of the session. An app that uses the senate can
+  read its latest questions and rulings, also those from the page, and so can the provider of that app. **Look it up for
+  me** hands your question and facts to one leader, who sends what it searches for to OpenAI's or Anthropic's web
+  search. Leave out secrets and personal data. On Vercel, the senate uses providers that promise not to train on
+  prompts, if a model has any.
 - Google lets people read prompts to Colab's AI and to `agy`. Vercel's terms allow it to train on what a free account
   sends until you opt out in the team settings.
 - The model lists and rankings come from the hosts, huggingface.co, epoch.ai and metr.org. These requests say nothing
   about you.
-- Questions, their context, bills, ballots and rulings are kept in `~/.local/share/model_senate/senate.db`, which only
-  you can read. To start over, quit the apps that use the senate and delete the file. `--db` or `MODEL_SENATE_DB` puts
-  it elsewhere. In Colab, the file is on Google's machine, and in your Drive if you wish.
+- Questions, their context, bills, ballots, rulings, what you ask about them and why you reject them are kept in
+  `~/.local/share/model_senate/senate.db`, which only you can read. To start over, quit the apps that use the senate and
+  delete the file. `--db` or `MODEL_SENATE_DB` puts it elsewhere. In Colab, the file is on Google's machine, and in your
+  Drive if you wish.
 - Keys are never written to a file. One that you enter on the page is used until the program ends. The ledger keeps a
   fingerprint of Vercel's key, which does not give the key away.
 - The page's address holds its password, and other users of the same machine may see it in the list of processes. If

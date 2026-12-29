@@ -38,7 +38,7 @@ def shared_options(**defaults: Any) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
     parser.add_argument("--dry-run", action="store_true", help="use scripted models and a ledger of their own")
     parser.add_argument("--scenario", choices=SCENARIOS, help="what happens in a dry run (default: "
-                        "consensus, and on the page the first three in turn)")
+                        "consensus, and on the page the first four in turn)")
     parser.add_argument("--db", metavar="FILE", help="the ledger (default: ~/.local/share/model_senate/senate.db)")
     parser.add_argument("--constitution", metavar="FILE",
                         help="the rules (default: ~/.config/model_senate/constitution.json, if it exists)")
@@ -85,12 +85,13 @@ def bullets(items: Sequence[str]) -> str:
 def ask_text(result: Mapping[str, Any], command: Sequence[str]) -> str:
     parts = []
     if result["ruling"]:
-        parts += [*([f"IN SHORT\n\n{result['gist']}"] if result["gist"] else []),
+        parts += [*([f"IN SHORT\n\n{result['gist']}\n\n{result['decision']}"] if result["gist"] else []),
                   f"MAJORITY RULING\n\n{result['ruling']}", f"MINORITY DISSENT\n\n{result['dissent']}"]
     alone = result["asked_alone"]
     if alone and (not result["ruling"] or alone["agrees"] is False and result["author"] != alone["leader"]):
         parts.append(f"WHAT {alone['leader'].upper()} SAYS, ASKED ALONE\n\n{alone['answer']}\n\n"
-                     f"This is one model's own view ({alone['model']}). Nobody has voted on it.")
+                     f"This is one model's own view ({alone['model']}). "
+                     + ("The Supreme Court preferred the senate's." if alone["judged"] else "Nobody has voted on it."))
     if framed := result["framed_by"]:
         too = " The senators saw your own words, too, because a leader recused itself." if (
             result["docket"]["own_words"]) else ""
@@ -99,7 +100,7 @@ def ask_text(result: Mapping[str, Any], command: Sequence[str]) -> str:
                      f"{bullets(result['docket']['criteria'])}"
                      + (f"\n\nYou were asked: {result['docket']['ask_first']}\nYour answer: {result['docket']['reply']}"
                         if result["docket"]["reply"] else ""))
-    parts.append(f"HOW IT WAS DECIDED\n\n{result['decision']}")
+    parts.append("HOW IT WAS DECIDED" + ("" if result["ruling"] and result["gist"] else f"\n\n{result['decision']}"))
     if result["floor_vote"]:
         votes = [(bill["author"], bill["votes"], bill["first_choices"], bill["points"])
                  for bill in result["floor_vote"]]
@@ -120,7 +121,8 @@ def ask_text(result: Mapping[str, Any], command: Sequence[str]) -> str:
         parts.append(midterms_text(result["midterms"]))
     if result["bill_id"]:
         sooner = ", or by the ruling on your next question," if result["next_question_signs_it"] else ""
-        parts.append(f"This is bill {result['bill_id']}, by {result['author']}. It is signed on "
+        model = f" ({alone['model']})" if alone and alone["leader"] == result["author"] else ""
+        parts.append(f"This is bill {result['bill_id']}, by {result['author']}{model}. It is signed on "
                      f"{moment(result['veto_until'])}{sooner} unless you veto it:\n"
                      f"  {shlex.join([*command, 'veto', str(result['bill_id']), 'your reason'])}")
     warnings = [warning for warning in result["warnings"] if warning != result["decision"]]
@@ -157,7 +159,9 @@ def veto_text(result: Mapping[str, Any]) -> str:
     changes = [(change["senator"], f"{change['before']} -> {change['after']}", " and ".join(change["reasons"]))
                for change in result["changes"]]
     return (f"Bill {result['bill_id']} is {'recalled' if result['recalled'] else 'vetoed'}: {result['reason']}\n\n"
-            + table([("Senator", "merit", "why"), *changes]))
+            + table([("Senator", "merit", "why"), *changes])
+            + (f"\n\nTHE NEXT BEST ANSWER, BY {other['author']}\n\n{other['answer']}" if (other := result["next_best"])
+               else ""))
 
 
 def midterms_text(held: Mapping[str, Any] | None) -> str:
@@ -238,7 +242,8 @@ def status_text(result: Mapping[str, Any]) -> str:
     if result["pending_bills"]:
         parts.append("Bills that you can still veto\n" + table(
             [(bill["bill_id"], bill["author"], f"until {moment(bill['veto_until'])}"
-              + (" or the next question" if bill["next_question_signs_it"] else ""), shorten(bill["question"]))
+              + (" or the ruling on the next question" if bill["next_question_signs_it"] else ""),
+              shorten(bill["question"]))
              for bill in result["pending_bills"]]))
     sessions = [session for session in (result["last_session"], *result["earlier_sessions"]) if session]
     if sessions:
@@ -313,7 +318,7 @@ def execute(options: argparse.Namespace) -> tuple[dict[str, Any], str, int]:
                    *(["--constitution", options.constitution] if options.constitution else [])]
         return result, ask_text(result, command), 0 if result["ruling"] else 1
     if options.command in ("veto", "recall"):
-        result = asdict(chamber.veto(options.bill_id, options.reason, late=options.command == "recall"))
+        result = chamber.rejected(chamber.veto(options.bill_id, options.reason, late=options.command == "recall"))
         return result, veto_text(result), 0
     if options.command == "followup":
         result = asdict(chamber.follow_up(options.bill_id, options.question, lambda message: tell(f"{message} ..."),

@@ -51,8 +51,8 @@ with --wait 900."""
 
 ASK_THE_USER = """\
 Nothing has been spent on the senators yet. Take the answer from your conversation, or ask the user. Then call \
-consult_senate again with the same question, and put this question and its answer into the context. If nobody knows \
-the answer, call it again with ask_first=false."""
+consult_senate again with the same question and ask_first=false, and put this question and its answer into the \
+context. If nobody knows the answer, leave the context as it is."""
 
 
 async def off_loop(work: Callable[[], T]) -> T:
@@ -113,10 +113,13 @@ def build_server(senate: Callable[[], Chamber], wait_seconds: float = WAIT_SECON
 
         If the status is "in session", the ruling is not ready yet: call senate_status to get it. The ruling carries a
         bill_id. It stands unless the human user vetoes it, so tell them the id along with the ruling. By default the
-        next question signs it, so let them see it before you ask another one. Until then the same question gets the
-        same ruling. ``docket`` is the question as the Speaker has reworded it for the senators. If a leader recused
-        itself from that, they saw your own words, too. ``recusals`` names the models that stepped aside because of
-        their safeguards. If most do, there is no ruling: do not ask again or reword the question to get around that.
+        ruling on the next question signs it, so let them see it before you ask another one. Until then the same
+        question gets the same ruling. Begin with ``gist``, the decision in one sentence, and ``decision``, which says
+        how sure the senate is. ``asked_alone`` is what one strong model has answered without the senate: never pass it
+        off as the ruling, not even if there is none. ``docket`` is the question as the Speaker has reworded it for the
+        senators. If a leader recused itself from that, they saw your own words, too. ``recusals`` names the models that
+        stepped aside because of their safeguards. If most do, there is no ruling: do not ask again or reword the
+        question to get around that.
         """
         nonlocal latest
         asked = (question, context, ask_first)
@@ -149,6 +152,8 @@ def build_server(senate: Callable[[], Chamber], wait_seconds: float = WAIT_SECON
         if latest is not None and not latest.delivered:
             return await ruling(latest, ctx)
         standing = await off_loop(lambda: senate().status(past=past))
+        for session in filter(None, (standing["last_session"], *standing["earlier_sessions"])):
+            del session["veto_reason"]  # the user was told that it stays in their own record
         if any(session["state"] == "broken off" for session in standing["unfinished_sessions"]):
             standing = {"note": BROKEN_OFF, **standing}
         return standing
@@ -160,10 +165,10 @@ def build_server(senate: Callable[[], Chamber], wait_seconds: float = WAIT_SECON
         Call it only after they have told you to veto this bill, and give their reason in their words. Never veto on
         your own judgement; tell them your objection instead. A veto is final. It costs the bill's author and those who
         voted for it merit, and rewards those who opposed it. A bill can be vetoed until its veto_until, and by default
-        only until the next question. After that, the user can still recall it if it has turned out wrong: then set
-        turned_out_wrong.
+        only until the ruling on the next question. After that, the user can still recall it if it has turned out wrong:
+        then set turned_out_wrong. ``next_best`` is the best answer that comes to another conclusion: offer it to them.
         """
-        return asdict(await off_loop(lambda: senate().veto(bill_id, reason, late=turned_out_wrong)))
+        return await off_loop(lambda: senate().rejected(senate().veto(bill_id, reason, late=turned_out_wrong)))
 
     @server.tool()
     async def run_midterms() -> dict[str, Any]:

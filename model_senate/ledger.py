@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import secrets
 import sqlite3
 import threading
 import time
@@ -673,17 +674,25 @@ class Ledger:
             for note in self._session_notes():
                 if not self._goes_on(note):
                     db.execute("DELETE FROM meta WHERE key = ?", (f"{SESSION_IN}{note['process']}",))
-            self._set_meta(db, key, note := json.dumps({"convened_at": stamp(now), "question": question,
-                                                        "context": context, "booted": booted()}))
+            self._set_meta(db, key, json.dumps({"convened_at": stamp(now), "question": question, "context": context,
+                                                "booted": booted(), "mark": (mark := secrets.token_hex(8))}))
 
         def forget() -> None:  # but not the note of the next one, which the user can have begun by now
             with contextlib.suppress(LedgerError), self._transaction() as db:
-                db.execute("DELETE FROM meta WHERE key = ? AND value = ?", (key, note))
+                if json.loads(self._get_meta(key) or "{}").get("mark") == mark:
+                    db.execute("DELETE FROM meta WHERE key = ?", (key,))
 
         try:
             yield forget
         finally:
             forget()
+
+    def add_facts(self, context: str) -> None:
+        """Note what the user has added to the facts since this process's session began, so that it comes back, too."""
+        key = f"{SESSION_IN}{os.getpid()}"
+        with self._transaction() as db:
+            if note := self._get_meta(key):
+                self._set_meta(db, key, json.dumps({**json.loads(note), "context": context}))
 
     @staticmethod
     def _goes_on(note: Mapping[str, Any]) -> bool:
@@ -719,13 +728,13 @@ class Ledger:
             session = dict(row)
             record = json.loads(session.pop("record"))
             tally, enacted = record.get("tally") or {"order": ()}, session.pop("label")
-            same = tally.get("alike", {}).get(enacted, ())
+            same, alone = tally.get("alike", {}).get(enacted, ()), self.alone(row["id"])
             author = dict(map(tuple, self._rows("SELECT label, author FROM bills WHERE session_id = ?", (row["id"],))))
             return {**session, "gist": record.get("gist", ""), "decision": record.get("decision", ""),
                     "warnings": record.get("warnings", []),
                     "recusals": record.get("recusals", []), "docket": record.get("docket"),
                     "framed_by": record.get("framed_by"), "follow_ups": self.follow_ups(row["id"]),
-                    "asked_alone": self.alone(row["id"]),
+                    "asked_alone": alone and {**alone, "judged": bool((record.get("court") or {}).get("rival"))},
                     "written_by": (record.get("written_by") or {}).get("model"),
                     "floor_vote": [{"author": author[label], "votes": tally.get("votes", tally["first_choices"])[label],
                                     "first_choices": tally["first_choices"][label],

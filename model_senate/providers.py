@@ -612,6 +612,13 @@ class Leader:
 UNSEARCHED = "it did not search the web, so these would be memories"
 
 
+def locate(command: str) -> str | None:
+    """Where this command is, also in the folder where its maker's installer puts it: a terminal that was open before
+    does not look there yet, and an app can start the senate with a short PATH."""
+    installed = Path.home() / ".local/bin" / command
+    return shutil.which(command) or (str(installed) if installed.is_file() else None)
+
+
 # -------------------------------------------------------------------- ChatGPT
 
 
@@ -626,6 +633,7 @@ class ChatGPT(Leader):
                     "hooks", "multi_agent", "sleep_tool", "tool_suggest", "browser_use", "computer_use",
                     "unbounded_connection_retries")
     SEARCHES = True
+    INSTALL = "curl -fsSL https://chatgpt.com/codex/install.sh | sh"  # without Node.js, which few people have
     UNNAMED = "Codex's default model"
     REROUTED = re.compile(r"model rerouted: \S+ -> (\S+)")  # what Codex says if OpenAI has another model answer
     # If OpenAI's filter stops an answer, Codex has the model write a harmless one. Often only its log tells of that.
@@ -639,14 +647,18 @@ class ChatGPT(Leader):
                 "include_collaboration_mode_instructions=false", "include_environment_context=false")
 
     def __init__(self, config: ConstitutionConfig):
-        self._command = config.chatgpt_command
+        self._name = config.chatgpt_command
         self._model = config.chatgpt_model
         self._seconds = config.leader_timeout_seconds
         self._turn = threading.Lock()  # two calls at once can spoil the stored login while refreshing it
 
+    @property
+    def _command(self) -> str:
+        return locate(self._name) or self._name
+
     def missing(self) -> str:
-        if not shutil.which(self._command):
-            return f"the Codex CLI ({self._command}) is not installed. Get it with: npm install -g @openai/codex"
+        if not locate(self._name):
+            return f"the Codex CLI ({self._name}) is not installed. Get it with: {self.INSTALL}"
         try:
             code, output, errors = run([self._command, "login", "status"], seconds=30)
         except ProviderError as exc:
@@ -712,7 +724,7 @@ class ChatGPT(Leader):
         known = {line.split()[0] for line in output.splitlines() if line.strip()}
         if not known >= self.ESSENTIAL:
             raise ProviderError("account", "this version of the Codex CLI cannot be locked down. Update it with: "
-                                           "npm install -g @openai/codex")
+                                           f"{self.INSTALL}")
         return [part for name in self.SWITCHED_OFF if name in known for part in ("--disable", name)]
 
     @staticmethod
@@ -779,7 +791,7 @@ class Gemini(Leader):
     PROMPT_LIMIT = 180_000  # agy cuts a prompt off, without a word, at about 192,000 bytes
 
     def __init__(self, config: ConstitutionConfig):
-        self._command = config.gemini_command
+        self._name = config.gemini_command
         self._model = config.gemini_model
         self._colab_model = config.gemini_colab_model
         self._seconds = config.leader_timeout_seconds
@@ -805,9 +817,13 @@ class Gemini(Leader):
         name = self._colab_model or (usual.default if usual else "default model")
         return name.removeprefix("google/"), {"model_name": self._colab_model} if self._colab_model else {}
 
+    @property
+    def _command(self) -> str:
+        return locate(self._name) or self._name
+
     def _command_missing(self) -> str:
-        if not shutil.which(self._command):
-            return (f"the Antigravity CLI ({self._command}) is not installed. Get it from "
+        if not locate(self._name):
+            return (f"the Antigravity CLI ({self._name}) is not installed. Get it from "
                     "https://antigravity.google/docs/cli/install")
         try:
             _, output, errors = run([self._command, "login", "--status"], seconds=30)
@@ -905,19 +921,14 @@ class ClaudeCode(Leader):
     def __init__(self, config: ConstitutionConfig):
         self._config = config
 
-    def _find(self) -> str | None:
-        """The command, also where its installer puts it, because an app can start the senate with a short PATH."""
-        installed = Path.home() / ".local/bin/claude"
-        return shutil.which(self._config.claude_command) or (str(installed) if installed.is_file() else None)
-
     def _extra(self) -> dict[str, str]:
         return {**self.SWITCHES, **{name: os.environ[name] for name in ("CLAUDE_CONFIG_DIR", self.TOKEN)
                                     if os.environ.get(name)}}
 
     def missing(self) -> str:
-        command = self._find()
+        command = locate(self._config.claude_command)
         if not command:
-            return "Claude Code (claude) is not installed. Get it with: npm install -g @anthropic-ai/claude-code"
+            return "Claude Code (claude) is not installed. Get it with: curl -fsSL https://claude.ai/install.sh | bash"
         try:
             _, output, _ = run([command, "auth", "status"], seconds=60, extra=self._extra())
             login = dict(json.loads(output))
@@ -943,7 +954,7 @@ class ClaudeCode(Leader):
             rules, desk = Path(room, "system.txt"), Path(room, "desk")
             rules.write_text(system, encoding="utf-8")
             desk.mkdir()
-            argv = [self._find() or self._config.claude_command, "-p", "--model", model,
+            argv = [locate(self._config.claude_command) or self._config.claude_command, "-p", "--model", model,
                     "--effort", COURT_EFFORT if court else ROUTINE_EFFORT, "--system-prompt-file", str(rules),
                     *(["--tools", "WebSearch", "--allowedTools", "WebSearch"] if search else ["--tools", ""]),
                     "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands",

@@ -482,7 +482,7 @@ const host = address => { try { return new URL(address).hostname.replace(/^www\.
 const sources = ({by, text, failed}) => {
   const found = [...new Set((text.match(/https?:\/\/(?:[^\s<>"()[\]]|\([^\s<>"()]*\))+/g) || []).map(each => each.replace(/[.,:;!?'*_]+$/, '')))].filter(host);
   return failed ? el('span', null, linked(failed)) : el('span', text ? null : {class: 'dim'},
-    text ? 'Check the notes and delete what is wrong, because every model will rely on them.' : `${by} searches the web with your question and writes what it finds into this field. You check it before you ask.`,
+    text ? 'Check the notes and delete what is wrong, because every model will rely on them.' : `${by} searches the web for your question and gets the facts that you have written here, too. What it finds comes into this field, and you check it before you ask.`,
     found.length > 0 && [' Sources: ', found.map((address, at) => [at > 0 && ', ', link(host(address), address)])]);
 };
 
@@ -490,7 +490,11 @@ const sources = ({by, text, failed}) => {
 const first = ({key, asks, by}) => {
   const reply = el('textarea', {rows: 1, placeholder: 'Your answer. Every model gets it.', 'aria-label': asks,  // it can be a whole contract
     onkeydown: event => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); go(); } }});
-  const go = () => reply.value.trim() ? act('reply', key, reply.value) : reply.focus();
+  const go = () => {
+    if (!reply.value.trim()) { reply.focus(); return; }
+    $('context').value = [$('context').value.trim(), asks + ' ' + reply.value.trim()].filter(Boolean).join('\n\n');  // or Stop would lose it
+    act('reply', key, reply.value);
+  };
   return el('div', {class: 'first', role: 'status'}, el('p', {class: 'small'}, by + ':'), el('h3', null, asks),
     el('div', {class: 'bar', style: 'margin-top:10px'}, reply, button('Go on', go, {class: 'main'}), button('Go on without', () => act('reply', key))));
 };
@@ -576,7 +580,7 @@ const reader = () => {
   const waits = !!view.task && !!bill_id && view.task.bill_id === bill_id, ours = wondering && wondering.mine === mine;
   const answered = ours && said.length > wondering.had, here = $('reader').contains(document.activeElement);
   if (answered) { delete drafts[mine]; wondering = null; }  // its field is free again
-  draw($('reader'), [{...rest, demo: view.demo, busy: !!view.task, ours: !(ruling.asked_alone && ruling.author && ruling.author.name === ruling.asked_alone.leader), answers: bill_id ? answering(ruling) : '', author: ruling.author && `${ruling.author.name} from ${ruling.author.lab}`, key: ruling.id || 'latest'}], page);
+  draw($('reader'), [{...rest, demo: view.demo, busy: !!view.task, ours: !(ruling.asked_alone && ruling.author && ruling.author.name === ruling.asked_alone.leader), answers: bill_id ? answering(ruling) : '', author: ruling.author && `${ruling.author.name} from ${ruling.author.lab}` + (ruling.asked_alone && ruling.asked_alone.leader === ruling.author.name ? ` (${ruling.asked_alone.model})` : ''), key: ruling.id || 'latest'}], page);
   draw($('reader').querySelector('.talk'), [...said.map((each, at) => ({...each, key: at})),  // by itself, so that nothing else moves when an answer comes
     ...waits ? [{key: 'now', doing: view.stage}] : wondering && ours && view.problem ? [{key: 'now', failed: view.problem}] : []], exchanged);
   if (answered && here) { const [box] = [...$('reader').querySelector('.talk').children].slice(-1); box.tabIndex = -1; box.focus({preventScroll: true}); }
@@ -603,21 +607,22 @@ const parted = (source, end) => { const at = source.search(end); return at < 0 ?
 const SENTENCE = /(?<=\.)\s/, BLOCK = /\n(?=\s*\n|\s*(?:[-*+]|\d+[.)])\s)/;  // the ends of the first sentence, and of the first paragraph or item of a list
 const HEADING = /^(?:#.*|\*\*.*\*\*|.*:)\s*\n\s*/, NUMBER = /(\d+ (?:of(?: the)?|to) \d+|All \d+)/;
 const DECIDED = {floor: 'of-senate', court: 'of-court'};
-const VIEW = 'One model’s own view. Nobody has voted on it.';
+const VIEW = ({model, judged}) => `One model’s own view (${model}). ` + (judged ? 'The Supreme Court preferred the senate’s.' : 'Nobody has voted on it.');
 /* The answer of the leader who was asked alone, or the senate's if the Court has preferred that one. Whoever is to say which one is better has read both
    by then, because the buttons stand below it. */
 const single = ({bill_id, asked_alone: alone, ours, next_best: other}) => {
   const {leader, answer, agrees, preferred} = alone, choice = (which, title) => button(title, () => act('prefer', bill_id, which), {'aria-pressed': String(preferred === which)});
-  if (agrees !== false) return el('details', null, el('summary', null, `What ${leader} answered alone`), el('div', {class: 'box', style: 'margin-top:10px'}, el('p', {class: 'small dim'}, VIEW), text(answer)));
+  if (agrees !== false) return el('details', null, el('summary', null, `What ${leader} answered alone`), el('div', {class: 'box', style: 'margin-top:10px'}, el('p', {class: 'small dim'}, VIEW(alone)), text(answer)));
   return el('details', null, el('summary', null, ours ? `Read ${leader}’s answer, and say which one is better` : 'Read what the senate had chosen, and say which one is better'),
-    el('div', {class: 'box', style: 'margin-top:10px'}, ours ? text(answer) : other && text(other.answer),
+    el('div', {class: 'box', style: 'margin-top:10px'}, ours ? [el('p', {class: 'small dim'}, VIEW(alone)), text(answer)] : other && text(other.answer),
       bill_id && [el('h3', {style: 'margin-top:14px'}, 'Which one do you find better?'), el('div', {class: 'bar'}, choice('senate', ours ? 'The ruling' : 'The senate’s answer'), choice('alone', ours ? `${leader}’s answer` : 'The ruling')),
         el('p', {class: 'small dim'}, 'This only counts for the comparison above your past rulings.')]));
 };
 const page = ruling => {
   const {bill_id, question, gist, status, next_best: other, asked_alone: alone} = ruling, dissent = ruling.dissent || '', rejected = ['vetoed', 'recalled'].includes(status);
   const differs = !!ruling.ruling && alone && alone.agrees === false;
-  const votes = [...ruling.votes].sort((one, two) => two.won - one.won || two.votes - one.votes || two.points - one.points), most = Math.max(1, ...votes.map(seat => seat.votes));
+  const votes = [...ruling.votes].sort((one, two) => two.won - one.won || two.votes - one.votes || two.points - one.points), most = Math.max(1, ...votes.map(seat => seat.votes)),
+    chosen = votes.filter(seat => seat.votes || seat.won), others = votes.length - chosen.length;
   const [sure, more] = parted(ruling.decision || '', SENTENCE), none = /^none( recorded)?\W*$/i.test(dissent.trim());
   // Whoever has not read the answer yet, because there is no short one, cannot make sense of an objection to it
   const [strongest, objections] = none ? ['', ''] : gist ? parted(dissent.replace(HEADING, ''), BLOCK) : ['', dissent];
@@ -640,15 +645,16 @@ const page = ruling => {
       strongest && el('p', null, el('b', null, 'Strongest objection: '), inline(strongest.replace(ITEM, '')))),
     el('div', {class: 'columns'},
       el('div', null, ruling.ruling ? text(ruling.ruling) : el('p', null, 'The senate gave no ruling.'),
-        !ruling.ruling && alone && el('div', {class: 'box'}, el('h3', null, `${alone.leader}, asked alone, says`), el('p', {class: 'small dim by of-speaker'}, VIEW), text(alone.answer)),
+        !ruling.ruling && alone && el('div', {class: 'box'}, el('h3', null, `${alone.leader}, asked alone, says`), el('p', {class: 'small dim by of-speaker'}, VIEW(alone)), text(alone.answer)),
         objections && el('div', {class: 'box'}, el('h3', null, gist ? 'Further objections' : 'Objections'), text(objections)),
         !!ruling.ruling && alone && !differs && single(ruling),
         el('div', {class: 'talk', role: 'log', 'aria-label': 'Questions about this ruling'}),
         acts.length > 0 && el('div', {class: 'acts'}, acts.map(([, form]) => form), el('div', {class: 'bar'}, acts.map(([opener]) => opener)))),
       el('div', null,
         votes.length > 1 && el('div', null, el('h3', null, 'The vote'), votes.some(seat => seat.votes > seat.first_choices) && el('p', {class: 'small dim'}, 'A vote also counts for the answers that the voter calls the same.'),
-          el('div', {class: 'votes'}, votes.map(seat => [el('span', null, (seat.won ? '★ ' : '') + seat.name, seat.same && el('span', {class: 'dim'}, ', same conclusion')), ' ', el('b', null, seat.votes),
-            el('div', {class: 'track' + (seat.won ? ' won' : ''), title: `${seat.name}: ${count(seat.votes, 'vote', 'votes')}, ${count(seat.first_choices, 'first choice', 'first choices')}, ${count(seat.points, 'point', 'points')}`}, el('i', {style: `width:${100 * seat.votes / most}%`}))]))),
+          el('div', {class: 'votes'}, chosen.map(seat => [el('span', null, (seat.won ? '★ ' : '') + seat.name, seat.same && el('span', {class: 'dim'}, ', same conclusion')), ' ', el('b', null, seat.votes),
+            el('div', {class: 'track' + (seat.won ? ' won' : ''), title: `${seat.name}: ${count(seat.votes, 'vote', 'votes')}, ${count(seat.first_choices, 'first choice', 'first choices')}, ${count(seat.points, 'point', 'points')}`}, el('i', {style: `width:${100 * seat.votes / most}%`}))])),
+          others > 0 && el('p', {class: 'small dim'}, `Nobody voted for the other ${others === 1 ? 'one' : word(others)}.`)),
         ruling.recusals && ruling.recusals.length > 0 && el('div', null, el('h3', null, 'Who recused itself'),
           el('ul', {class: 'small', style: 'padding-left:1.2em'}, ruling.recusals.map(each => el('li', null, el('b', null, each.name), ` from ${each.from}: `, linked(each.why))))),
         ruling.midterms && el('div', null, el('h3', null, 'Midterms before this session'), el('p', {class: 'small'}, lines(ruling.midterms))),
@@ -660,7 +666,7 @@ const page = ruling => {
 };
 
 /* ---- who is who */
-const STAGES = [['docket', 'Docket'], ['bills', 'Answers'], ['vote', 'Vote'], ['court', 'Supreme Court'], ['ruling', 'Ruling']];
+const STAGES = [['docket', 'Question'], ['bills', 'Answers'], ['vote', 'Vote'], ['court', 'Supreme Court'], ['ruling', 'Ruling']];
 const DOING = {docket: {}, bills: {waiting: 'waits', working: 'is writing', replaced: 'stand-in is writing', done: 'has answered', recused: 'recused', silent: 'no answer'},
   vote: {waiting: 'waits', working: 'is reading', replaced: 'stand-in is reading', done: 'has voted', recused: 'recused', silent: 'did not vote'}};
 let people = [];
@@ -688,7 +694,7 @@ const chamber = () => {
       id: each.id || each.model, look: each.vote ? '' : judging && !each.recused && !each.left ? 'working' : 'off',
       line: each.vote ? 'for ' + each.vote : each.recused ? 'recused' : judging && !each.left ? 'is reading'
         : view.leaders.some(({name, ready}) => name === each.name && !ready) ? 'not set up' : 'did not decide'}))
-      .concat(view.leaders.filter(leader => leader !== speaker && recused[leader.name] && !sits.justices.some(each => each.name === leader.name)).map(leader => lead(leader, 'court')))
+      .concat(view.leaders.filter(leader => leader !== speaker && (recused[leader.name] || session.alone && session.alone.leader === leader.name) && !sits.justices.some(each => each.name === leader.name)).map(leader => lead(leader, 'court')))
     : view.leaders.filter(leader => leader !== speaker).map(leader => lead(leader, 'court'));
   people = [...speaker ? [lead(speaker, 'speaker')] : [], ...senators, ...justices];
   $('chamber').hidden = !people.length;
@@ -705,7 +711,7 @@ const chamber = () => {
     : el('li', {class: name === 'ruling' && end && !end.ruling ? '' : stage === 'done' || place < here ? 'past' : place === here ? 'here' : ''}, name === 'ruling' && end
       ? el('a', {href: '#ms-reader', onclick: event => { event.preventDefault(); read(undefined); }}, end.ruling ? 'Read the ruling' : 'Why no ruling') : title)).filter(Boolean));
   $('court-text').textContent = sits ? `Sits because ${sits.why}. It chooses between ${sits.reviewed.join(' and ')}.` + (sits.recused.length ? ` Recused as authors: ${sits.recused.join(', ')}.` : '')
-    : over ? senators.some(seat => seat.won) ? 'Not needed this time. One answer won the floor, and nobody challenged it.' : 'There was nothing to decide.'
+    : over ? senators.some(seat => seat.won) ? 'Not needed this time. One answer won the vote, and nobody challenged it.' : 'There was nothing to decide.'
     : !rules.supermajority ? ''  // they cannot be read, and a message says so
     : `Convenes if no answer wins ${Math.round(100 * rules.supermajority)}% of the vote, ${next ? '' : 'or '}if a senator finds an error in one${next ? `, or if ${next.name}, asked alone, disagrees with the winner` : ''}. The ${rules.merit_justices === 1 ? 'senator' : word(rules.merit_justices) + ' senators'} with the most merit then ${able.length ? 'join' : 'decide'}${rules.merit_justices === 1 ? 's' : ''}${able.length ? ' ' + able.join(' and ') : ''}.`;
   person();
@@ -803,7 +809,7 @@ $('look-up').addEventListener('click', () => {
 });
 $('stop').addEventListener('click', ({detail}) => {
   if (detail > 1 || !view.task) return;  // the second half of a double click on the button that was here before
-  ended = view.in_session ? 'Stopped. Nothing is on record, and your question is still here.' : 'Stopped.';
+  ended = view.in_session ? 'Stopped. There is no ruling, and your question is still here.' : 'Stopped.';
   act('stop', view.task.ticket);
 });
 /* What is copied leaves the colours of this page behind, or it would be a dark patch in a mail. Code, items of a list and cells of a table take along

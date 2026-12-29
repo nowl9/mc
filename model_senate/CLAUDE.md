@@ -21,7 +21,8 @@ Agreed on 2026-12-29, after a comparison with some 40 similar projects. These ch
 1. Answers with the same conclusion count together, instead of taking votes from each other.
 2. With six ballots or fewer, only first choices count. There, points for second and third choices let chance decide.
 3. A strong model also answers alone, blind and without a vote. If its conclusion differs from the winner's, the Supreme
-   Court decides between the two. Its author does not sit, a tie leaves the senate's answer, and nobody's merit moves.
+   Court decides between the two, unless it has already sat for another reason. Its author does not sit, a tie leaves
+   the senate's answer, and nobody's merit moves.
 4. A ruling can still be recalled after its veto window: "It turned out wrong".
 
 Left out on purpose: debates over several rounds, invented personalities, a chairman who can overrule the vote, a web
@@ -55,6 +56,8 @@ under a faked clock in another quarter. After a change to a rule, break the rule
 
 ## What is easy to break
 
+- **What the user was promised about their text.** The reason of a veto stays in the ledger unless they ask again with
+  it. A question that they have stopped is forgotten at once, also in the file and in the copy in Google Drive.
 - **Whatever a model wrote is data.** It gets into prompts only between fences with a random key, and into the page
   only as text.
 - **The reader never sees a label such as `Bill_4`,** because the ledger numbers its bills, too.
@@ -69,4 +72,4 @@ under a faked clock in another quarter. After a change to a rule, break the rule
 - **"First choices only" needs the count of equal answers.** Alone, it would double the Court's sittings in a small
   senate.
 - **Small models misread a lot.** `replies.py` is lenient where a slip does no harm and strict where it would cost
-  somebody a vote. Its rules were measured on 41,000 real replies: test a change on real text, not only on examples.
+  somebody a vote. Its rules were measured on 24,000 real replies: test a change on real text, not only on examples.

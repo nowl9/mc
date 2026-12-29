@@ -1,12 +1,14 @@
 """The chamber: one question, from docket to ruling.
 
-1. Docket. The Speaker frames the question neutrally, with two or three criteria.
-2. Blind proposals. Every senator answers the docket alone. An answer is a bill.
+1. Docket. The Speaker frames the question neutrally, with two or three criteria. It may ask the user for one fact.
+2. Blind proposals. Every senator answers the docket alone. An answer is a bill. One leader answers it, too, for
+   comparison: no senator hears of that, and it is no bill.
 3. Roll call. The bills lose their authors' names, get random labels, and are ranked by the senators. No senator may
    vote for its own bill, and any senator may raise a constitutional challenge.
-4. Adjudication. A bill with a supermajority and no challenge passes. Otherwise the Supreme Court chooses between the
-   top two.
-5. The Speaker writes up the ruling and the dissent.
+4. Adjudication. Bills that come to the same conclusion share their votes. One with a supermajority and no challenge
+   passes. Otherwise the Supreme Court chooses between the leading bill and the best one that says something else.
+5. The Speaker writes up the decision, the ruling and the dissent. If the vote has settled the matter, but the leader
+   who was asked alone says something else than the winner, the Supreme Court chooses between those two first.
 
 A model that fails costs its seat a voice, never the session. The bench stands in, a quorum decides whether the floor
 can still pass a bill, and the Court decides when it cannot.
@@ -286,7 +288,9 @@ class Outcome:
                       "votes": {opinion.justice: author[opinion.vote] for opinion in self.court.opinions},
                       "models": {opinion.justice: opinion.model for opinion in self.court.opinions},
                       "recused": list(self.court.recused)} if self.court else None,
-            "asked_alone": asdict(self.alone) if self.alone else None,
+            # ``judged`` says whether the Court had to choose between this answer and the senate's
+            "asked_alone": {**asdict(self.alone), "judged": bool(self.court and self.court.rival)}
+            if self.alone else None,
             "midterms": asdict(self.midterms) if self.midterms else None,
             "recusals": [asdict(recusal) for recusal in self.recusals],
             "warnings": list(self.warnings),
@@ -777,6 +781,8 @@ class Session:
             reply = clean(self._ask_user(docket.ask_first))
         if reply:
             self.context = "\n\n".join(filter(None, (self.context, prompts.asked_back(docket.ask_first, reply))))
+            with contextlib.suppress(LedgerError):
+                self.chamber.ledger.add_facts(self.context)
         else:
             self.warn(f"{who} would have liked to know: {docket.ask_first} The senate went on without that.")
         return replace(docket, reply=reply)
@@ -1074,6 +1080,7 @@ class Chamber:
         self.rng = rng or random.Random()
         self.workers = workers
         self.session: Session | None = None  # the latest one, also while it goes on
+        self._untold: Midterms | None = None  # those that were held for a question that has got no ruling yet
 
     @property
     def window(self) -> timedelta:
@@ -1083,7 +1090,8 @@ class Chamber:
                 today: date | None = None, ask_user: Callable[[str], str] | None = None) -> Outcome:
         """Put a question to the senate. ``progress`` hears what happens while it deliberates. ``today`` is the date
         where the asker is, if that is not this machine. ``ask_user`` puts a question of the Speaker to them, and
-        returns the reply, or "". Up to the ruling, the user can stop it without a trace."""
+        returns the reply, or "". The user can stop it up to the ruling. Then only the midterms stay, if it began a
+        quarter, and the next ruling tells of them."""
         question, context = clean(question), clean(context)
         if not question:
             raise SenateError("There is no question to put to the senate.")
@@ -1111,10 +1119,9 @@ class Chamber:
 
         ERRAND.get().check()
         self.ledger.pocket_sign(now, self.window)
-        midterms = None
         if self.ledger.midterms_due(Quarter.of(now)) and not self.whip.absent():
-            midterms, scouted = self.whip.hold_midterms(now, signs=self.config.pocket_sign_on_next_query,
-                                                        progress=progress)
+            self._untold, scouted = self.whip.hold_midterms(now, signs=self.config.pocket_sign_on_next_query,
+                                                            progress=progress)
             roster = replace(self.whip.convene(now), warnings=scouted.warnings)
             ERRAND.get().check()  # that took a while, and the page can show the next session by now
         session = self.session = Session(self, roster, question, context, now, today or now.astimezone().date(),
@@ -1122,7 +1129,9 @@ class Chamber:
         for text in (*(f"{self.floor.hosts[name].title}'s senators are out for this session: {reason}"
                        for name, reason in closed.items()), *cautions):
             session.warn(text)
-        return self.record(session, replace(session.run(), midterms=midterms))
+        outcome = self.record(session, replace(session.run(), midterms=self._untold))
+        self._untold = None
+        return outcome
 
     def record(self, session: Session, outcome: Outcome) -> Outcome:
         """Put the session on record, and sign what this question signs. From here on, nobody can stop it."""
@@ -1161,6 +1170,11 @@ class Chamber:
         now = self.now()
         self.ledger.pocket_sign(now, self.window)  # a bill whose window has closed is signed, not pending
         return self.ledger.veto(bill_id, clean(reason), now, late=late)
+
+    def rejected(self, veto: Veto) -> dict[str, Any]:
+        """The veto as plain JSON, with the next best answer: nobody is left without one."""
+        author, answer = self.next_best(veto.bill_id) or (None, None)
+        return {**asdict(veto), "next_best": {"author": author, "answer": answer} if author else None}
 
     def prefer(self, bill_id: int, preferred: str) -> None:
         """Which answer the user finds better, where the senate and the leader who was asked alone differ: "senate" or
@@ -1210,7 +1224,6 @@ class Chamber:
         return {"Question": session["question"], "Context": shorten(session["context"], long),
                 "Result": session["ruling"], "Objections to it": session["dissent"],
                 "How it was decided": session["record"].get("decision", ""),
-                "Why the user has rejected it": session["veto_reason"] or "",
                 **{f"Answer of {bill['author']}" + ", which won" * bill["won"]:
                    bill["body"] if bill["won"] else shorten(bill["body"], long // 4) for bill in session["bills"]},
                 **({f"What {alone['leader']} has answered alone, without a vote": shorten(alone["answer"], long // 4)}
