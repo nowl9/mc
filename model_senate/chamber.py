@@ -900,6 +900,7 @@ class Session:
             public = {**public, self.rival.label: shorten(body, self.config.max_bill_chars)}
         challenges = [ballot for ballot in ballots if ballot.challenged]
         contested = {*reviewed, *(ballot.challenged for ballot in challenges)}
+        every = [bill.label for bill in self.bills()]  # a challenge can also name bills that it is not aimed at
         authors = {desk.bill.author for desk in self.desks if desk.bill and desk.bill.label in contested}
         ready = [desk.voice for desk in self.desks
                  if desk.answered and not (desk.bill and desk.bill.label in contested)]
@@ -946,7 +947,7 @@ class Session:
                     opinion = self.insist(seat.model_id,
                                           partial(self.ask_senator, seat, prompts.REVIEW, json_reply=True), file,
                                           partial(parse_opinion, justice=seat.model_id, reviewed=reviewed,
-                                                  labels=contested))
+                                                  labels=every))
                 except (ProviderError, Malformed) as exc:
                     if getattr(exc, "kind", "") == "recused":
                         self.recuse(seat.model_id, exc)
@@ -959,7 +960,7 @@ class Session:
                 return deliver(opinion)
 
         def leader(name: str) -> Opinion | None:
-            read = partial(parse_opinion, justice=LEADER_TITLES[name], reviewed=reviewed, labels=contested)
+            read = partial(parse_opinion, justice=LEADER_TITLES[name], reviewed=reviewed, labels=every)
             with lock:
                 file = next(files)
             answer = self.ask_leader(name, prompts.REVIEW, file, read, court=True)

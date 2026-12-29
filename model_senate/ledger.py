@@ -686,8 +686,12 @@ class Ledger:
                         db.execute("DELETE FROM meta WHERE key = ?", (f"{SESSION_IN}{note['process']}",))
                 self._set_meta(db, key, json.dumps({"convened_at": stamp(now), "question": question,
                                                     "context": context, "booted": booted(), "mark": mark}))
+        except KeyboardInterrupt:  # it can be on record all the same. After an error, it is not, and the user would
+            forget()  # wait for a locked ledger twice
+            raise
+        try:
             yield forget
-        finally:  # also if the user presses Ctrl-C while the note is written
+        finally:
             forget()
 
     def add_facts(self, context: str) -> None:

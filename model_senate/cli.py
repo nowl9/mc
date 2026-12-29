@@ -271,6 +271,14 @@ def shorten(text: str, limit: int = 60) -> str:
 # -------------------------------------------------------------------- the commands
 
 
+LINE = 1_023 if sys.platform == "darwin" else 4_095  # the bytes that a terminal takes of one line
+
+
+def was_cut(text: bytes) -> bool:
+    """Whether the terminal has dropped the end of a line. On Linux, it shows all of it all the same."""
+    return max(map(len, text.splitlines()), default=0) >= LINE
+
+
 def read_context(options: argparse.Namespace) -> str:
     if not options.context_file:
         return options.context
@@ -278,6 +286,8 @@ def read_context(options: argparse.Namespace) -> str:
         text = sys.stdin.read() if options.context_file == "-" else Path(options.context_file).read_text("utf-8")
     except (AttributeError, OSError, UnicodeDecodeError) as exc:  # the first if there is no stdin at all
         raise SenateError(f"cannot read the context: {exc}") from exc
+    if options.context_file == "-" and sys.stdin.isatty() and was_cut(text.encode("utf-8", "replace")):
+        raise SenateError("your terminal has cut off the end of a long line. Put the facts into a file, and name it")
     return "\n\n".join(filter(None, (options.context, text)))
 
 
@@ -291,7 +301,6 @@ def tell(message: str) -> None:
 
 
 TERMINAL = "/dev/tty"  # and not stdin, which can hold the facts
-LINE = 1_023 if sys.platform == "darwin" else 4_095  # the bytes that it takes of one line, whatever it shows
 
 
 def somebody_is_there(options: argparse.Namespace) -> bool:
@@ -331,9 +340,9 @@ def ask_on_terminal(question: str) -> str:
             reply += part
             if part[-1:] in b"\r\n" and not more():
                 break
-        if max(map(len, reply.splitlines()), default=0) >= LINE:
-            tell(f"Your terminal takes only {LINE:,} characters of a line, so the rest of one is missing. To give all "
-                 "of it, press Ctrl-C and ask again with --context-file. Or press Enter to go on like this:")
+        if was_cut(reply):
+            tell("Your terminal has cut off the end of a long line. To give all of it, press Ctrl-C, put it into a "
+                 "file, and ask again with --context-file. Or press Enter to go on like this:")
             os.read(terminal.fileno(), 65536)
     return reply.decode(errors="replace")  # the cut can be within a letter
 

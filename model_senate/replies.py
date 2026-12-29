@@ -45,6 +45,9 @@ OTHER = re.compile(r"^\W*the other(?: one| answer)?\W*:[*_\s]*(.+)$", re.IGNOREC
 VERDICT = re.compile(r"((?:\b(?:no|not|never|neither|nor|hardly)|n['\u2019]t)\b[^.!?,;:\n]{0,40}?)?\b(same|different) "
                      r"conclusions?\b(?!\?|\W*(?:or\W*)?(?:same|different) conclusion)", re.IGNORECASE)
 HEADLINE = 300  # characters that the decision in one sentence has at most. What is longer is no headline
+# No decision: "None.", "None recorded", "Not applicable to a letter". But "None meets the deadline." is one
+UNDECIDED = re.compile(r"\W*(?:none(?:\s*(?:[^\w\s]|$)| (?:recorded|needed|required|necessary|applicable|given|"
+                       r"provided|because|since|as)\b)|n\W{1,3}a\b|not applicable\b|$)", re.IGNORECASE)
 
 
 class Malformed(ValueError):
@@ -471,7 +474,7 @@ class Opinion:
 
 
 def parse_opinion(reply: str, justice: str, reviewed: Sequence[str], labels: Collection[str] = ()) -> Opinion:
-    """``labels`` are those of all the bills in the case file. A challenge can be aimed at one that is not reviewed."""
+    """``labels`` are those of all bills. A challenge can be aimed at one that is not reviewed, and name others."""
     data = read_json(reply, "vote")
     vote = _choice(data.get("vote"), reviewed)
     if vote not in reviewed:
@@ -498,9 +501,7 @@ def headline(text: str) -> str:
     """The decision in one sentence, or "" if there is none. Then the question is the headline."""
     text = re.sub(r"^[ \t]*([-*_])(?:[ \t]*\1){2,}[ \t]*$", "", text, flags=re.MULTILINE)  # a line across the page
     said = one_line(re.sub(r"(?<!\w)\*\*|\*\*(?!\w)|\A\s*(?:[#>]+|[-*])\s+", "", text), HEADLINE + 1)
-    none = re.match(r"\W*(?:(?:none|n\Wa|not applicable)(?=\s*(?:[^\w\s]|$)| (?:recorded|needed|required|necessary|"
-                    r"applicable|because|since|as)\b)|$)", said, re.IGNORECASE)  # but "None meets the deadline." is one
-    return "" if none or len(said) > HEADLINE or declines(said) else said
+    return "" if UNDECIDED.match(said) or len(said) > HEADLINE or declines(said) else said
 
 
 def split_ruling(text: str) -> tuple[str, str, str]:
