@@ -33,6 +33,7 @@ asks whether their idea is right, word the question so that "yes" and "no" are e
 - Keep who is affected and what the answer is wanted for, also if it sounds bad. The models can only tell from your \
 docket whether their safety rules allow an answer.
 - Do not answer the question, and do not add facts of your own.
+- Write in the language of the sender, or the answers will come in another one.
 - Give two or three criteria for judging the answers. They must fit this question, measure different things, and \
 favour no particular answer.
 - Set asks_for_text to true if the sender wants a text, a plan or code, and to false if the sender wants an answer \
@@ -126,8 +127,8 @@ parts below.
 """
 STOP = " If they differ, stop there: the Supreme Court looks at both before anything is written up."
 SENTENCE = """
-Under the heading "## Decision", give the answer in one sentence, with the condition on which it depends, if there is \
-one.
+Under the heading "## Decision", give the answer in one sentence, in the language of the docket, with the condition on \
+which it depends, if there is one.
 """
 RULING_AND_DISSENT = """
 Under the heading "## Majority Ruling", give the answer of the winning bill. It must be complete enough to act on \
@@ -135,8 +136,8 @@ without the bill: keep its facts, numbers, code, assumptions and caveats. If the
 give the corrected answer.
 
 Under the heading "## Minority Dissent", give the strongest objections to that answer fairly and briefly, from the \
-material supplied, beginning with the strongest. Leave out what only concerns bills that lost. If there are no \
-objections, write "None recorded."
+material supplied, beginning with the strongest. Leave out what only concerns bills with another conclusion. If there \
+are no objections, write "None recorded."
 
 Write nothing before the first heading or after the dissent. Do not mention labels such as Bill_2, and do not say \
 which model wrote what: the reader has not seen the vote.""" + RECUSAL

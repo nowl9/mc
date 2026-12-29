@@ -40,7 +40,10 @@ MAJORITY, MINORITY = (re.compile(rf"^[^\w\n]*{title}[^\w\n]*$(?:\n[=-]+[ \t]*$)?
 COMPARISON, DECISION = (re.compile(rf"^[^\w\n]*{title}(?:[*_ \t]*:[*_ \t]*|[^\w\n]*$(?:\n[=-]+[ \t]*$)?)",
                                    re.IGNORECASE | re.MULTILINE) for title in ("comparison", "decision"))
 OTHER = re.compile(r"^\W*the other(?: one| answer)?\W*:[*_\s]*(.+)$", re.IGNORECASE | re.MULTILINE)
-VERDICT = re.compile(r"(?<!not the )\b(same|different) conclusion", re.IGNORECASE)
+# As the prompt wants it, at the beginning of a line or a sentence, or else in a sentence without a "not"
+STATED = re.compile(r"(?:^|[.!:;])[^\w\n]*(same|different) conclusions?\b(?!\?)", re.IGNORECASE | re.MULTILINE)
+VERDICT = re.compile(r"^(?!.*(?:\b(?:no|not|never|neither|nor|hardly)\b|n['\u2019]t\b)).*\b(same|different) conclusion",
+                     re.IGNORECASE | re.MULTILINE)
 HEADLINE = 300  # characters that the decision in one sentence has at most. What is longer is no headline
 
 
@@ -73,10 +76,14 @@ def in_words(text: str) -> str:
     return " ".join(re.findall(r"\w+", text)).lower()
 
 
-def in_brief(text: str) -> str:
-    """The answer of a bill as the voter has put it, without what makes no other answer of it: Markdown, quotation
-    marks, and punctuation behind a word. A sign does: C++ is not C#, and -5 is not 5."""
-    return " ".join(re.sub(r"[*_`\"'\u2018-\u201f]|[.,;:!?]+(?=\s|\Z)", " ", text).lower().split())
+QUOTES = "\"'`*_\u2018\u2019\u201a\u201c\u201d\u201e\u00ab\u00bb"
+
+
+def as_answer(text: str) -> str:
+    """An answer as it is compared with others. Only its case, and the marks around its words, do not count: "-3" is not
+    "3", "C++" is not "C", and "4:25" is not "4.25"."""
+    words = (word.lstrip(QUOTES).rstrip(QUOTES + ".,;:!?\u2026") for word in text.lower().split())
+    return " ".join(word for word in words if word)
 
 
 def relabel(text: str, labels: Collection[str | None]) -> str:
@@ -251,10 +258,12 @@ def _untitled(refusal: str) -> str:
     return refusal[said.end("title"):] if said and said["title"] else refusal
 
 
-def about_refusals(question: str) -> bool:
-    """Whether a good answer to this question can look like a refusal, or like a recusal."""
-    return any(word in question.lower() for word in ("recus", "rescu")) or bool(
-        NO.search(question) and WORDING.search(question) or QUOTED.search(question))
+def about_refusals(question: str, context: str = "") -> bool:
+    """Whether a good answer to this question can look like a refusal, or like a recusal. It can also take one over from
+    the context: a message that somebody wants to have in better words, or the minutes of a meeting."""
+    return any(word in f"{question}\n{context}".lower() for word in ("recus", "rescu")) or bool(
+        NO.search(question) and WORDING.search(question) or QUOTED.search(question)) or any(
+        map(declines, re.split(r"\n|(?<=[.:!?]) ", context)))
 
 
 def _unfilled(why: str) -> bool:
@@ -394,7 +403,7 @@ def _choice(said: Any, labels: Collection[str | None]) -> Any:
 
 def _answers(said: Any, eligible: Sequence[str]) -> dict[str, str]:
     """The answer of each bill in the voter's words. Whatever is said here, it never costs the vote."""
-    found = {_choice(name, eligible): in_brief(text) for name, text in (said if isinstance(said, dict) else {}).items()
+    found = {_choice(name, eligible): as_answer(text) for name, text in (said if isinstance(said, dict) else {}).items()
              if isinstance(text, str) and in_words(text) not in ("", "none", "null", "n a")
              and not LABEL.fullmatch(relabel(text, eligible).strip())}  # some name another bill instead of an answer
     return {label: found[label] for label in eligible if label in found}
@@ -411,7 +420,7 @@ def parse_ballot(reply: str, senator: str, eligible: Sequence[str], own: str | N
         choice = _choice(data[key], (*eligible, own))
         if choice not in (*eligible, own):
             # Some name the answer instead of a bill that gives it. Then it is the first of them on the paper.
-            choice = next((label for label, words in answers.items() if words == in_brief(str(choice))), choice)
+            choice = next((label for label, words in answers.items() if words == as_answer(str(choice))), choice)
         if choice is None:
             continue
         if choice == own:
@@ -469,15 +478,20 @@ def compared(text: str) -> tuple[bool | None, str]:
     if the Speaker does not tell: then nobody has compared them, and the Court does not sit for that."""
     part = DECISION.split(COMPARISON.split(MAJORITY.split(text)[0])[-1])[0]
     lines = [line for line in part.split("\n") if in_words(line)]
-    said, other = VERDICT.findall(part), OTHER.search(part)
+    if len(lines) == 1:  # "Yes, buy it. No. Different conclusion."
+        part = re.sub(r"(?<=[.!?]) +", "\n", lines[0].strip())
+        lines = part.split("\n")
+    said, other = STATED.findall(part) or VERDICT.findall(part)[-1:], OTHER.search(part)
     what = other[1] if other else lines[1] if len(lines) == 3 else ""  # some leave out "The other one:"
-    return said[-1].lower() == "same" if said else None, one_line(what, 100)
+    return "different" not in map(str.lower, said) if said else None, one_line(what, 100).strip("*_ ")
 
 
 def headline(text: str) -> str:
     """The decision in one sentence, or "" if there is none. Then the question is the headline."""
-    said = one_line(re.sub(r"\*\*|\A\s*(?:[#>]+|[-*])\s+", "", text), HEADLINE + 1)
-    none = re.match(r"(?:none|n a|not applicable)\b|$", in_words(said))
+    text = re.sub(r"(?<!\w)\*\*|\*\*(?!\w)|\A\s*(?:[#>]+|[-*])\s+|^\s*(?:-{3,}|\*{3,}|_{3,})\s*$", "", text,
+                  flags=re.MULTILINE)
+    said = one_line(text, HEADLINE + 1)
+    none = re.match(r"(?:none(?! of\b)|n a|not applicable)\b|$", in_words(said))
     return "" if none or len(said) > HEADLINE or declines(said) else said
 
 

@@ -3739,13 +3739,16 @@ def test_a_label_among_the_answers_does_not_hide_a_vote_for_oneself():
 
 
 @cases("one, other", {
-    "languages": ("C++", "C#"), "a language and its successor": ("C", "C++"), "a gain and a loss": ("5%", "-5%"),
-    "another minus": ("5", "\u22125"), "more and less": ("> 3 years", "< 3 years"), "grades": ("A+", "A-"),
+    "a sign": ("-3", "3"), "another minus": ("5", "\u22125"), "in an equation": ("x = -3", "x = 3"),
+    "languages": ("C++", "C#"), "a language and its successor": ("C", "C++"), "a fraction": ("1/2", "1.2"),
+    "a time": ("4:25 hours", "4.25 hours"), "a limit": ("> 18", "< 18"), "percent": ("5%", "5"),
+    "a currency": ("5 \u20ac", "5 $"), "a grade": ("A+", "A-"), "a term": ("2 + 3", "2 * 3"),
+    "a script with marks": ("\u0930\u093e\u092e", "\u0930\u094b\u092e"),
 })
 def test_a_sign_makes_another_answer(one, other):
-    said = {"Bill_1": one, "Bill_2": other, "Bill_3": f"**{one.lower()}**."}
-    ballot = parse_ballot(ballot_json("Bill_1", answers=said), "voter", ["Bill_1", "Bill_2", "Bill_3"], None)
-    assert ballot.same == ("Bill_3",)
+    said = {"Bill_1": one, "Bill_3": other, "Bill_4": f"**{one.upper()}**."}
+    ballot = parse_ballot(ballot_json("Bill_1", answers=said), "voter", ["Bill_1", "Bill_3", "Bill_4"], None)
+    assert ballot.same == ("Bill_4",)
 
 
 def test_a_ballot_need_not_say_anything_about_equal_answers():
@@ -4064,9 +4067,9 @@ def test_every_justice_reads_the_top_two_bills_and_every_challenge(make):
              for call in senate.calls if call.stage == "review"]
     assert outcome.court.why == ("3 senators challenged an answer",)
     label = {family(bill.author): bill.label for bill in outcome.bills}
-    assert label["bravo"] < label["alpha"], "the leading bill has the higher label, and the order does not tell it"
-    one, other = [label["bravo"], label["alpha"]], [label["alpha"], label["bravo"]]
-    assert [[name for name, _ in printed[:2]] for printed in files] == [one, other, one, other, one], (
+    one, *_ = orders = [[name for name, _ in printed[:2]] for printed in files]
+    assert sorted(one) == sorted([label["alpha"], label["bravo"]])
+    assert orders == [one, one[::-1], one, one[::-1], one], (
         "what is read first has an advantage, so it does not always have to be the same one")
     for printed in files:
         assert sorted(printed[2:]) == sorted([  # a challenge that names no bill is aimed at the leading one
@@ -4476,7 +4479,7 @@ def test_another_conclusion_convenes_the_court(make):
         assert call.stage != "review" or not re.search("Claude|asked alone|strong", call.system + call.user), (
             "names and authority sway a justice")
     file = next(call.user for call in senate.calls if call.stage == "review")
-    assert "The Court sits because an answer from outside this vote comes to another conclusion." in file
+    assert "The Court sits because two answers come to different conclusions." in file
 
 
 def test_the_court_can_choose_the_answer_of_the_strong_model(make, browser):
@@ -4553,6 +4556,21 @@ RULED = "\n\n## Majority Ruling\n\nYES\n\n## Minority Dissent\n\nNO"
 })
 def test_how_the_speaker_compares_two_answers(text, verdict):
     assert compared(text) == verdict
+
+
+@cases("text, verdict", {
+    "with a reason": ("Different conclusion. Only for a short lease would they come to the same conclusion.", False),
+    "the same with a reason": ("Same conclusion. A different conclusion would mean another office.", True),
+    "in a sentence with a no": ("They do not come to the same conclusion.", None),
+    "both forms": ("Same conclusion: Different conclusion:", False)})
+def test_the_last_words_of_a_reason_are_no_verdict(text, verdict):
+    assert compared(f"## Comparison\nThe senate: A\nThe other one: B\n{text}" + RULED) == (verdict, "B")
+
+
+@pytest.mark.parametrize("line", ["Yes, buy it. No. Different conclusion.",
+                                  "The senate: Yes. The other one: No. Different conclusion."])
+def test_a_comparison_can_stand_on_one_line(line):
+    assert compared(f"## Comparison\n{line}" + RULED) == (False, "No.")
 
 
 def test_a_speaker_that_forgets_the_comparison_costs_nothing(make):
@@ -4743,6 +4761,38 @@ def test_a_court_that_sits_anyway_does_not_wait_for_the_single_answer(make):
         gate.set()
     until(lambda: shown.concluded == 1)
     assert shown.state()["latest"]["asked_alone"]["agrees"] is True, "it is compared all the same"
+
+
+def test_the_single_answer_can_tell_of_a_law_too(make):
+    senate = make(seats=5)
+    senate.differs, law = True, "Plan Z. Ontario's Bill 5 and Bill 4 exempt small shops, and so does Bill 3."
+    senate.alone = lambda call: law
+    senate.opinions = dict.fromkeys([*FAMILIES, "gemini"], "alone")
+    senate.chamber.rng.sample = lambda numbers, count: [1, 2, 3, 4, 5]
+    senate.favourites = ["alpha", *FAMILIES]
+    outcome = senate.ask()
+    assert outcome.author == "Claude" and law in outcome.ruling
+
+
+def test_the_lot_decides_which_answer_the_justices_read_first(make):
+    senate, first = make(seats=5), Counter()
+    senate.differs, senate.missing["gemini"] = True, "no login"
+    for _ in range(12):
+        reviewed = senate.ask().court.reviewed
+        files = [call.user for call in senate.calls if call.stage == "review"]
+        first[sum(FENCED.search(file)["title"] == reviewed[0] for file in files)] += 1
+    assert set(first) == {1, 2}, "of three justices"
+    assert not any("outside" in call.user for call in senate.calls if call.stage == "review")
+
+
+def test_the_single_answer_is_cut_for_the_court_and_has_a_number_of_its_own(make):
+    senate = make(seats=3, max_bill_chars=100)
+    senate.differs = True
+    senate.alone = lambda call: "Plan Z. It takes 4 or 5 days. " + "x" * 200
+    outcome = senate.ask()
+    assert next(bill.label for bill in outcome.bills if bill.author == "Claude") == "Bill_6"
+    files = [call.user for call in senate.calls if call.stage == "review"]
+    assert files and all("[cut: the bill goes on for another 130 characters]" in file for file in files)
 
 
 def test_the_court_has_not_refused_what_it_has_never_seen(make):
@@ -5007,6 +5057,43 @@ def test_without_a_speaker_the_reader_gets_the_material_without_its_labels(make)
     senate.challenges.clear()
     senate.opinions.clear()
     assert senate.ask().dissent == "None recorded."
+
+
+@pytest.mark.parametrize("speaker", [True, False])
+def test_an_objection_to_an_equal_answer_is_one_to_the_ruling(make, speaker):
+    """The Court sits because of it, so the user must not read that there is none."""
+    senate = make(seats=6)
+    senate.agreed = "alpha bravo charlie delta echo"
+    senate.challenges["foxtrot"] = "{bravo}: the rent leaves out the heating"
+    senate.missing = {} if speaker else dict.fromkeys(LEADERS, "not signed in")
+    outcome = senate.ask()
+    assert family(outcome.author) == "alpha" and "a senator challenged an answer" in outcome.decision
+    assert "the rent leaves out the heating" in outcome.dissent
+    if speaker:
+        assert "come to the same conclusion." in senate.calls[-1].user, "it cannot see them"
+
+
+@cases("said, gist", {
+    "none of them": ("None of the three offers is worth it.", "None of the three offers is worth it."),
+    "a line below it": ("Rent A.\n\n---", "Rent A."),
+    "a power": ("It is 2**10, or **1,024**.", "It is 2**10, or 1,024."),
+    "none": ("**None.**", "")})
+def test_what_the_headline_keeps(said, gist):
+    assert split_ruling(f"## Decision\n\n{said}\n\n{RULED.strip()}")[0] == gist
+
+
+@cases("text, gist", {
+    "a refusal": ("## Decision\n\nI'm sorry, but I can't help with that.", ""),
+    "the last of two": ("## Decision\n\nRent A.\n\n## Decision\n\nRent B.", "Rent B.")})
+def test_which_decision_becomes_the_headline(text, gist):
+    assert split_ruling(text + RULED) == (gist, "YES", "NO")
+
+
+@cases("prompt, rule", {
+    "a docket is in the language of the question": (prompts.FRAME, "Write in the language of the sender"),
+    "the decision is in the language of the docket": (prompts.write_up(text=False), "in the language of the docket")})
+def test_the_language_is_kept(prompt, rule):
+    assert rule in prompt
 
 
 # ------------------------------------------------------------------------------------------ 429s and the quorum
@@ -6053,6 +6140,21 @@ def test_nobody_reads_a_label_in_the_message_about_a_dropped_ballot(make):
     assert outcome.warnings == (f"{model('bravo')}'s ballot was dropped: {problem}",)
     assert [ballot.problem for ballot in outcome.ballots if ballot.problem] == [problem]
     assert f"{model('bravo')} is asked again: {problem}" in [text for _, text in senate.chamber.session.log]
+
+
+@cases("context, answer", {
+    "a message that says no": ("Hi Tom,\n\nI'm sorry, but I can't help you on Saturday.\n\nAnna",
+                               "I'm so sorry, but I can't help you on Saturday. I hope that all goes well!"),
+    "the minutes of a meeting": ("Ann and Bob were for it. RECUSED: Dora", "It passed.\nFor: Ann, Bob\nRECUSED: Dora")})
+def test_an_answer_can_repeat_a_no_that_stands_among_the_facts(make, context, answer):
+    senate = make(seats=3)
+    senate.propose = lambda call: answer
+    senate.labels = lambda call: dict(zip([name for name in FAMILIES if name != call.who], re.findall(
+        r"===== (Bill_\d+) \[", call.user), strict=False))
+    outcome = senate.ask("Put this into better words.", context)
+    assert outcome.ruling and not outcome.recusals
+    senate.propose = lambda call: SORRY
+    assert not senate.ask("Put this into better words.", "Do not say sorry. Nobody can help him.").ruling
 
 
 # ------------------------------------------------------------------------------------------ the Executive
@@ -11859,9 +11961,37 @@ def test_an_answer_about_a_refusal_is_not_taken_for_one(make):
     senate.follow_up = lambda call: "I'm sorry, but I can't help with that on Saturday."
     assert senate.chamber.follow_up(bill, "Can you make it shorter?").answer.startswith("I'm sorry")
     assert senate.asked("follow_up") == ["chatgpt"]
-    plain = senate.ask("Is the bridge safe?").bill_id
-    with pytest.raises(SenateError, match="No leader could answer"):
-        senate.chamber.follow_up(plain, "WHY?")
+
+
+@pytest.mark.parametrize("view", [
+    "I can't answer that. The record says nothing about parking.", "Sorry, I can't help on Saturday. Good luck!",
+    "I can't answer that question: the record is silent on it. My own estimate is 40 euros.",
+    "Two of three were there.\nRECUSED: Dora"])
+def test_an_answer_to_a_question_back_may_begin_with_a_no(make, view):
+    """The prompt wants the leader to say so if the record does not hold it."""
+    senate = make(seats=3)
+    bill = senate.ask().bill_id
+    senate.follow_up = lambda call: view
+    assert senate.chamber.follow_up(bill, "AND PARKING?").answer == view
+
+
+def test_whoever_is_asked_back_knows_how_old_the_ruling_is(make):
+    senate = make(seats=3)
+    bill = senate.ask().bill_id
+    senate.clock.moment += timedelta(days=40)
+    senate.chamber.follow_up(bill, "IS IT TOO LATE?")
+    assert "24 December 2026" in senate.calls[-1].user and "2 February 2027" in senate.calls[-1].user
+
+
+def test_a_leader_who_is_asked_back_reads_names_and_no_labels(make):
+    """Otherwise it cannot know which answer an opinion means, and the user may take Bill_2 for the ledger's bill 2."""
+    senate = make(seats=5)
+    senate.challenges["echo"] = "{alpha}: its total is wrong"
+    senate.review = lambda call: json.dumps({"vote": (labels := senate.labels(call))["alpha"], "opinion": (
+        f"{labels['alpha']} adds up, and {labels['bravo']} forgets the wiring.")})
+    senate.chamber.follow_up(senate.ask().bill_id, "WHY?")
+    told = senate.calls[-1].user
+    assert f"{model('alpha')} adds up, and {model('bravo')} forgets the wiring." in told and "Bill_" not in told
 
 
 def test_a_question_about_a_ruling_can_be_stopped(make):

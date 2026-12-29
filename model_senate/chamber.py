@@ -380,7 +380,7 @@ class Session:
         self._ask_user = ask_user
         # Those who did not answer their latest call are asked last: the bench speaks for them if it can.
         self.silent = chamber.ledger.silent_models(now)
-        self.about = about_refusals(question)  # whether a good answer can look like a recusal
+        self.about = about_refusals(question, context)  # whether a good answer can look like a recusal
         self.desks = [Desk(seat, seat, answered=seat.model_id not in self.silent) for seat in roster.active]
         self.bench = Bench(roster, self.silent)
         self.warnings = list(roster.warnings)
@@ -649,7 +649,7 @@ class Session:
         docket, framed_by = self.frame()
         docket = self.inquire(docket)
         self.docket, self.framed_by = docket, framed_by
-        self.about |= about_refusals(docket.question)
+        self.about |= about_refusals(docket.question, self.context)
         brief = prompts.docket(docket.question, docket.criteria, self.context, self.today,
                                self.question if docket.own_words else "")
         with self.meanwhile(partial(self.ask_alone, brief)) as answered_alone:
@@ -889,7 +889,7 @@ class Session:
         reason = series(why)
         if self.rival:
             reviewed = (leading, self.rival.label)
-            reason = "an answer from outside this vote comes to another conclusion"
+            reason = "two answers come to different conclusions"
             names = "|".join(map(re.escape, (self.alone.model, self.rival.author)))
             body = re.sub(rf"(?<![^\W_])(?:{names})(?![^\W_])", WITHHELD, self.rival.body) if (
                 self.rival.author not in brief) else self.rival.body
@@ -915,11 +915,13 @@ class Session:
 
         briefs = [(ballot.challenged, anonymise(charge(ballot), self.roster.cards[ballot.senator], brief))
                   for ballot in challenges]
-        # Sorted by their random labels, so that the order does not tell which bill led. Models favour what they read
-        # first, so every second justice reads the two in the other order.
+        # The lot decides which bill comes first, so that the order does not tell which one led. Models favour what they
+        # read first, so every second justice reads the two in the other order.
+        order = [*reviewed]
+        self.chamber.rng.shuffle(order)
         files = itertools.cycle([prompts.case_file(brief, {label: public[label] for label in labels}, briefs,
                                                    f"The Court sits because {reason}.", self.key(), tally.alike)
-                                 for labels in (sorted(reviewed), sorted(reviewed, reverse=True))])
+                                 for labels in (order, order[::-1])])
         next_in_line, lock = iter(fit), threading.Lock()
 
         def deliver(opinion: Opinion) -> Opinion:
@@ -984,12 +986,17 @@ class Session:
         majority = [opinion.opinion for opinion in opinions if opinion.vote == enacted]
         minority = [opinion.opinion for opinion in opinions if opinion.vote != enacted]
         notes = [charge(ballot) for ballot in ballots if ballot.challenged]
-        # The author of the winning bill had only the others in front of it. A leader's answer was on nobody's paper.
-        notes += [ballot.dissent_note for ballot in ballots
-                  if ballot.dissent_note and ballot.barred != enacted and enacted in self.tally.votes]
+        # The author of the winning bill had only the others in front of it.
+        notes += [ballot.dissent_note for ballot in ballots if ballot.dissent_note and ballot.barred != enacted]
         labels = {bill.label for bill in self.bills()}
-        # What only names bills that lost is no objection to the ruling, and the Speaker does not even see those bills.
-        notes = [text for text in notes if not (named := labels.intersection(LABEL.findall(text))) or enacted in named]
+        # What only names bills with another conclusion is no objection to the ruling, and the Speaker does not even see
+        # those bills. But most who find an error in this conclusion name another bill that comes to it.
+        same = sorted(self.tally.alike.get(enacted, ()))
+        notes = [text for text in notes if not (named := labels.intersection(LABEL.findall(text)))
+                 or named.intersection((enacted, *same))]
+        also = f" {series(same)} {'comes' if len(same) == 1 else 'come'} to the same conclusion." if same else ""
+        if self.rival and enacted == self.rival.label:  # no senator has read it, and it can speak of bills of its own
+            notes, labels = [], {*court.reviewed}
 
         def plain(text: str) -> str:
             """The reader has not seen the labels."""
@@ -1018,7 +1025,7 @@ class Session:
             # Nobody compares its own answer. If only its author is left, it writes the ruling without a comparison.
             single = self.alone if self.alone and self.alone.agrees is None else None
             for other, author in ([(single.answer, single.leader)] if single else []) + [("", "")]:
-                request = prompts.decision(brief, winner, f"The winning bill was {enacted}. {decision}", majority,
+                request = prompts.decision(brief, winner, f"The winning bill was {enacted}.{also} {decision}", majority,
                                            minority, notes, self.key(), other)
                 answer = self.ask_speaker(
                     self.speaker, "writing up the ruling", prompts.write_up(self.docket.text, bool(other), not court),
@@ -1169,8 +1176,7 @@ class Chamber:
                      self.config.speaker_for(Quarter.of(now)))
         answer, duty = self._ask_one(first, "answering your question", prompts.FOLLOW_UP, prompts.follow_up(
             self._told(session), question, today or now.astimezone().date(), f"{self.rng.getrandbits(32):08x}"),
-            progress, warn, {recusal["who"] for recusal in session["record"].get("recusals", ())},
-            about=about_refusals(f"{session['question']}\n{question}") or declines(session["ruling"]))
+            progress, warn, {recusal["who"] for recusal in session["record"].get("recusals", ())})
         follow_up = FollowUp(stamp(now), question, duty.leader, duty.model, answer)
         ERRAND.get().settle()
         self.ledger.add_follow_up(session["id"], follow_up)
@@ -1195,14 +1201,17 @@ class Chamber:
         long, alone = self.config.max_bill_chars, self.ledger.alone(session["id"])
         if alone and alone["leader"] in {bill["author"] for bill in session["bills"]}:
             alone = None  # it was before the Court, so it is among the others
-        return {"Question": session["question"], "Context": shorten(session["context"], long),
+        asked_on, names = datetime.fromisoformat(session["convened_at"]), {
+            bill["label"]: bill["author"] for bill in session["bills"]}
+        return {f"Question of {asked_on.day} {asked_on:%B %Y}": session["question"],
+                "Context": shorten(session["context"], long),
                 "Result": session["ruling"], "Objections to it": session["dissent"],
                 "How it was decided": session["record"].get("decision", ""),
                 **{f"Answer of {bill['author']}" + ", which won" * bill["won"]:
                    bill["body"] if bill["won"] else shorten(bill["body"], long // 4) for bill in session["bills"]},
                 **({f"What {alone['leader']} has answered alone, without a vote": shorten(alone["answer"], long // 4)}
                    if alone else {}),
-                **{f"Opinion of {each['justice']}": each["opinion"]
+                **{f"Opinion of {each['justice']}": LABEL.sub(lambda name: names.get(name[0], name[0]), each["opinion"])
                    for each in (session["record"].get("court") or {}).get("opinions", ())},
                 **{f"Further question {number}, answered by {each['leader']}": f"{each['question']}\n\n{each['answer']}"
                    for number, each in enumerate(self.ledger.follow_ups(session["id"]), 1)}}
@@ -1227,11 +1236,10 @@ class Chamber:
         return f"Looked up by {duty.leader} on {day.day} {day:%B %Y}:\n{UNSEEN.sub('', notes)}"
 
     def _ask_one(self, first: str, duty: str, system: str, user: str, progress: Callable[[str], None],
-                 warn: Callable[[str], None], recused: Collection[str], *, search: bool = False,
-                 about: bool = False) -> tuple[str, Duty]:
+                 warn: Callable[[str], None], recused: Collection[str], *, search: bool = False) -> tuple[str, Duty]:
         """The answer of the first leader who gives one on its plan, beginning with this one. With ``search``, only of
-        those who can search the web. ``warn`` hears what the user should know about it, such as that usage credits pay.
-        ``about`` says that a good answer can look like a recusal."""
+        those who can search the web. ``warn`` hears what the user should know about it, such as that usage credits
+        pay."""
         place, reasons = LEADERS.index(first), []
         for name in (*LEADERS[place:], *LEADERS[:place]):
             leader, title = self.leaders[name].on_plan(), LEADER_TITLES[name]
@@ -1247,7 +1255,9 @@ class Chamber:
                 reply = leader.complete(system, user, search=True) if search else leader.complete(system, user)
                 if reply.note:
                     warn(reply.note)
-                return heed(clean(reply.text), free=True, about=about), Duty(title, reply.model)
+                # "I can't answer that. The record says nothing about it." is an answer to a question back. So only the
+                # line that the prompt asks for counts as a recusal there.
+                return heed(clean(reply.text), free=True, about=not search), Duty(title, reply.model)
             except ProviderError as exc:
                 reasons.append(f"{title}: {exc}")
         raise SenateError(f"No leader could {'search the web' if search else 'answer'}. {'. '.join(reasons)}")
