@@ -7043,13 +7043,13 @@ def test_a_ledger_from_another_machine_has_nobody_in_session(tmp_path):
 
 def test_a_session_does_not_go_on_after_a_restart_of_the_computer(tmp_path, monkeypatch):
     """Even if another program has the number of its process by then."""
-    ledger = Ledger(tmp_path / "senate.db")
-    LEFT.append(ledger.in_session("WHY?", Q4, "THE FACTS"))
+    ours, started = Ledger(tmp_path / "senate.db"), ledger.booted()
+    monkeypatch.setattr(ledger, "booted", lambda: started - 86_400)  # it has been on for a day
+    LEFT.append(ours.in_session("WHY?", Q4, "THE FACTS"))
     LEFT[-1].__enter__()
-    assert ledger.cut_off() == {}, "it goes on"
-    clock = time.clock_gettime
-    monkeypatch.setattr(time, "clock_gettime", lambda which: clock(which) % 60)  # started a moment ago
-    assert ledger.cut_off() == {"question": "WHY?", "context": "THE FACTS"}
+    assert ours.cut_off() == {}, "it goes on"
+    monkeypatch.setattr(ledger, "booted", lambda: started)  # and then it was started again
+    assert ours.cut_off() == {"question": "WHY?", "context": "THE FACTS"}
 
 
 def test_the_start_of_the_computer_stays_where_it_is_while_time_goes_by(monkeypatch):
